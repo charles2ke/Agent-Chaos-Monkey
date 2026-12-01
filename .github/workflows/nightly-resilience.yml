@@ -33,6 +33,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Restore and compile here so the readiness wait below only covers API startup; a cold
+      # `dotnet run` can take longer than that wait on hosted runners.
+      - name: Build API
+        run: dotnet build backend/ChaosMonkey.Api
       - name: Run regression suite
         shell: bash
         env:
@@ -80,14 +84,27 @@ jobs:
             }
           }
           NODE
-          dotnet run --project backend/ChaosMonkey.Api --no-launch-profile --urls http://localhost:5249 > /tmp/chaos-api.log 2>&1 &
+          dotnet run --project backend/ChaosMonkey.Api --no-build --no-launch-profile --urls http://localhost:5249 > /tmp/chaos-api.log 2>&1 &
           api_pid=$!
           trap 'kill "$api_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..60}; do
-            if curl --fail --silent http://localhost:5249/api/health > /dev/null; then break; fi
-            if ! kill -0 "$api_pid" 2>/dev/null; then exit 2; fi
+          api_ready=false
+          for _ in {1..60}; do
+            if curl --fail --silent --connect-timeout 2 --max-time 5 http://localhost:5249/api/health > /dev/null; then
+              api_ready=true
+              break
+            fi
+            if ! kill -0 "$api_pid" 2>/dev/null; then break; fi
             sleep 1
           done
+          if [ "$api_ready" != true ]; then
+            if kill -0 "$api_pid" 2>/dev/null; then
+              echo "::error::The API did not serve /api/health within 60 seconds; the suite was not run."
+            else
+              echo "::error::The API exited before serving /api/health; the suite was not run."
+            fi
+            tail -50 /tmp/chaos-api.log >&2 || true
+            exit 2
+          fi
           status=0
           node cli/run-suite.mjs "$suite_path" --output results --timeout-ms "$TIMEOUT_MS" || status=$?
           node cli/summarize-results.mjs results/chaos-results.json --title "Nightly: $suite_display" >> "$GITHUB_STEP_SUMMARY"
