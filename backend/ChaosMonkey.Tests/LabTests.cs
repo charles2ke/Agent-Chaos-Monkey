@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -896,13 +897,43 @@ public class LabTests
         options.Enabled = true;
         options.PublicBaseUrl = baseUrl;
         options.AgentEndpoints = [baseUrl + "/agent"];
+        options.Agents =
+        [
+            new()
+            {
+                Endpoint = baseUrl + "/chat", Name = "Support bot", Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test",
+                ApiKey = "sk-capabilities-secret", SystemPrompt = "prompt-capabilities-secret",
+                Headers = { ["OpenAI-Organization"] = "org-capabilities-secret" }
+            },
+            new() { Endpoint = "https://a2a.example/agent", Protocol = AgentProtocols.A2A, ProtocolVersion = "2.0", Model = "unused-model" },
+            new() { Endpoint = "http://agent.example/insecure", Protocol = AgentProtocols.Http }
+        ];
         options.Operations = [new() { Connector = "ServiceNow", Operation = "CreateIncident", Url = baseUrl + "/upstream" }];
         var gateway = app.Services.GetRequiredService<LabGateway>();
         using var http = new HttpClient();
 
         var capabilities = await http.GetFromJsonAsync<JsonElement>(baseUrl + "/api/lab/capabilities");
         Assert.True(capabilities.GetProperty("gatewayEnabled").GetBoolean());
-        Assert.Equal(baseUrl + "/agent", capabilities.GetProperty("agentEndpoints")[0].GetString());
+        Assert.Equal([baseUrl + "/agent", baseUrl + "/chat", "https://a2a.example/agent"],
+            capabilities.GetProperty("agentEndpoints").EnumerateArray().Select(e => e.GetString()));
+        Assert.Equal(AgentProtocols.All, capabilities.GetProperty("agentProtocols").EnumerateArray().Select(e => e.GetString()));
+        var agents = capabilities.GetProperty("agents");
+        Assert.Equal(2, agents.GetArrayLength());
+        Assert.Equal(baseUrl + "/chat", agents[0].GetProperty("endpoint").GetString());
+        Assert.Equal("Support bot", agents[0].GetProperty("name").GetString());
+        Assert.Equal("openai-chat", agents[0].GetProperty("protocol").GetString());
+        Assert.Equal("gpt-test", agents[0].GetProperty("model").GetString());
+        Assert.True(agents[0].GetProperty("toolLoop").GetBoolean());
+        Assert.True(agents[0].GetProperty("hostCredential").GetBoolean());
+        Assert.True(agents[0].GetProperty("ready").GetBoolean());
+        Assert.Empty(agents[0].GetProperty("errors").EnumerateArray());
+        Assert.Equal("https://a2a.example/agent", agents[1].GetProperty("name").GetString());
+        Assert.Equal(JsonValueKind.Null, agents[1].GetProperty("model").ValueKind);
+        Assert.False(agents[1].GetProperty("toolLoop").GetBoolean());
+        Assert.False(agents[1].GetProperty("hostCredential").GetBoolean());
+        Assert.False(agents[1].GetProperty("ready").GetBoolean());
+        Assert.Equal("ProtocolVersion applies only to the a2a protocol and must be 0.3 or 1.0.", agents[1].GetProperty("errors")[0].GetString());
+        Assert.DoesNotContain("capabilities-secret", capabilities.GetRawText());
         Assert.Equal("ServiceNow", capabilities.GetProperty("operations")[0].GetProperty("connector").GetString());
         Assert.Equal("CreateIncident", capabilities.GetProperty("operations")[0].GetProperty("operation").GetString());
 

@@ -58,7 +58,10 @@ Open **Settings** and set:
 
 - **Agent endpoint** — an HTTPS endpoint that accepts a JSON turn and replies
   with the agent's message. It must be allowlisted server-side in
-  `LabGateway:AgentEndpoints`.
+  `LabGateway:AgentEndpoints`. An agent built on another platform, such as an
+  OpenAI-compatible API, Anthropic, an A2A agent or a custom HTTP flow, is
+  configured as a `LabGateway:Agents` profile instead and appears under
+  **Connected agents**; see [docs/AGENT_PLATFORMS.md](docs/AGENT_PLATFORMS.md).
 - **Agent API key** — sent as the bearer token for that endpoint.
 - **Injected latency** and **evaluator model** — optional overrides.
 

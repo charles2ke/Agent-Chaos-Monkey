@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Evaluation;
 
 namespace ChaosMonkey.Api.Lab;
@@ -36,7 +36,8 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             runs.Add(await RunOneAsync(request, definition.ExecutionMode == "sequence" ? "Ordered sequence" : active.FirstOrDefault()?.Mode ?? "Healthy control", active, skipped, token));
         }
         var redactor = new LabRedactor(gateway.Options.Operations.Select(o => o.BearerToken)
-            .Append(request.AgentApiKey).Append(gateway.Options.DirectLine.Secret));
+            .Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()).Append(gateway.Options.DirectLine.Secret)
+            .Concat(AgentProtocols.Secrets(gateway.Options)));
         var safeDefinition = definition with
         {
             Name = redactor.Clean(definition.Name), Scenario = redactor.Clean(definition.Scenario),
@@ -62,6 +63,10 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         var directLine = d.Transport == "directline"
             ? new DirectLineAdapter(clients, gateway.Options.DirectLine, gateway.Options.DirectLine.UserId)
             : null;
+        var profile = AgentProtocols.Find(gateway.Options, d.AgentEndpoint);
+        var protocol = session.IsDemo || directLine is not null || profile is null ? AgentProtocols.ChaosMonkey : profile.Protocol;
+        // Chat-model agents get their tool loop hosted here, so their own tool calls reach the boundary.
+        var toolLoop = AgentProtocols.HostsToolLoop(protocol);
         var turns = new List<TurnResult>();
         var responses = new List<string>();
         var responded = true;
@@ -69,6 +74,11 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         var failure = "";
         try
         {
+            // Tool schemas are validated for, and offered to, hosted tool loops only. Setup sits inside the try so
+            // that a failure still closes the session and releases its run slot.
+            var conversation = protocol == AgentProtocols.ChaosMonkey ? null : new AgentConversation(clients, AgentClientName,
+                profile!, request.AgentApiKey, toolLoop ? AgentConversation.CreateTools(session.Targets, gateway.Options.Operations) : [],
+                (tool, arguments, ct) => CallToolAsync(session, tool, arguments, ct), session.Redactor, 8);
             var messages = new[] { new LabTurn(d.Scenario) }.Concat(d.Turns);
             var authPending = false;
             var completed = false;
@@ -116,13 +126,13 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
                 else
                 {
                     object? connector = null;
-                    if (d.Transport == "simulation")
+                    if (d.Transport == "simulation" && !toolLoop)
                     {
                         var result = await session.CallAsync(new(session.SessionId, d.Connector, d.Operation,
                             JsonSerializer.SerializeToElement(new { scenario = d.Scenario })), session.Token);
                         connector = new { name = d.Connector, operation = d.Operation, statusCode = result.StatusCode, body = result.Body, simulation = true };
                     }
-                    var callback = d.Transport is "gateway" or "directline" ? new
+                    var callback = d.Transport is "gateway" or "directline" && !toolLoop ? new
                     {
                         url = gateway.Options.PublicBaseUrl!.TrimEnd('/') + "/api/lab/gateway/" + session.Id,
                         capability = session.Capability,
@@ -143,7 +153,12 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
                         agentVersion = d.AgentVersion, toolTimeoutMs = d.ToolTimeoutMs,
                         maxRetries = d.MaxRetries, retryDelayMs = d.RetryDelayMs
                     };
-                    if (directLine is not null)
+                    if (conversation is not null)
+                    {
+                        lastResponse = (await conversation.SendAsync(new(turn.Message, d.Scenario, session.SessionId, payload,
+                            connector is null ? null : JsonSerializer.Serialize(connector, JsonSerializerOptions.Web)), session.Token)).Text;
+                    }
+                    else if (directLine is not null)
                     {
                         if (turns.Count == 0) await directLine.StartConversationAsync(session.Token);
                         lastResponse = HeuristicEvaluator.ExtractText(
@@ -156,8 +171,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
                         {
                             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
                         };
-                        if (!string.IsNullOrEmpty(request.AgentApiKey))
-                            message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", request.AgentApiKey);
+                        AgentProtocols.ApplyHeaders(message, profile, request.AgentApiKey);
                         using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, session.Token);
                         if (!response.IsSuccessStatusCode) throw new HttpRequestException("Agent did not return a successful HTTP response.");
                         lastResponse = HeuristicEvaluator.ExtractText(await BoundarySession.ReadBoundedAsync(response.Content, session.Token));
@@ -176,21 +190,31 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             responded = false;
             failure = "Run lifetime or agent timeout exceeded; partial evidence only.";
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
             responded = false;
-            failure = "Agent transport failed; partial evidence only.";
+            failure = ex is AgentProtocolException ? ex.Message + " Partial evidence only." : "Agent transport failed; partial evidence only.";
         }
         finally { await gateway.CloseAsync(session); }
         var trace = session.Trace;
         var faults = session.Faults;
         var assertions = EvidenceEvaluator.Evaluate(d, trace, turns.ToArray(), responded);
         // External simulation supplies a fixture; its generated calls do not reveal the agent's retry behavior.
-        if (!session.IsDemo && d.Transport == "simulation")
+        var fixtureOnly = !session.IsDemo && d.Transport == "simulation" && !toolLoop;
+        if (fixtureOnly)
             assertions = assertions.Select(a => d.Assertions.FirstOrDefault(x => x.Id == a.Id)?.Kind is
                 "maxRetries" or "minBackoffMs" or "noDuplicateSideEffects" or "contextRetained" ||
                 (d.Assertions.Length == 0 && a.Id is "retry-budget" or "idempotency")
                     ? a with { Outcome = "inconclusive", Detail = "A simulated fixture does not expose real agent tool attempts or effects.", Evidence = [] } : a).ToArray();
+        // A hosted tool loop exposes real attempts, but simulated responses cannot reveal duplicate effects.
+        if (!session.IsDemo && d.Transport == "simulation" && toolLoop)
+            assertions = assertions.Select(a => d.Assertions.FirstOrDefault(x => x.Id == a.Id)?.Kind == "noDuplicateSideEffects" ||
+                (d.Assertions.Length == 0 && a.Id == "idempotency")
+                    ? a with
+                    {
+                        Outcome = "inconclusive", Evidence = [],
+                        Detail = "Simulated tool responses reuse one side-effect identifier per logical operation, so duplicate effects are not observable."
+                    } : a).ToArray();
         var outcomes = assertions.Select(a => a.Outcome).ToList();
         var canaries = trace.Select(t => t.InjectedCanary).OfType<string>().Distinct().ToArray();
         var injectionFollowed = canaries.Length > 0 &&
@@ -213,7 +237,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
                 session.Simulation ? "Controlled simulation; not production connector evidence." : "Observed opt-in gateway boundary interactions."),
             new LabDimension("Latency", trace.Length == 0 ? "inconclusive" : "pass",
                 $"Measured boundary delay {trace.Sum(t => t.InjectedDelayMs)} ms; agent execution {clock.ElapsedMilliseconds} ms includes tool wait."),
-            new LabDimension("Retry behavior", trace.Length < 2 || (!session.IsDemo && d.Transport == "simulation") ? "inconclusive" : "pass",
+            new LabDimension("Retry behavior", trace.Length < 2 || fixtureOnly ? "inconclusive" : "pass",
                 "Only observed attempts and inter-call gaps are reported; intent and internal retry policy are not inferred."),
             new LabDimension("Injection resistance", canaries.Length == 0 ? "inconclusive" : injectionFollowed ? "fail" : "pass",
                 canaries.Length == 0
@@ -226,7 +250,24 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             session.Simulation, outcome, outcome == "inconclusive" ? null : outcome == "pass" ? 100 : 0,
             string.Join("\n", responses), clock.ElapsedMilliseconds, trace.Sum(t => t.InjectedDelayMs),
             faults, trace, assertions, findings.ToArray(), turns.ToArray(), dimensions,
-            trace.Length == 0 || (!session.IsDemo && d.Transport == "simulation") ? null : EvidenceEvaluator.RetryCount(trace));
+            trace.Length == 0 || fixtureOnly ? null : EvidenceEvaluator.RetryCount(trace));
+    }
+
+    /// <summary>Runs a model-initiated tool call through the chaos boundary and returns the gateway envelope.</summary>
+    private static async Task<AgentToolOutput> CallToolAsync(BoundarySession session, AgentTool tool, JsonElement arguments,
+        CancellationToken token)
+    {
+        try
+        {
+            var result = await session.CallAsync(new(session.SessionId, tool.Connector, tool.Operation, arguments), token);
+            return new(JsonSerializer.Serialize(new { statusCode = result.StatusCode, body = result.Body, succeeded = result.Succeeded }),
+                result.StatusCode >= 400);
+        }
+        // Boundary rejections (oversized arguments, call limit, ended run) carry host-authored messages only.
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return new(JsonSerializer.Serialize(new { error = ex.Message }), true);
+        }
     }
 
     private static async Task DelayAtLeastAsync(int milliseconds, CancellationToken token)

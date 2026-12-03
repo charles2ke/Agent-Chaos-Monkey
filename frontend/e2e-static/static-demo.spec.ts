@@ -88,6 +88,7 @@ test.describe('static GitHub Pages build', () => {
     // Settings is reached through the gear icon in the top right, not the menu.
     await page.getByRole('button', { name: 'Settings' }).click()
     await expect(page.getByRole('heading', { name: 'Resilience judge' })).toBeVisible()
+    await expect(page.getByText('Connected agents need the backend.', { exact: false })).toBeVisible()
     await page.screenshot({ path: `${screenshots}/07-static-settings.png`, fullPage: true })
 
     await goToTab(page, 'Activity')

@@ -141,7 +141,7 @@ customer content or secrets into run definitions.
 - [ ] Request budget tuned, or organization-wide quotas delegated to your ingress
 - [ ] Liveness and readiness probes wired into the platform
 - [ ] `LabGateway__Enabled` left `false` unless you are driving a real agent, and every
-      `AgentEndpoints`/`Operations` entry reviewed as an exact allowlist entry
+      `AgentEndpoints`/`Agents`/`Operations` entry reviewed as an exact allowlist entry
 - [ ] Judge credentials injected at runtime, Entra ID preferred
 - [ ] Container image pinned to a digest or released tag
 - [ ] Correlation ids captured in your log pipeline

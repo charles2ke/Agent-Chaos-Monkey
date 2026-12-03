@@ -39,6 +39,43 @@ export interface EvaluatorInfo {
   configured: boolean
 }
 
+/** A host-configured agent (`LabGateway:Agents`). Credentials, headers and prompts never leave the backend. */
+export interface AgentProfileInfo {
+  endpoint: string
+  name: string
+  protocol: string
+  model: string | null
+  toolLoop: boolean
+  hostCredential: boolean
+  ready: boolean
+  errors: string[]
+}
+
+const agentProtocolLabels: Record<string, string> = {
+  'chaos-monkey': 'Chaos Monkey JSON',
+  'openai-chat': 'OpenAI Chat Completions',
+  'openai-responses': 'OpenAI Responses',
+  'anthropic-messages': 'Anthropic Messages',
+  a2a: 'Agent2Agent (A2A)',
+  http: 'Custom HTTP',
+}
+
+export function describeAgentProfile(agent: AgentProfileInfo): string {
+  return [
+    agentProtocolLabels[agent.protocol] ?? agent.protocol,
+    agent.model,
+    agent.toolLoop ? 'hosted tool loop' : null,
+    agent.hostCredential ? 'host credential' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+export function findAgentProfile(agents: AgentProfileInfo[], endpoint: string | undefined) {
+  const trimmed = endpoint?.trim()
+  return trimmed ? agents.find((agent) => agent.endpoint === trimmed) : undefined
+}
+
 export interface ExperimentRequest {
   agentEndpoint?: string
   agentApiKey?: string
@@ -127,6 +164,11 @@ export const api = {
     staticDemo
       ? (await import('./staticDemo')).staticEvaluator
       : request<EvaluatorInfo>('/api/evaluator'),
+  // The static build has no backend, so it has no host-configured agents.
+  agentProfiles: async () =>
+    staticDemo
+      ? []
+      : ((await request<{ agents?: AgentProfileInfo[] }>('/api/lab/capabilities')).agents ?? []),
   runExperiment: async (payload: ExperimentRequest) =>
     staticDemo
       ? (await import('./staticDemo')).runStaticExperiment(payload)

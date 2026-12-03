@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using ChaosMonkey.Api.Agents;
 using Microsoft.Extensions.Options;
 
 namespace ChaosMonkey.Api.Lab;
@@ -33,11 +34,21 @@ public sealed class LabGateway(IHttpClientFactory clients, IOptions<LabGatewayOp
     public string[] ConfigurationErrors(ExperimentDefinition definition)
     {
         if (string.IsNullOrEmpty(definition.AgentEndpoint)) return [];
-        if (!Options.AgentEndpoints.Contains(definition.AgentEndpoint, StringComparer.Ordinal) ||
-            !LabValidation.SafeUrl(definition.AgentEndpoint)) return ["Agent endpoint is not exactly allowlisted in LabGateway:AgentEndpoints."];
+        if (!AgentProtocols.AllowedEndpoints(Options).Contains(definition.AgentEndpoint, StringComparer.Ordinal) ||
+            !LabValidation.SafeUrl(definition.AgentEndpoint))
+            return ["Agent endpoint is not exactly allowlisted in LabGateway:AgentEndpoints or LabGateway:Agents."];
+        var profileErrors = AgentProtocols.EndpointErrors(Options, definition.AgentEndpoint);
+        if (profileErrors.Length > 0) return profileErrors;
+        var protocol = AgentProtocols.Find(Options, definition.AgentEndpoint)?.Protocol ?? AgentProtocols.ChaosMonkey;
+        if (definition.Transport == "directline" && protocol != AgentProtocols.ChaosMonkey)
+            return ["Direct Line transport requires the chaos-monkey protocol for this agent profile."];
+        var toolLoop = AgentProtocols.HostsToolLoop(protocol);
+        if (toolLoop && Options.Operations.Any(o => !AgentProtocols.ValidSchema(o.ParametersSchema)))
+            return ["LabGateway:Operations ParametersSchema values must be JSON objects."];
         if (definition.Transport is not ("gateway" or "directline")) return [];
         if (!Options.Enabled) return ["External gateway transport is disabled."];
-        if (!LabValidation.SafeUrl(Options.PublicBaseUrl)) return ["A trusted LabGateway:PublicBaseUrl is required."];
+        // A hosted tool loop never hands the agent a callback URL, so it needs no public base URL.
+        if (!toolLoop && !LabValidation.SafeUrl(Options.PublicBaseUrl)) return ["A trusted LabGateway:PublicBaseUrl is required."];
         if (definition.Transport == "directline")
         {
             var directLineErrors = DirectLineAdapter.ConfigurationErrors(Options.DirectLine);
@@ -113,6 +124,9 @@ public sealed class BoundarySession
     public CancellationToken Token => _lifetime.Token;
     public int CompletedCallCount => _trace.Count;
     public object[] AllowedTargets => _targets.Select(t => (object)new { connector = t.Connector, operation = t.Operation }).ToArray();
+    /// <summary>Declared targets with the definition's own connector/operation first.</summary>
+    public (string Connector, string Operation)[] Targets =>
+        _targets.OrderBy(t => t != (_definition.Connector, _definition.Operation)).ToArray();
 
     public BoundarySession(ExperimentDefinition definition, FaultStep[] active, FaultStep[] skipped,
         string? apiKey, LabGatewayOptions options, IHttpClientFactory clients, CancellationToken cancellationToken)
@@ -121,12 +135,12 @@ public sealed class BoundarySession
         _active = active;
         _clients = clients;
         _upstreams = options.Operations;
-        _targets = active.Select(f => (f.Connector ?? definition.Connector, f.Operation ?? definition.Operation))
+        _targets = definition.Faults.Select(f => (f.Connector ?? definition.Connector, f.Operation ?? definition.Operation))
             .Append((definition.Connector, definition.Operation)).ToHashSet();
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _lifetime.CancelAfter(TimeSpan.FromSeconds(90));
         Redactor = new LabRedactor(options.Operations.Select(o => o.BearerToken)
-            .Append(apiKey).Append(Capability).Append(options.DirectLine.Secret));
+            .Append(apiKey).Append(apiKey?.Trim()).Append(Capability).Append(options.DirectLine.Secret).Concat(AgentProtocols.Secrets(options)));
         _faults.AddRange(active.Select(f => Evidence(f, "planned",
             $"Scheduled for {f.Connector ?? definition.Connector}.{f.Operation ?? definition.Operation} invocation {f.Invocation}.")));
         _faults.AddRange(skipped.Select(f => Evidence(f, "skipped", "Not selected: single execution applies only the first fault.")));

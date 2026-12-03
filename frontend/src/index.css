@@ -780,6 +780,12 @@ body {
   accent-color: var(--accent);
 }
 
+/* Lets long names and URLs wrap instead of widening the card past its column. */
+.card__body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .card--on {
   border-color: rgb(110 140 255 / 55%);
   background: var(--accent-soft);

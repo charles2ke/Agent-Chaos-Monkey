@@ -1,4 +1,5 @@
-import type { ChaosModeId, ChaosModeInfo, EvaluatorInfo } from '../api'
+import type { AgentProfileInfo, ChaosModeId, ChaosModeInfo, EvaluatorInfo } from '../api'
+import { AgentProfileHint, AgentProfileOptions } from './AgentProfiles'
 import { InfoTip } from './Tooltip'
 
 interface ChaosPanelProps {
@@ -11,6 +12,7 @@ interface ChaosPanelProps {
   onAgentEndpointChange: (value: string) => void
   agentApiKey: string
   onAgentApiKeyChange: (value: string) => void
+  agentProfiles: AgentProfileInfo[]
   latencyMs: number
   onLatencyChange: (value: number) => void
   evaluatorModel: string
@@ -32,16 +34,19 @@ export function ChaosPanel(props: ChaosPanelProps) {
           />
         </div>
         <label className="field">
-          <span className="field__label" title="HTTPS URL of your agent. It must be allowlisted on the backend before it is called.">
+          <span className="field__label" title="HTTPS URL of your agent, or a connected agent configured on the backend. It must be allowlisted on the backend before it is called.">
             Endpoint
           </span>
           <input
             className="field__input"
             placeholder="Leave empty to use the demo agent"
+            list="agent-profiles"
             value={props.agentEndpoint}
             onChange={(event) => props.onAgentEndpointChange(event.target.value)}
           />
         </label>
+        <AgentProfileOptions id="agent-profiles" agents={props.agentProfiles} />
+        <AgentProfileHint agents={props.agentProfiles} endpoint={props.agentEndpoint} />
         <label className="field">
           <span className="field__label" title="Optional bearer token sent to your agent. It is never stored and is redacted from reports.">
             Authorization token
