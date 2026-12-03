@@ -39,6 +39,8 @@ test.describe('agent tabs', () => {
 
     await page.getByRole('button', { name: 'Settings' }).click()
     await expect(page.getByRole('heading', { name: 'Resilience judge' })).toBeVisible()
+    // The real backend starts with no LabGateway:Agents profiles.
+    await expect(page.getByText(/No connected agents are configured/)).toBeVisible()
     await page.screenshot({ path: `${screenshots}/09-settings.png`, fullPage: true })
 
     await goToTab(page, 'Run')
@@ -102,5 +104,49 @@ test.describe('agent tabs', () => {
     await expect(page.getByRole('cell', { name: /ExpiredAuth/ })).toBeVisible()
 
     await page.screenshot({ path: `${screenshots}/10-activity-history.png`, fullPage: true })
+  })
+
+  test('a connected agent configured on the backend can be picked as the agent under test', async ({ page }) => {
+    const supportBot = 'https://contoso.openai.azure.com/openai/v1/chat/completions'
+    // Only the agent list is stubbed; it mirrors the shape /api/lab/capabilities returns for LabGateway:Agents.
+    await page.route('**/api/lab/capabilities', (route) =>
+      route.fulfill({
+        json: {
+          agents: [
+            { endpoint: supportBot, name: 'Support bot', protocol: 'openai-chat', model: 'gpt-4.1', toolLoop: true, hostCredential: true, ready: true, errors: [] },
+            { endpoint: 'https://agents.example.com/a2a', name: 'Travel agent', protocol: 'a2a', model: null, toolLoop: false, hostCredential: false, ready: true, errors: [] },
+            {
+              endpoint: 'https://api.anthropic.com/v1/messages', name: 'Claude triage', protocol: 'anthropic-messages', model: null, toolLoop: true,
+              hostCredential: true, ready: false, errors: ['A model or deployment name (max 200 characters) is required for this protocol.'],
+            },
+          ],
+        },
+      }),
+    )
+    await page.goto('/')
+
+    await page.getByRole('button', { name: 'Settings' }).click()
+    const agents = page.getByRole('list', { name: 'Connected agents' })
+    await expect(agents.getByRole('listitem')).toHaveCount(3)
+    await expect(agents.getByRole('radio', { name: /Claude triage/ })).toBeDisabled()
+    await expect(agents).toContainText('A model or deployment name (max 200 characters) is required for this protocol.')
+    await expect(agents).toContainText('Agent2Agent (A2A)')
+    await agents.getByRole('radio', { name: /Support bot/ }).check()
+    await expect(page.getByLabel('Endpoint', { exact: true })).toHaveValue(supportBot)
+    await expect(page.getByRole('note')).toHaveText(
+      'Connected agent Support bot: OpenAI Chat Completions · gpt-4.1 · hosted tool loop · host credential.',
+    )
+    await page.screenshot({ path: `${screenshots}/13-connected-agents.png`, fullPage: true })
+
+    await goToTab(page, 'Run')
+    await expect(page.getByRole('complementary', { name: 'Chaos configuration' }).getByRole('note')).toContainText(
+      'Connected agent Support bot',
+    )
+
+    await goToTab(page, 'Laboratory')
+    await page.getByText('Agent connection & live boundary', { exact: true }).click()
+    await page.getByLabel('Agent endpoint', { exact: true }).fill(supportBot)
+    await page.getByLabel('Opt in to live tool gateway').check()
+    await expect(page.getByText(/hosts this connected model's tool loop/)).toBeVisible()
   })
 })

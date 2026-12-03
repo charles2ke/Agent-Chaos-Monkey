@@ -117,8 +117,8 @@ first and label it `security`.
 1. **The gateway is off by default.** External gateway calls only happen when
    `LabGateway__Enabled=true` is explicitly set. A blank agent endpoint must
    continue to use the controlled demo boundary, not any real connector.
-2. **Endpoints are exact-match allowlisted.** `LabGateway__AgentEndpoints__*`
-   and `LabGateway__Operations__*__Url` must be exact URLs. Do not add
+2. **Endpoints are exact-match allowlisted.** `LabGateway__AgentEndpoints__*`,
+   `LabGateway__Agents__*__Endpoint` and `LabGateway__Operations__*__Url` must be exact URLs. Do not add
    wildcard, prefix, regex, or "host-only" matching. URL credentials, query
    strings, and fragments are rejected.
 3. **`PublicBaseUrl` is trusted config, not a request header.** The public

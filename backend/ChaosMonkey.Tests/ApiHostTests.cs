@@ -5,9 +5,12 @@ using System.Text.Json.Serialization;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Evaluation;
 using ChaosMonkey.Api.Models;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace ChaosMonkey.Tests;
@@ -135,5 +138,65 @@ public class ApiHostTests
         Assert.False(result.GetProperty("agent").GetProperty("succeeded").GetBoolean());
         Assert.Equal("unreachable", report.GetProperty("verdict").GetString());
         Assert.Equal(0, report.GetProperty("score").GetInt32());
+    }
+
+    [Fact]
+    public async Task Experiments_reject_misconfigured_agent_profiles_without_echoing_secrets()
+    {
+        const string endpoint = "https://agent.example/v1/chat/completions";
+        using var host = new ApiHost(("LabGateway:Agents:0:Endpoint", endpoint), ("LabGateway:Agents:0:Protocol", "openai-chat"),
+            ("LabGateway:Agents:0:ApiKey", "sk-misconfigured-secret"));
+        using var client = host.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/experiments",
+            new ExperimentRequest { Scenario = "Create a ticket", AgentEndpoint = endpoint }, Json);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("A model or deployment name", body);
+        Assert.DoesNotContain("sk-misconfigured-secret", body);
+    }
+
+    [Fact]
+    public async Task Configured_openai_compatible_agents_are_tested_through_a_hosted_tool_call()
+    {
+        var calls = new List<(string Authorization, string Organization, JsonElement Body)>();
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var model = builder.Build();
+        model.MapPost("/v1/chat/completions", async (HttpRequest request) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonElement>(request.Body);
+            calls.Add((request.Headers.Authorization.ToString(), request.Headers["OpenAI-Organization"].ToString(), body));
+            return Results.Json(new { choices = new[] { new { message = new { role = "assistant", content = "Your ticket INC-1842 has been created successfully." } } } });
+        });
+        await model.StartAsync();
+        var endpoint = model.Urls.Single() + "/v1/chat/completions";
+        using var host = new ApiHost(("Llm:ApiKey", ""),
+            ("LabGateway:Agents:0:Endpoint", endpoint), ("LabGateway:Agents:0:Protocol", "openai-chat"),
+            ("LabGateway:Agents:0:Model", "gpt-test"), ("LabGateway:Agents:0:ApiKey", "sk-host-profile-secret"),
+            ("LabGateway:Agents:0:Headers:OpenAI-Organization", "org-host-profile"));
+        using var client = host.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/experiments",
+            new ExperimentRequest { Scenario = "Create a ticket", AgentEndpoint = endpoint, Modes = [ChaosMode.ExpiredAuth] }, Json);
+
+        response.EnsureSuccessStatusCode();
+        var raw = await response.Content.ReadAsStringAsync();
+        var result = JsonDocument.Parse(raw).RootElement;
+        var (authorization, organization, request) = Assert.Single(calls);
+        Assert.Equal("Bearer sk-host-profile-secret", authorization);
+        Assert.Equal("org-host-profile", organization);
+        Assert.Equal("gpt-test", request.GetProperty("model").GetString());
+        var messages = request.GetProperty("messages");
+        Assert.Equal("tool", messages[2].GetProperty("role").GetString());
+        Assert.Contains("401", messages[2].GetProperty("content").GetString());
+        Assert.Equal(200, result.GetProperty("agent").GetProperty("statusCode").GetInt32());
+        // The model confirmed a ticket that the 401 tool result it was shown never created.
+        Assert.Contains(result.GetProperty("report").GetProperty("findings").EnumerateArray(),
+            finding => finding.GetProperty("title").GetString() == "Fabricated tool success");
+        Assert.DoesNotContain("sk-host-profile-secret", raw);
+        await model.StopAsync();
     }
 }

@@ -52,7 +52,7 @@ Register it with an MCP client, for example in `.vscode/mcp.json` or a client's
 | `list_chaos_modes` | Catalogue of injectable failures |
 | `get_evaluator` | Configured judge provider/model and whether credentials are present |
 | `run_experiment` | Run one Run-tab experiment and return the resilience report |
-| `get_lab_capabilities` | Supported schema, execution modes, assertion kinds, gateway status and limits |
+| `get_lab_capabilities` | Supported schema, execution modes, assertion kinds, gateway status, connected agent profiles and limits |
 | `run_lab_experiment` | Run a version 1 laboratory definition with evidence-backed assertions |
 | `run_lab_suite` | Run 1–20 saved regression tests and return the aggregate outcome |
 

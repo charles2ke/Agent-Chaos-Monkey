@@ -203,7 +203,10 @@ server.registerTool(
         agentEndpoint: z
           .string()
           .optional()
-          .describe('HTTPS (or loopback HTTP) URL of the agent under test. Omit to use the built-in demo agent.'),
+          .describe(
+            'HTTPS (or loopback HTTP) URL of the agent under test. Endpoints of connected agents listed by ' +
+              'get_lab_capabilities are called through their platform protocol. Omit to use the built-in demo agent.',
+          ),
         evaluatorModel: z.string().max(200).optional().describe('Per-run override of the judge model.'),
       })
       .strict(),
@@ -233,7 +236,7 @@ server.registerTool(
     title: 'Get laboratory capabilities',
     description:
       'Report the supported laboratory schema, execution modes, fault modes, assertion kinds, gateway status, ' +
-      'allowlisted agent endpoints, operations and run limits.',
+      'allowlisted agent endpoints, connected agent profiles (platform protocol, model, readiness), operations and run limits.',
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: true },
   },

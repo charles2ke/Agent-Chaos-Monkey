@@ -1,3 +1,4 @@
+using ChaosMonkey.Api.Agents;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ChaosMonkey.Api.Lab;
@@ -36,7 +37,22 @@ public static class LabEndpoints
                 directLine = gateway.Options.Enabled && DirectLineAdapter.ConfigurationErrors(gateway.Options.DirectLine).Length == 0
             },
             controlledDemoAvailable = true,
-            agentEndpoints = gateway.Options.AgentEndpoints.Where(LabValidation.SafeUrl),
+            agentEndpoints = AgentProtocols.AllowedEndpoints(gateway.Options).Where(LabValidation.SafeUrl),
+            agentProtocols = AgentProtocols.All,
+            // Connection details only; credentials, headers and prompts never leave the host.
+            agents = gateway.Options.Agents.Where(a => LabValidation.SafeUrl(a.Endpoint))
+                .Select(a => (Profile: a, Errors: AgentProtocols.EndpointErrors(gateway.Options, a.Endpoint)))
+                .Select(x => new
+                {
+                    endpoint = x.Profile.Endpoint,
+                    name = string.IsNullOrWhiteSpace(x.Profile.Name) ? x.Profile.Endpoint : x.Profile.Name,
+                    protocol = x.Profile.Protocol,
+                    model = AgentProtocols.HostsToolLoop(x.Profile.Protocol) ? x.Profile.Model : null,
+                    toolLoop = AgentProtocols.HostsToolLoop(x.Profile.Protocol),
+                    hostCredential = !string.IsNullOrEmpty(x.Profile.ApiKey),
+                    ready = x.Errors.Length == 0,
+                    errors = x.Errors
+                }),
             operations = gateway.Options.Operations.Select(o => new { o.Connector, o.Operation }),
             limits = new { maxCallsPerRun = 32, maxRunSeconds = 90, maxFaults = 20, maxTurns = 10, maxSuiteTests = 20 },
             gatewayProtocol = new

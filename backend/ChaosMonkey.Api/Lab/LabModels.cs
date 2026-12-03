@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ChaosMonkey.Api.Agents;
 
 namespace ChaosMonkey.Api.Lab;
 
@@ -75,6 +76,8 @@ public sealed class LabGatewayOptions
     public bool Enabled { get; set; }
     public string? PublicBaseUrl { get; set; }
     public string[] AgentEndpoints { get; set; } = [];
+    /// <summary>Agents on other platforms, keyed by exact endpoint; each entry is also allowlisted.</summary>
+    public AgentProfile[] Agents { get; set; } = [];
     public UpstreamOperation[] Operations { get; set; } = [];
     public DirectLineOptions DirectLine { get; set; } = new();
 }
@@ -101,6 +104,10 @@ public sealed class UpstreamOperation
     public string Method { get; set; } = "POST";
     public string? BearerToken { get; set; }
     public string? SideEffectIdProperty { get; set; }
+    /// <summary>Tool description shown to chat-model agents whose tool loop the harness hosts.</summary>
+    public string? Description { get; set; }
+    /// <summary>JSON Schema object for the tool arguments shown to chat-model agents.</summary>
+    public string? ParametersSchema { get; set; }
 }
 
 public static class LabValidation

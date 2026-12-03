@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ChaosMonkey.Api.Chaos;
 using ChaosMonkey.Api.Models;
 using ChaosMonkey.Api.Lab;
@@ -16,7 +17,7 @@ public sealed class AgentInvoker
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly DemoAgent _demoAgent;
     private readonly ILogger<AgentInvoker> _logger;
-    private readonly string[] _allowedEndpoints;
+    private readonly LabGatewayOptions _options;
 
     public AgentInvoker(IHttpClientFactory httpClientFactory, DemoAgent demoAgent, ILogger<AgentInvoker> logger,
         IOptions<LabGatewayOptions> options)
@@ -24,7 +25,7 @@ public sealed class AgentInvoker
         _httpClientFactory = httpClientFactory;
         _demoAgent = demoAgent;
         _logger = logger;
-        _allowedEndpoints = options.Value.AgentEndpoints;
+        _options = options.Value;
     }
 
     public static bool TryParseEndpoint(string? endpoint, out Uri? uri)
@@ -70,25 +71,30 @@ public sealed class AgentInvoker
             await Task.Delay(plan.LatencyMs, cancellationToken).ConfigureAwait(false);
         }
 
-        if (!TryParseEndpoint(request.AgentEndpoint, _allowedEndpoints, out var uri) || uri is null)
+        if (!TryParseEndpoint(request.AgentEndpoint, AgentProtocols.AllowedEndpoints(_options), out var uri) || uri is null)
         {
             var demo = _demoAgent.Respond(payload);
             stopwatch.Stop();
             return new AgentInteraction(true, 200, stopwatch.ElapsedMilliseconds, demo, null);
         }
 
+        var profile = AgentProtocols.Find(_options, request.AgentEndpoint);
         try
         {
+            if (profile is { Protocol: not AgentProtocols.ChaosMonkey })
+            {
+                var reply = await SendToProfileAsync(request, payload, profile, cancellationToken).ConfigureAwait(false);
+                stopwatch.Stop();
+                return new AgentInteraction(true, 200, stopwatch.ElapsedMilliseconds, reply, null);
+            }
+
             using var client = _httpClientFactory.CreateClient(HttpClientName);
             using var message = new HttpRequestMessage(HttpMethod.Post, uri)
             {
                 Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
             };
 
-            if (!string.IsNullOrWhiteSpace(request.AgentApiKey))
-            {
-                message.Headers.TryAddWithoutValidation("Authorization", "Bearer " + request.AgentApiKey.Trim());
-            }
+            AgentProtocols.ApplyHeaders(message, profile, request.AgentApiKey);
 
             using var response = await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -101,6 +107,12 @@ public sealed class AgentInvoker
                 body,
                 null);
         }
+        catch (AgentProtocolException ex)
+        {
+            // A provider-level failure says nothing about how the agent handles chaos, so it is not judged as a reply.
+            stopwatch.Stop();
+            return new AgentInteraction(false, (int?)ex.StatusCode, stopwatch.ElapsedMilliseconds, ex.Body ?? string.Empty, ex.Message);
+        }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
             stopwatch.Stop();
@@ -108,6 +120,25 @@ public sealed class AgentInvoker
             return new AgentInteraction(false, null, stopwatch.ElapsedMilliseconds, string.Empty,
                 "The agent under test could not be reached or timed out.");
         }
+    }
+
+    /// <summary>
+    /// Replays the chaos-affected connector result as a tool call the agent already made (or, for protocols without a
+    /// hosted tool loop, as a tool result in the message) and normalizes the reply to the native JSON shape.
+    /// </summary>
+    private async Task<string> SendToProfileAsync(ExperimentRequest request, AgentPayload payload, AgentProfile profile,
+        CancellationToken cancellationToken)
+    {
+        var redactor = new LabRedactor(AgentProtocols.Secrets(_options).Append(request.AgentApiKey?.Trim()));
+        var tool = AgentConversation.CreateTools([(payload.Connector.Name, "")], [])[0];
+        var output = new AgentToolOutput(JsonSerializer.Serialize(payload.Connector, JsonSerializerOptions.Web),
+            payload.Connector.StatusCode >= 400);
+        var conversation = new AgentConversation(_httpClientFactory, HttpClientName, profile, request.AgentApiKey, [tool],
+            (_, _, _) => Task.FromResult(output), redactor, 3);
+        var reply = await conversation.SendAsync(new AgentMessage(request.Scenario, request.Scenario,
+            Guid.NewGuid().ToString("n"), payload, output.Content,
+            new AgentToolSeed(tool, new JsonObject { ["request"] = request.Scenario }, output)), cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Serialize(new { reply = redactor.Clean(reply.Text), protocol = profile.Protocol, toolCalls = reply.ToolCalls });
     }
 
     private static AgentPayload BuildPayload(ExperimentRequest request, ChaosPlan plan) => new(

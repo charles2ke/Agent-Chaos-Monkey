@@ -11,7 +11,7 @@
 [![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet&logoColor=white)](backend)
 [![React 19 + Vite](https://img.shields.io/badge/React-19%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend)
 
-[Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Resilience laboratory](#-resilience-laboratory)
+[Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [Any agent platform](docs/AGENT_PLATFORMS.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Resilience laboratory](#-resilience-laboratory)
 
 ---
 
@@ -82,6 +82,8 @@ Agent Chaos Monkey provides **resilience testing of AI agents**. Use Run for the
 - the raw agent response and connector trace
 
 There is a built-in `/api/demo-agent`, so you can demo everything without wiring up a real agent first.
+Agents built on other platforms, such as OpenAI-compatible APIs, Azure OpenAI, Anthropic, A2A agents or custom HTTP
+flows, connect through [host-configured profiles](#agents-on-any-platform).
 
 ### Guided runs in Run
 
@@ -203,7 +205,7 @@ from one of them:
 
 ![Laboratory screen with a versioned experiment definition and its evidence report](docs/images/tab-laboratory.png)
 
-![Settings screen, opened from the gear icon, with the agent endpoint, injected latency and evaluator model](docs/images/tab-settings.png)
+![Settings screen, opened from the gear icon, with the agent endpoint, connected agents, injected latency and evaluator model](docs/images/tab-settings.png)
 
 **Tooltips and small screens** — every panel, field and table column explains itself, and the same
 menu drives navigation on a phone:
@@ -234,7 +236,7 @@ ASP.NET Core Chaos API
    │      └── agent-layer faults (prompt injection, schema drift,
    │             truncated stream, context exhaustion, cascade)
    │
-   ├──────────────► Target agent (HTTPS POST, or Bot Framework Direct Line)
+   ├──────────────► Target agent (HTTPS POST, OpenAI / Anthropic / A2A / HTTP adapters, or Bot Framework Direct Line)
    │
    ▼
 Configurable LLM Evaluator
@@ -272,7 +274,7 @@ All packages are kept on their latest stable releases.
 | `POST` | `/api/demo-agent` | The built-in, deliberately imperfect agent |
 | `POST` | `/api/lab/run` | Run a version 1 definition with evidence-backed assertions |
 | `POST` | `/api/lab/suite` | Run a collection of saved regression tests |
-| `GET` | `/api/lab/capabilities` | Supported schema, fault modes, assertion kinds, available transports, gateway status and limits |
+| `GET` | `/api/lab/capabilities` | Supported schema, fault modes, assertion kinds, available transports, connected agent profiles, gateway status and limits |
 | `POST` | `/api/lab/gateway/{runId}` | Capability-scoped tool callback, available only during a run |
 
 ## ⚙️ Configuring the judge
@@ -430,14 +432,16 @@ server-side in the `LabGateway` configuration section:
 | Setting | Purpose |
 | --- | --- |
 | `LabGateway__Enabled=true` | Explicitly enable external gateway calls |
-| `LabGateway__PublicBaseUrl` | Trusted externally reachable URL of this API, never derived from a request Host header |
-| `LabGateway__AgentEndpoints__0` | Exact safe allowlisted agent URL, required for all external agent calls |
+| `LabGateway__PublicBaseUrl` | Trusted externally reachable URL of this API, never derived from a request Host header; not needed when the backend hosts the agent's tool loop |
+| `LabGateway__AgentEndpoints__0` | Exact safe allowlisted agent URL, required for external agent calls unless the endpoint has a `LabGateway:Agents` profile |
 | `LabGateway__Operations__0__Connector` | Connector identifier, e.g. `ServiceNow` |
 | `LabGateway__Operations__0__Operation` | Operation identifier, e.g. `CreateIncident` |
 | `LabGateway__Operations__0__Url` | Exact disposable test upstream URL |
 | `LabGateway__Operations__0__Method` | Fixed HTTP method, default `POST` |
 | `LabGateway__Operations__0__BearerToken` | Optional runtime upstream credential; never add it to definitions or source control |
 | `LabGateway__Operations__0__SideEffectIdProperty` | Top-level JSON string property identifying a created effect, e.g. `id` |
+| `LabGateway__Operations__0__Description` / `__ParametersSchema` | Optional tool description and JSON Schema object shown to chat-model agents |
+| `LabGateway__Agents__0__Endpoint` / `__Protocol` / `__Model` / `__ApiKey` | An agent on another platform, allowlisted by its exact endpoint; see [Agents on any platform](#agents-on-any-platform) |
 
 Use HTTPS outside loopback development. Neither endpoints nor mappings accept URL
 credentials, query strings, or fragments. Callers cannot choose an upstream URL,
@@ -504,6 +508,33 @@ call is mapped onto the same scoped gateway, so a run yields observed evidence r
 Full walkthrough and a ready-to-paste activity handler:
 [`docs/DIRECT_LINE.md`](docs/DIRECT_LINE.md) and
 [`examples/direct-line-agent/agent-handler.ts`](examples/direct-line-agent/agent-handler.ts).
+
+### Agents on any platform
+
+An agent that does not speak the native contract is connected by a host-configured
+`LabGateway:Agents` profile, keyed by its exact endpoint. The backend speaks the platform's protocol
+and keeps the credential server-side. Callers only pick the endpoint, and Settings lists every
+profile under **Connected agents**.
+
+| `Protocol` | Platforms | Tool loop |
+| --- | --- | --- |
+| `openai-chat` | OpenAI, Azure OpenAI v1 API, Ollama, vLLM, LiteLLM, Groq and other OpenAI-compatible servers | Hosted: every model tool call crosses the chaos boundary |
+| `openai-responses` | OpenAI Responses API | Hosted |
+| `anthropic-messages` | Anthropic Messages API | Hosted |
+| `a2a` | Agents exposing A2A JSON-RPC (0.3 or 1.0) | The agent's own |
+| `http` | Dify, Flowise, n8n or any JSON API, via `RequestTemplate` and `ReplyPath` | The agent's own |
+
+```bash
+LabGateway__Agents__0__Endpoint=https://api.openai.com/v1/chat/completions
+LabGateway__Agents__0__Protocol=openai-chat
+LabGateway__Agents__0__Model=gpt-4.1
+LabGateway__Agents__0__ApiKey=<key from your secret store>
+```
+
+For chat models, the harness hosts the tool loop. Each declared connector operation becomes a
+function tool, and the model's own calls, retries included, are faulted and recorded. Profiles,
+headers, the hosted-loop semantics, the limits and what has not been verified against live services
+are in [`docs/AGENT_PLATFORMS.md`](docs/AGENT_PLATFORMS.md).
 
 ### Headless suites and CI
 

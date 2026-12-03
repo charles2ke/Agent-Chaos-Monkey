@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
 import type { ChangeEvent } from 'react'
+import { findAgentProfile } from '../api'
+import type { AgentProfileInfo } from '../api'
 import { assertionKinds, defaultDefinition, faultModes, parseImport, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
 import type { Assertion, ExperimentDefinition, LabResult, SavedTest, TestStatus } from '../lab'
 import { simulateLab } from '../labSimulation'
+import { AgentProfileHint, AgentProfileOptions } from './AgentProfiles'
 import './laboratory.css'
 
 const staticDemo = import.meta.env.VITE_STATIC_DEMO === 'true'
@@ -15,7 +18,7 @@ function download(name: string, data: unknown) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export function LaboratoryPage() {
+export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentProfileInfo[] }) {
   const [initial] = useState(readStorage)
   const [definition, setDefinition] = useState<ExperimentDefinition>({ ...initial.definition, transport: 'simulation' })
   const [tests, setTests] = useState(initial.tests)
@@ -124,6 +127,7 @@ export function LaboratoryPage() {
   }
   const compare = history.find(h => h.id === compareId)
   const compareOther = history.find(h => h.id === compareOtherId)
+  const hostedToolLoop = findAgentProfile(agentProfiles, definition.agentEndpoint)?.toolLoop === true
   const patchAssertion = (index: number, patch: Partial<Assertion>) => change('assertions', definition.assertions.map((a, i) => i === index ? { ...a, ...patch } : a))
 
   return (
@@ -135,7 +139,7 @@ export function LaboratoryPage() {
       </header>
       <div className="lab-boundary">
         <strong>{definition.transport === 'simulation' ? 'SIMULATED · deterministic reference agent' : 'LIVE GATEWAY · explicit opt-in'}</strong>
-        <p>{definition.transport === 'simulation' ? 'No network or real side effects. Timing is virtual; scores describe only the scripted reference agent, never your endpoint. Version labels do not alter simulated behavior.' : 'Your agent must call the backend-provided scoped tool gateway and return observable evidence. Ordinary endpoint responses cannot prove connector faults were applied. Real calls may have real side effects.'}</p>
+        <p>{definition.transport === 'simulation' ? 'No network or real side effects. Timing is virtual; scores describe only the scripted reference agent, never your endpoint. Version labels do not alter simulated behavior.' : hostedToolLoop ? 'The backend hosts this connected model\'s tool loop: every tool call the model makes passes through the scoped chaos boundary to the configured upstream. Real calls may have real side effects.' : 'Your agent must call the backend-provided scoped tool gateway and return observable evidence. Ordinary endpoint responses cannot prove connector faults were applied. Real calls may have real side effects.'}</p>
         {staticDemo && <p>GitHub Pages: live gateway unavailable. All Laboratory simulations run locally in this browser.</p>}
       </div>
       {warning && <div role="status" className="lab-warning">{warning} {!storageEnabled && <button onClick={() => { setStorageEnabled(true); setWarning('') }}>Replace corrupt storage with current work</button>}</div>}
@@ -176,7 +180,9 @@ export function LaboratoryPage() {
           </fieldset>
           <details><summary>Agent connection & live boundary</summary>
             <label className="lab-check"><input type="checkbox" disabled={staticDemo} checked={definition.transport === 'gateway'} onChange={e => change('transport', e.target.checked ? 'gateway' : 'simulation')} />Opt in to live tool gateway</label>
-            <label>Agent endpoint<input type="url" value={definition.agentEndpoint ?? ''} placeholder="https://agent.example/run" maxLength={2048} onChange={e => change('agentEndpoint', e.target.value)} /></label>
+            <label>Agent endpoint<input type="url" list="lab-agent-profiles" value={definition.agentEndpoint ?? ''} placeholder="https://agent.example/run" maxLength={2048} onChange={e => change('agentEndpoint', e.target.value)} /></label>
+            <AgentProfileOptions id="lab-agent-profiles" agents={agentProfiles} />
+            <AgentProfileHint agents={agentProfiles} endpoint={definition.agentEndpoint} className="lab-hint" />
             <label>Agent API key (memory only)<input type="password" autoComplete="off" value={apiKey} onChange={e => setApiKey(e.target.value)} /></label>
             <p className="lab-hint">Credentials are never saved or exported. URL userinfo is rejected; query strings and fragments are removed from saved URLs. Use disposable test systems. Live auth recovery is an explicit harness signal, not an OAuth login.</p>
           </details>

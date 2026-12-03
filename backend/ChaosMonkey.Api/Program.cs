@@ -104,11 +104,17 @@ app.MapPost("/api/experiments", async (
 
     try
     {
-        AgentInvoker.TryParseEndpoint(request.AgentEndpoint, gatewayOptions.Value.AgentEndpoints, out _);
+        AgentInvoker.TryParseEndpoint(request.AgentEndpoint, AgentProtocols.AllowedEndpoints(gatewayOptions.Value), out _);
     }
     catch (ArgumentException ex)
     {
         return Results.BadRequest(new { error = ex.Message });
+    }
+
+    var profileErrors = AgentProtocols.EndpointErrors(gatewayOptions.Value, request.AgentEndpoint);
+    if (profileErrors.Length > 0)
+    {
+        return Results.BadRequest(new { error = string.Join(" ", profileErrors) });
     }
 
     var result = await runner.RunAsync(request, cancellationToken).ConfigureAwait(false);

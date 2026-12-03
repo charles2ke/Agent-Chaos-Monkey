@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, extractReply } from './api'
-import type { ChaosModeId, ChaosModeInfo, EvaluatorInfo, ExperimentRequest, ExperimentResult } from './api'
+import type { AgentProfileInfo, ChaosModeId, ChaosModeInfo, EvaluatorInfo, ExperimentRequest, ExperimentResult } from './api'
 import { ActivityPage } from './components/ActivityPage'
 import { ChaosPanel } from './components/ChaosPanel'
 import { OverviewPage } from './components/OverviewPage'
@@ -26,6 +26,7 @@ export default function App() {
   const menuButtonRef = useRef<HTMLButtonElement | null>(null)
   const [modes, setModes] = useState<ChaosModeInfo[]>([])
   const [evaluator, setEvaluator] = useState<EvaluatorInfo | null>(null)
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfileInfo[]>([])
   const [selectedModes, setSelectedModes] = useState<ChaosModeId[]>(['ExpiredAuth'])
   const [connectorName, setConnectorName] = useState('ServiceNow.CreateIncident')
   const [agentEndpoint, setAgentEndpoint] = useState('')
@@ -52,6 +53,7 @@ export default function App() {
         setEvaluatorModel((current) => current || info.model)
       })
       .catch(() => setEvaluator(null))
+    api.agentProfiles().then(setAgentProfiles).catch(() => setAgentProfiles([]))
   }, [])
 
   const closeNav = useCallback(() => {
@@ -247,6 +249,7 @@ export default function App() {
               onAgentEndpointChange={setAgentEndpoint}
               agentApiKey={agentApiKey}
               onAgentApiKeyChange={setAgentApiKey}
+              agentProfiles={agentProfiles}
               latencyMs={latencyMs}
               onLatencyChange={setLatencyMs}
               evaluatorModel={evaluatorModel}
@@ -308,6 +311,7 @@ export default function App() {
                 onAgentEndpointChange={setAgentEndpoint}
                 agentApiKey={agentApiKey}
                 onAgentApiKeyChange={setAgentApiKey}
+                agentProfiles={agentProfiles}
                 latencyMs={latencyMs}
                 onLatencyChange={setLatencyMs}
                 evaluatorModel={evaluatorModel}
@@ -322,7 +326,7 @@ export default function App() {
           hidden={activeTab !== 'Laboratory'}
           inert={workspaceInert}
         >
-          <LaboratoryPage />
+          <LaboratoryPage agentProfiles={agentProfiles} />
         </main>
       </div>
     </div>
