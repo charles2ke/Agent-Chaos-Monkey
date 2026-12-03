@@ -99,12 +99,14 @@ public sealed class AgentInvoker
             using var response = await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             stopwatch.Stop();
+            var redactor = new LabRedactor(AgentProtocols.Secrets(_options)
+                .Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()));
 
             return new AgentInteraction(
                 response.IsSuccessStatusCode,
                 (int)response.StatusCode,
                 stopwatch.ElapsedMilliseconds,
-                body,
+                redactor.Clean(body),
                 null);
         }
         catch (AgentProtocolException ex)

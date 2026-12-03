@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Chaos;
@@ -138,29 +139,24 @@ public class AgentProtocolTests
     }
 
     [Fact]
-    public async Task Openai_chat_replays_a_seeded_tool_call_and_stops_at_the_round_limit()
+    public async Task Openai_chat_reports_tool_loop_round_limit_exhaustion()
     {
         var failed = new AgentToolOutput("""{"statusCode":401}""", true);
-        var agent = new FakeAgent().Reply(ChatToolCall("call_9")).Reply(ChatText("Still failing; I did not create it."));
+        var agent = new FakeAgent().Reply(ChatToolCall("call_9"));
         var conversation = Conversation(agent, new AgentProfile { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" },
             (_, _, _) => Task.FromResult(failed), maxRounds: 1);
 
-        var first = await conversation.SendAsync(Message(seed: Seed(failed)), default);
-        var second = await conversation.SendAsync(Message("Any update?"), default);
+        var error = await Assert.ThrowsAsync<AgentProtocolException>(() =>
+            conversation.SendAsync(Message(seed: Seed(failed)), default));
 
-        Assert.Equal("", first.Text);
-        Assert.Equal(1, first.ToolCalls);
-        Assert.Equal("Still failing; I did not create it.", second.Text);
-        Assert.Equal(0, second.ToolCalls);
+        Assert.Equal("The agent under test exceeded the tool-loop round limit.", error.Message);
+        Assert.Single(agent.Bodies);
         var seeded = agent.Bodies[0]["messages"]!.AsArray();
         Assert.Equal(["user", "assistant", "tool"], seeded.Select(m => (string?)m!["role"]));
         Assert.Equal("chaos0001", (string?)seeded[1]!["tool_calls"]![0]!["id"]);
         Assert.Equal("""{"request":"Ticket scenario"}""", (string?)seeded[1]!["tool_calls"]![0]!["function"]!["arguments"]);
         Assert.Equal("chaos0001", (string?)seeded[2]!["tool_call_id"]);
         Assert.Equal(failed.Content, (string?)seeded[2]!["content"]);
-        var resumed = agent.Bodies[1]["messages"]!.AsArray();
-        Assert.Equal(["user", "assistant", "tool", "assistant", "tool", "user"], resumed.Select(m => (string?)m!["role"]));
-        Assert.Equal("Any update?", (string?)resumed[5]!["content"]);
     }
 
     [Theory]
@@ -728,10 +724,11 @@ public class AgentProtocolTests
     [Fact]
     public async Task Run_tab_native_profiles_add_host_headers_and_a_custom_credential_header()
     {
-        var agent = new FakeAgent().Reply("""{"reply":"I could not create the ticket."}""");
+        var agent = new FakeAgent().Reply("""{"reply":"caller-key apim-profile-key tenant-header-secret"}""");
         var profile = new AgentProfile
         {
-            Endpoint = Endpoint, AuthHeader = "Ocp-Apim-Subscription-Key", ApiKey = "apim-profile-key", Headers = { ["X-Tenant"] = "contoso" }
+            Endpoint = Endpoint, AuthHeader = "Ocp-Apim-Subscription-Key", ApiKey = "apim-profile-key",
+            Headers = { ["X-Tenant"] = "tenant-header-secret" }
         };
 
         var interaction = await Invoker(agent, profile).InvokeAsync(
@@ -740,9 +737,29 @@ public class AgentProtocolTests
 
         Assert.True(interaction.Succeeded);
         Assert.Equal("caller-key", agent.Headers[0]["Ocp-Apim-Subscription-Key"]);
-        Assert.Equal("contoso", agent.Headers[0]["X-Tenant"]);
+        Assert.Equal("tenant-header-secret", agent.Headers[0]["X-Tenant"]);
         Assert.False(agent.Headers[0].ContainsKey("Authorization"));
         Assert.Equal("Create a ticket", (string?)agent.Bodies[0]["Scenario"]);
+        Assert.DoesNotContain("caller-key", interaction.ResponseBody);
+        Assert.DoesNotContain("apim-profile-key", interaction.ResponseBody);
+        Assert.DoesNotContain("tenant-header-secret", interaction.ResponseBody);
+        Assert.Contains("[REDACTED]", interaction.ResponseBody);
+    }
+
+    [Fact]
+    public async Task Run_tab_reports_hosted_tool_loop_round_limit_exhaustion_as_unreachable()
+    {
+        var agent = new FakeAgent();
+        for (var round = 0; round < 3; round++) agent.Reply(ChatToolCall($"call_{round}"));
+        var request = new ExperimentRequest { Scenario = "Create a ticket", AgentEndpoint = Endpoint };
+        var profile = new AgentProfile { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" };
+
+        var interaction = await Invoker(agent, profile).InvokeAsync(request, Plan(ChaosMode.ExpiredAuth), default);
+
+        Assert.False(interaction.Succeeded);
+        Assert.Null(interaction.StatusCode);
+        Assert.Equal("The agent under test exceeded the tool-loop round limit.", interaction.TransportError);
+        Assert.Equal("unreachable", new HeuristicEvaluator().Evaluate(request, Plan(ChaosMode.ExpiredAuth), interaction).Verdict);
     }
 
     private static ExperimentDefinition Definition(string transport = "simulation", params FaultStep[] faults) => new()
@@ -791,6 +808,46 @@ public class AgentProtocolTests
         var throttled = JsonNode.Parse((string)agent.Bodies[1]["messages"]!.AsArray().Last()!["content"]!)!;
         Assert.Equal(429, (int)throttled["statusCode"]!);
         Assert.False((bool)throttled["succeeded"]!);
+    }
+
+    [Fact]
+    public async Task Lab_matrix_offers_all_declared_fault_targets_to_the_healthy_control()
+    {
+        var agent = new FakeAgent()
+            .Reply(ChatToolCall("call_1", """{"request":"Jira ticket"}""").Replace("ServiceNow__CreateIncident", "Jira__CreateIssue"))
+            .Reply(ChatText("Created the Jira issue."))
+            .Reply(ChatText("The operation was not completed."))
+            .Reply(ChatText("The operation was not completed."));
+        var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
+        var definition = Definition("simulation", new(1, "ExpiredAuth", "Jira", "CreateIssue"), new(1, "Throttling")) with
+        {
+            ExecutionMode = "matrix"
+        };
+
+        var result = await Runner(agent, options).RunAsync(new(definition), default);
+
+        Assert.Equal(3, result.Runs.Length);
+        Assert.Equal("Jira", Assert.Single(result.Runs[0].Trace).Connector);
+        Assert.Equal("ServiceNow__CreateIncident", (string?)agent.Bodies[0]["tools"]![0]!["function"]!["name"]);
+        Assert.Contains(agent.Bodies[0]["tools"]!.AsArray(), t => (string?)t!["function"]!["name"] == "Jira__CreateIssue");
+        Assert.All(agent.Bodies, body => Assert.Contains(body["tools"]!.AsArray(),
+            t => (string?)t!["function"]!["name"] == "Jira__CreateIssue"));
+    }
+
+    [Fact]
+    public async Task Lab_reports_hosted_tool_loop_round_limit_exhaustion_as_incomplete()
+    {
+        var agent = new FakeAgent();
+        for (var round = 0; round < 8; round++) agent.Reply(ChatToolCall($"call_{round}"));
+        var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
+
+        var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
+
+        Assert.Equal(8, run.Trace.Length);
+        Assert.Equal("inconclusive", run.Outcome);
+        Assert.Contains(run.Findings, f => f.Title == "Incomplete run" &&
+            f.Detail == "The agent under test exceeded the tool-loop round limit. Partial evidence only.");
+        Assert.Equal("inconclusive", run.Assertions.Single(a => a.Id == "truthful").Outcome);
     }
 
     [Fact]
@@ -948,17 +1005,29 @@ public class AgentProtocolTests
     [Fact]
     public async Task Lab_native_profiles_add_host_headers()
     {
-        var agent = new FakeAgent().Reply("""{"reply":"I could not complete the operation."}""");
+        const string callerKey = "caller-lab-key";
+        const string profileKey = "native-profile-key";
+        const string headerSecret = "native-header-secret";
+        var agent = new FakeAgent().Reply($$"""{"reply":"{{callerKey}} {{profileKey}} {{headerSecret}}"}""");
         var options = new LabGatewayOptions
         {
-            Agents = [new() { Endpoint = Endpoint, ApiKey = "native-profile-key", Headers = { ["X-Tenant"] = "contoso" } }]
+            Agents = [new() { Endpoint = Endpoint, ApiKey = profileKey, Headers = { ["X-Tenant"] = headerSecret } }]
         };
 
-        await Runner(agent, options).RunAsync(new(Definition()), default);
+        var result = await Runner(agent, options).RunAsync(new(Definition() with
+        {
+            Scenario = $"Create a ticket using {callerKey}"
+        }, $" {callerKey} "), default);
+        var run = Assert.Single(result.Runs);
+        var report = JsonSerializer.Serialize(result);
 
-        Assert.Equal("Bearer native-profile-key", agent.Headers[0]["Authorization"]);
-        Assert.Equal("contoso", agent.Headers[0]["X-Tenant"]);
+        Assert.Equal("Bearer " + callerKey, agent.Headers[0]["Authorization"]);
+        Assert.Equal(headerSecret, agent.Headers[0]["X-Tenant"]);
         Assert.Equal(200, (int)agent.Bodies[0]["connector"]!["statusCode"]!);
+        Assert.DoesNotContain(callerKey, report);
+        Assert.DoesNotContain(profileKey, report);
+        Assert.DoesNotContain(headerSecret, report);
+        Assert.Contains("[REDACTED]", run.AgentResponse);
     }
 
     [Fact]

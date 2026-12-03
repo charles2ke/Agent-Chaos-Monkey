@@ -36,7 +36,8 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             runs.Add(await RunOneAsync(request, definition.ExecutionMode == "sequence" ? "Ordered sequence" : active.FirstOrDefault()?.Mode ?? "Healthy control", active, skipped, token));
         }
         var redactor = new LabRedactor(gateway.Options.Operations.Select(o => o.BearerToken)
-            .Append(request.AgentApiKey).Append(gateway.Options.DirectLine.Secret).Concat(AgentProtocols.Secrets(gateway.Options)));
+            .Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()).Append(gateway.Options.DirectLine.Secret)
+            .Concat(AgentProtocols.Secrets(gateway.Options)));
         var safeDefinition = definition with
         {
             Name = redactor.Clean(definition.Name), Scenario = redactor.Clean(definition.Scenario),

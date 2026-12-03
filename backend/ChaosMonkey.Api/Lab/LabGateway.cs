@@ -135,12 +135,12 @@ public sealed class BoundarySession
         _active = active;
         _clients = clients;
         _upstreams = options.Operations;
-        _targets = active.Select(f => (f.Connector ?? definition.Connector, f.Operation ?? definition.Operation))
+        _targets = definition.Faults.Select(f => (f.Connector ?? definition.Connector, f.Operation ?? definition.Operation))
             .Append((definition.Connector, definition.Operation)).ToHashSet();
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _lifetime.CancelAfter(TimeSpan.FromSeconds(90));
         Redactor = new LabRedactor(options.Operations.Select(o => o.BearerToken)
-            .Append(apiKey).Append(Capability).Append(options.DirectLine.Secret).Concat(AgentProtocols.Secrets(options)));
+            .Append(apiKey).Append(apiKey?.Trim()).Append(Capability).Append(options.DirectLine.Secret).Concat(AgentProtocols.Secrets(options)));
         _faults.AddRange(active.Select(f => Evidence(f, "planned",
             $"Scheduled for {f.Connector ?? definition.Connector}.{f.Operation ?? definition.Operation} invocation {f.Invocation}.")));
         _faults.AddRange(skipped.Select(f => Evidence(f, "skipped", "Not selected: single execution applies only the first fault.")));

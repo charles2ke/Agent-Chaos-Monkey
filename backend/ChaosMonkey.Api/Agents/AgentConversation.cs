@@ -113,6 +113,8 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
             foreach (var call in requested) results.Add((call.Id, await ExecuteAsync(call, token)));
             calls += requested.Length;
             AddResults(results);
+            if (round == maxRounds - 1)
+                throw new AgentProtocolException("The agent under test exceeded the tool-loop round limit.");
         }
         return new(text, calls);
     }
