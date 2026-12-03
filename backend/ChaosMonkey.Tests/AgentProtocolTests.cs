@@ -193,6 +193,22 @@ public class AgentProtocolTests
     }
 
     [Fact]
+    public async Task Provider_errors_redact_decoded_json_strings_and_sensitive_fields()
+    {
+        const string apiKey = "profile+credential123";
+        const string body = """{"error":{"message":"Invalid key profile\u002Bcredential123","api_key":"provider-secret"}}""";
+        var agent = new FakeAgent().Reply(body, HttpStatusCode.Unauthorized);
+        var profile = new AgentProfile { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test", ApiKey = apiKey };
+
+        var error = await Assert.ThrowsAsync<AgentProtocolException>(() => Conversation(agent, profile).SendAsync(Message(), default));
+        var redacted = JsonNode.Parse(error.Body!)!;
+
+        Assert.DoesNotContain(apiKey, error.Body);
+        Assert.Equal("Invalid key [REDACTED]", (string?)redacted["error"]?["message"]);
+        Assert.Equal("[REDACTED]", (string?)redacted["error"]?["api_key"]);
+    }
+
+    [Fact]
     public async Task Openai_responses_echo_output_items_and_answer_function_calls()
     {
         var agent = new FakeAgent()

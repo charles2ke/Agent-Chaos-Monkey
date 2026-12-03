@@ -398,9 +398,19 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
 
     private string Safe(string raw)
     {
-        var clean = redactor.Clean(raw);
+        string clean;
+        try { clean = redactor.Clean(RedactJsonStrings(JsonNode.Parse(raw))?.ToJsonString() ?? raw); }
+        catch (JsonException) { clean = redactor.Clean(raw); }
         return clean.Length > 2000 ? clean[..2000] : clean;
     }
+
+    private JsonNode? RedactJsonStrings(JsonNode? node) => node switch
+    {
+        JsonObject obj => new JsonObject(obj.Select(p => KeyValuePair.Create(p.Key, RedactJsonStrings(p.Value)))),
+        JsonArray array => new JsonArray(array.Select(RedactJsonStrings).ToArray()),
+        JsonValue value when value.TryGetValue<string>(out var text) => JsonValue.Create(redactor.Clean(text)),
+        _ => node?.DeepClone()
+    };
 
     private static JsonElement Prop(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : default;
