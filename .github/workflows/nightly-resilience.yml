@@ -33,6 +33,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Restore and compile here so the readiness wait below only covers API startup; a cold
+      # `dotnet run` can take longer than that wait on hosted runners.
+      - name: Build API
+        run: dotnet build backend/ChaosMonkey.Api
       - name: Run regression suite
         shell: bash
         env:
@@ -80,14 +84,43 @@ jobs:
             }
           }
           NODE
-          dotnet run --project backend/ChaosMonkey.Api --no-launch-profile --urls http://localhost:5249 > /tmp/chaos-api.log 2>&1 &
+          dotnet run --project backend/ChaosMonkey.Api --no-build --no-launch-profile --urls http://localhost:5249 > /tmp/chaos-api.log 2>&1 &
           api_pid=$!
           trap 'kill "$api_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..60}; do
-            if curl --fail --silent http://localhost:5249/api/health > /dev/null; then break; fi
-            if ! kill -0 "$api_pid" 2>/dev/null; then exit 2; fi
-            sleep 1
+          api_ready=false
+          readiness_deadline_ms=$(( $(date +%s%3N) + 60000 ))
+          while :; do
+            now_ms=$(date +%s%3N)
+            remaining_ms=$((readiness_deadline_ms - now_ms))
+            (( remaining_ms > 0 )) || break
+            connect_timeout_ms=2000
+            (( remaining_ms < connect_timeout_ms )) && connect_timeout_ms=$remaining_ms
+            max_time_ms=5000
+            (( remaining_ms < max_time_ms )) && max_time_ms=$remaining_ms
+            printf -v connect_timeout '%d.%03d' "$((connect_timeout_ms / 1000))" "$((connect_timeout_ms % 1000))"
+            printf -v max_time '%d.%03d' "$((max_time_ms / 1000))" "$((max_time_ms % 1000))"
+            if curl --fail --silent --connect-timeout "$connect_timeout" --max-time "$max_time" http://localhost:5249/api/health > /dev/null; then
+              api_ready=true
+              break
+            fi
+            if ! kill -0 "$api_pid" 2>/dev/null; then break; fi
+            now_ms=$(date +%s%3N)
+            remaining_ms=$((readiness_deadline_ms - now_ms))
+            (( remaining_ms > 0 )) || break
+            sleep_ms=1000
+            (( remaining_ms < sleep_ms )) && sleep_ms=$remaining_ms
+            printf -v sleep_duration '%d.%03d' "$((sleep_ms / 1000))" "$((sleep_ms % 1000))"
+            sleep "$sleep_duration"
           done
+          if [ "$api_ready" != true ]; then
+            if kill -0 "$api_pid" 2>/dev/null; then
+              echo "::error::The API did not serve /api/health within 60 seconds; the suite was not run."
+            else
+              echo "::error::The API exited before serving /api/health; the suite was not run."
+            fi
+            tail -50 /tmp/chaos-api.log >&2 || true
+            exit 2
+          fi
           status=0
           node cli/run-suite.mjs "$suite_path" --output results --timeout-ms "$TIMEOUT_MS" || status=$?
           node cli/summarize-results.mjs results/chaos-results.json --title "Nightly: $suite_display" >> "$GITHUB_STEP_SUMMARY"
