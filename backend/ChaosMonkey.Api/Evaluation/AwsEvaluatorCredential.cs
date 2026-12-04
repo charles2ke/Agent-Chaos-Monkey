@@ -14,7 +14,7 @@ public interface IAwsEvaluatorCredential
 
 /// <summary>
 /// Uses the default AWS credential chain, so the same code works with environment credentials, a shared profile,
-/// IAM Roles Anywhere, a web identity, an ECS task role or an EC2 instance profile, without storing secrets.
+/// an ECS task role, EKS Pod Identity or an EC2 instance profile, without storing secrets.
 /// </summary>
 public sealed class AwsDefaultChainEvaluatorCredential : IAwsEvaluatorCredential
 {

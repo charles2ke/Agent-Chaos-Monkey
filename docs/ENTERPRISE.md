@@ -110,10 +110,24 @@ of your UI deployments — the wildcard is never used.
 The LLM judge is optional; without it the harness falls back to a heuristic evaluator
 and `/api/health/ready` reports `heuristic-only`. When you do configure it:
 
-- Prefer **Azure OpenAI with Entra ID** (`Llm__Provider=azure`). The host refuses to use
-  an API key for that provider, so a managed identity is the only credential in play.
+- Prefer a keyless provider: **Azure OpenAI with Entra ID** (`Llm__Provider=azure`) or
+  **Amazon Bedrock with AWS IAM** (`Llm__Provider=bedrock`). The host refuses to use an API key
+  for either, so a managed identity or an IAM role is the only credential in play, and
+  `/api/evaluator` reports `authentication` as `entra-id` or `aws-iam`.
 - For key-based providers, inject `Llm__ApiKey` (or `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
   from your secret store. Never bake it into an image or a config file in source control.
+
+### Data residency and sovereignty
+
+When both the judge and the agents under test must stay in your own data center, an
+[AWS AI Factory](https://aws.amazon.com/about-aws/global-infrastructure/ai-factories/) runs
+Amazon Bedrock inference there. Point `Llm__BaseUrl` at the factory's Bedrock endpoint and
+allowlist the factory-hosted agents by exact HTTPS URL; see
+[Deploying to AWS or an AWS AI Factory](DEPLOY_AWS.md). To show where judging happened,
+`GET /api/evaluator` reports the judge's `endpointHost`, and every run saves it as
+`report.evaluatorEndpointHost` next to `report.evaluatorModel`. Only the host name is recorded,
+never a URL, key or AWS credential. This has been tested against a fake Bedrock endpoint only,
+not against an AI Factory.
 
 ## Supply chain and change management
 
@@ -142,6 +156,6 @@ customer content or secrets into run definitions.
 - [ ] Liveness and readiness probes wired into the platform
 - [ ] `LabGateway__Enabled` left `false` unless you are driving a real agent, and every
       `AgentEndpoints`/`Agents`/`Operations` entry reviewed as an exact allowlist entry
-- [ ] Judge credentials injected at runtime, Entra ID preferred
+- [ ] Judge credentials injected at runtime, Entra ID or AWS IAM preferred
 - [ ] Container image pinned to a digest or released tag
 - [ ] Correlation ids captured in your log pipeline
