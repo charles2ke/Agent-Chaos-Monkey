@@ -121,7 +121,9 @@ USER $APP_UID
 ```
 
 The file must be a PEM certificate with a `.crt` extension. .NET on Linux reads the system trust store, so the
-judge and agent clients then trust the factory endpoints.
+judge and agent clients then trust the factory endpoints. This derived image was checked only to build. What was
+tested end to end, outside a container, is pointing `SSL_CERT_FILE` at a PEM bundle of the system CAs plus a private
+CA: the `bedrock` judge then reached a fake Bedrock endpoint over HTTPS with a certificate from that CA.
 
 ## 5. Deployment checklist
 
