@@ -326,6 +326,35 @@ public class AgentProtocolTests
         Assert.Equal("caller-key", agent.Headers[0]["x-api-key"]);
     }
 
+    [Theory]
+    [InlineData(AgentProtocols.OpenAiChat, null, null, "{}")]
+    [InlineData(AgentProtocols.OpenAiChat, 2048, null, """{"max_tokens":2048}""")]
+    [InlineData(AgentProtocols.OpenAiChat, 8192, "medium", """{"max_completion_tokens":8192,"reasoning_effort":"medium"}""")]
+    [InlineData(AgentProtocols.OpenAiChat, null, "xhigh", """{"reasoning_effort":"xhigh"}""")]
+    [InlineData(AgentProtocols.OpenAiResponses, null, null, "{}")]
+    [InlineData(AgentProtocols.OpenAiResponses, 8192, "high", """{"max_output_tokens":8192,"reasoning":{"effort":"high"}}""")]
+    [InlineData(AgentProtocols.AnthropicMessages, null, null, """{"max_tokens":1024}""")]
+    public async Task Output_cap_and_reasoning_effort_are_sent_only_when_configured(string protocol, int? maxTokens, string? effort, string expected)
+    {
+        var reply = protocol switch
+        {
+            AgentProtocols.OpenAiChat => ChatText("Done."),
+            AgentProtocols.OpenAiResponses => """{"output":[{"type":"message","content":[{"type":"output_text","text":"Done."}]}]}""",
+            _ => """{"content":[{"type":"text","text":"Done."}]}"""
+        };
+        var agent = new FakeAgent().Reply(reply);
+        var profile = new AgentProfile { Endpoint = Endpoint, Protocol = protocol, Model = "model-test", MaxTokens = maxTokens, ReasoningEffort = effort };
+
+        var sent = await Conversation(agent, profile).SendAsync(Message(), default);
+
+        Assert.Empty(AgentProtocols.ConfigurationErrors(profile));
+        Assert.Equal("Done.", sent.Text);
+        var options = new JsonObject(agent.Bodies[0].AsObject()
+            .Where(p => p.Key is "max_tokens" or "max_completion_tokens" or "max_output_tokens" or "reasoning_effort" or "reasoning")
+            .Select(p => KeyValuePair.Create(p.Key, p.Value?.DeepClone())));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), options), options.ToJsonString());
+    }
+
     [Fact]
     public async Task A2a_v03_polls_tasks_and_continues_interrupted_ones_in_the_same_context()
     {
@@ -541,12 +570,13 @@ public class AgentProtocolTests
         {
             Endpoint = "http://agent.example/run", Name = new string('n', 101), Protocol = "grpc", ProtocolVersion = "1.0",
             MaxTokens = 0, SystemPrompt = new string('p', 16001), ApiKey = "secret-api-key\n", AuthHeader = "Host",
-            AuthScheme = "Bearer token", Headers = { ["Content-Type"] = "secret-header-value" }, RequestTemplate = "[]", ReplyPath = "a..b"
+            AuthScheme = "Bearer token", Headers = { ["Content-Type"] = "secret-header-value" }, RequestTemplate = "[]", ReplyPath = "a..b",
+            ReasoningEffort = "secret-effort"
         };
 
         var errors = AgentProtocols.ConfigurationErrors(invalid);
 
-        Assert.Equal(13, errors.Length);
+        Assert.Equal(14, errors.Length);
         Assert.All(errors, e => Assert.DoesNotContain("secret", e));
         Assert.Contains("Agent protocol must be one of: chaos-monkey, openai-chat, openai-responses, anthropic-messages, a2a, http.", errors);
         Assert.Contains("AuthHeader must be a valid, non-reserved HTTP header name.", errors);
@@ -559,6 +589,7 @@ public class AgentProtocolTests
         const string model = "A model or deployment name (max 200 characters) is required for this protocol.";
         const string template = "RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}} or {{payload}} placeholders.";
         const string replyPath = "ReplyPath must be dot-separated property names, array indexes or * wildcards.";
+        const string effort = "ReasoningEffort applies only to the openai-chat and openai-responses protocols and must be a lowercase word such as low, medium or high.";
         var many = new AgentProfile { Endpoint = Endpoint };
         for (var n = 0; n < 21; n++) many.Headers[$"X-Header-{n}"] = "value";
         var cases = new (AgentProfile Profile, string Error)[]
@@ -576,7 +607,10 @@ public class AgentProtocolTests
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, RequestTemplate = """{"q":"{{secret}}"}""" }, template),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, RequestTemplate = "{\"q\":\"" + new string('q', 16384) + "\"}" }, template),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = "" }, replyPath),
-            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = new string('a', 501) }, replyPath)
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = new string('a', 501) }, replyPath),
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.AnthropicMessages, Model = "claude", ReasoningEffort = "high" }, effort),
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt", ReasoningEffort = "High" }, effort),
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt", ReasoningEffort = new string('x', 21) }, effort)
         };
         foreach (var (profile, error) in cases) Assert.Equal([error], AgentProtocols.ConfigurationErrors(profile));
 

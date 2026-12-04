@@ -15,8 +15,8 @@ Laboratory definition's `agentEndpoint`, through the headless runner or through 
 | `Protocol` | What the backend sends | Tool loop | Typical platforms |
 | --- | --- | --- | --- |
 | `chaos-monkey` (default) | The native chaos payload as a JSON POST | The agent's own, via the gateway callback | Agents written for this harness, [`examples/sample-agent`](../examples/sample-agent/README.md) |
-| `openai-chat` | Chat Completions request with every declared operation as a function tool | **Hosted by the harness** | OpenAI, Azure OpenAI v1 API, Ollama, vLLM, LiteLLM, LM Studio, Groq, OpenRouter, other OpenAI-compatible servers |
-| `openai-responses` | Responses API request with function tools | **Hosted by the harness** | OpenAI Responses API and compatible servers |
+| `openai-chat` | Chat Completions request with every declared operation as a function tool | **Hosted by the harness** | OpenAI, Azure OpenAI v1 API, Amazon Bedrock (for example [Amazon Ergo](#amazon-ergo)), Ollama, vLLM, LiteLLM, LM Studio, Groq, OpenRouter, other OpenAI-compatible servers |
+| `openai-responses` | Responses API request with function tools | **Hosted by the harness** | OpenAI Responses API, Amazon Bedrock and compatible servers |
 | `anthropic-messages` | Messages API request with tools | **Hosted by the harness** | Anthropic API and compatible gateways |
 | `a2a` | A2A JSON-RPC `message/send` (0.3) or `SendMessage` (1.0) | The agent's own | Any agent that exposes an A2A JSON-RPC endpoint |
 | `http` | A JSON body rendered from `RequestTemplate`; the reply is read from `ReplyPath` | The agent's own | Dify, Flowise, n8n webhooks and custom REST agents |
@@ -65,7 +65,8 @@ LabGateway__Agents__0__ApiKey=<key from your secret store>
 | `AuthScheme` | Overrides the scheme, for example `Bearer`. An empty value sends the raw key. |
 | `Headers` | Up to 20 static headers, for example `OpenAI-Organization`, `anthropic-version` or `A2A-Version`. Framing, hop-by-hop and `Content-*` headers, and the credential header itself, are rejected. |
 | `SystemPrompt` | Optional system prompt of up to 16000 characters, used by the chat-model protocols. |
-| `MaxTokens` | Anthropic `max_tokens`, from 1 to 128000 (default 1024). |
+| `MaxTokens` | Output token cap, from 1 to 128000. `anthropic-messages` sends it as `max_tokens` (default 1024). `openai-chat` sends it as `max_tokens`, or as `max_completion_tokens` when `ReasoningEffort` is set; `openai-responses` sends `max_output_tokens`. Without it, the OpenAI protocols send no cap. |
+| `ReasoningEffort` | `openai-chat` and `openai-responses` only: a lowercase effort such as `low`, `medium` or `high`, sent as `reasoning_effort` or `reasoning.effort`. Accepted values depend on the model. |
 | `ProtocolVersion` | `a2a` only: `0.3` (default) or `1.0`. Version 1.0 also sends `A2A-Version: 1.0`. |
 | `RequestTemplate` | `http` only: a JSON object of up to 16384 characters using the placeholders below. Without it, the native chaos payload is posted. |
 | `ReplyPath` | `http` only: dot-separated properties, array indexes or `*` wildcards that locate the reply, for example `answer` or `outputs.*.text`. Without it, the reply text is extracted heuristically. |
@@ -125,6 +126,53 @@ LabGateway__Agents__5__ApiKey=<app key>
 LabGateway__Agents__5__RequestTemplate='{"inputs":{},"query":"{{input}}","response_mode":"blocking","user":"{{sessionId}}"}'
 LabGateway__Agents__5__ReplyPath=answer
 ```
+
+### Amazon Ergo
+
+[Amazon Ergo 1.0](https://github.com/aws-samples/amazon-ai-samples/tree/main/Ergo) is a reasoning model. Amazon
+Bedrock serves it through OpenAI-compatible Chat Completions and Responses endpoints, so it connects with
+`openai-chat` or `openai-responses` and a
+[Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html). The key is sent as a bearer
+token, so no request signing is needed.
+
+```bash
+# Amazon Ergo on Amazon Bedrock through Chat Completions. Use the Region you call from.
+LabGateway__Agents__6__Endpoint=https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions
+LabGateway__Agents__6__Protocol=openai-chat
+LabGateway__Agents__6__Model=global.amazon.ergo-1.0
+LabGateway__Agents__6__ApiKey=<Bedrock API key>
+LabGateway__Agents__6__MaxTokens=8192
+LabGateway__Agents__6__ReasoningEffort=medium
+
+# The open-weights model served by vLLM on loopback, started with:
+#   vllm serve Amazon-FMR/Ergo --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo
+LabGateway__Agents__7__Endpoint=http://localhost:8000/v1/chat/completions
+LabGateway__Agents__7__Protocol=openai-chat
+LabGateway__Agents__7__Model=Amazon-FMR/Ergo
+LabGateway__Agents__7__MaxTokens=8192
+```
+
+- Use an inference profile ID: `global.amazon.ergo-1.0` (any commercial Region) or `us.amazon.ergo-1.0` (US
+  Regions only). The base ID `amazon.ergo-1.0` returns HTTP 400.
+- Set `MaxTokens` to at least 8192. Reasoning tokens count toward the cap, and a smaller one can end before the
+  answer. Bedrock also reserves the full cap against your quota for every request, so an HTTP 429 means lowering
+  it or requesting more quota.
+- `ReasoningEffort` accepts `low`, `medium`, `high`, `xhigh` or `max` on Bedrock. Ergo always reasons, so `none`
+  is rejected. Higher effort is slower, and a Laboratory run is bounded to 90 seconds with up to 8 model rounds
+  per turn.
+- For the Responses API, use `https://bedrock-runtime.<region>.amazonaws.com/openai/v1/responses` with
+  `openai-responses`. `MaxTokens` and `ReasoningEffort` are then sent as `max_output_tokens` and
+  `reasoning.effort`, and reasoning items are passed back verbatim between tool rounds.
+- Start vLLM with the `ergo` tool-call and reasoning parsers shown above, so tool calls and reasoning are separated
+  from the reply. vLLM accepts `reasoning_effort`, but whether Ergo's chat template applies it has not been
+  checked.
+- Responses larger than 64 KiB are rejected. If the server returns the reasoning text with the reply, a very large
+  `MaxTokens` can exceed that limit.
+- Short-term Bedrock API keys expire after at most 12 hours and work only in the Region that issued them. Token
+  refresh is not implemented, so use a long-term key for unattended runs, or rotate the configured key.
+
+To use Ergo as the resilience judge instead, see
+[Amazon Ergo on Amazon Bedrock](../README.md#amazon-ergo-on-amazon-bedrock) in the README.
 
 ## How each protocol is tested
 
@@ -207,3 +255,5 @@ agent rather than judged as a reply.
   shapes follow the public API references and the A2A specification.
 - In particular, it is not verified whether every OpenAI-compatible server, or the Responses API,
   accepts the replayed tool call that the Run tab inserts into the conversation.
+- The [Amazon Ergo](#amazon-ergo) settings follow the AWS Ergo samples and the vLLM Ergo parsers. They have not
+  been run against Amazon Bedrock or a self-hosted Ergo server.

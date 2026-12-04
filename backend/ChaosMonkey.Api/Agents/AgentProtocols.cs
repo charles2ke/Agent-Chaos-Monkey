@@ -21,7 +21,10 @@ public sealed class AgentProfile
     public string? AuthScheme { get; set; }
     public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string? SystemPrompt { get; set; }
-    public int MaxTokens { get; set; } = 1024;
+    /// <summary>Output token cap. anthropic-messages requires one and defaults to 1024; the OpenAI protocols send it only when set.</summary>
+    public int? MaxTokens { get; set; }
+    /// <summary>openai-chat and openai-responses only: a reasoning effort such as low, medium or high.</summary>
+    public string? ReasoningEffort { get; set; }
     public string? RequestTemplate { get; set; }
     public string? ReplyPath { get; set; }
 }
@@ -73,6 +76,9 @@ public static class AgentProtocols
         if (profile.ProtocolVersion is not null && !(profile.Protocol == A2A && profile.ProtocolVersion is "0.3" or "1.0"))
             errors.Add("ProtocolVersion applies only to the a2a protocol and must be 0.3 or 1.0.");
         if (profile.MaxTokens is < 1 or > 128000) errors.Add("MaxTokens must be between 1 and 128000.");
+        if (!string.IsNullOrEmpty(profile.ReasoningEffort) && !(profile.Protocol is OpenAiChat or OpenAiResponses &&
+                profile.ReasoningEffort.Length <= 20 && profile.ReasoningEffort.All(char.IsAsciiLetterLower)))
+            errors.Add("ReasoningEffort applies only to the openai-chat and openai-responses protocols and must be a lowercase word such as low, medium or high.");
         if (profile.SystemPrompt?.Length > 16000) errors.Add("SystemPrompt exceeds 16000 characters.");
         if (!Printable(profile.ApiKey)) errors.Add("ApiKey must be printable ASCII of at most 4096 characters.");
         if (!string.IsNullOrEmpty(profile.AuthHeader) && !HeaderName(profile.AuthHeader))

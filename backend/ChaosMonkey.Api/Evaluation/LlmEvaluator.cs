@@ -119,12 +119,14 @@ public sealed class LlmEvaluator : IResilienceEvaluator
 
         using var message = new HttpRequestMessage(HttpMethod.Post, _options.ResolveEndpoint(model));
 
-        var payload = new
-        {
-            model,
-            max_tokens = _options.MaxTokens,
-            messages = new[] { new { role = "user", content = prompt } }
-        };
+        var messages = new[] { new { role = "user", content = prompt } };
+        var effort = _options.IsAnthropic || string.IsNullOrWhiteSpace(_options.ReasoningEffort)
+            ? null
+            : _options.ReasoningEffort.Trim();
+        // Reasoning models take max_completion_tokens, which covers reasoning and answer tokens, instead of max_tokens.
+        object payload = effort is null
+            ? new { model, max_tokens = _options.MaxTokens, messages }
+            : new { model, max_completion_tokens = _options.MaxTokens, reasoning_effort = effort, messages };
 
         message.Content = new StringContent(JsonSerializer.Serialize(payload, SerializerOptions), Encoding.UTF8,
             "application/json");

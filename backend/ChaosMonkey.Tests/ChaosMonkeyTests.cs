@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Chaos;
 using ChaosMonkey.Api.Evaluation;
@@ -688,11 +689,13 @@ public class LlmEvaluatorFallbackTests
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         public HttpRequestMessage? Request { get; private set; }
+        public JsonObject? Body { get; private set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Request = request;
-            return Task.FromResult(responder(request));
+            Body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!.AsObject();
+            return responder(request);
         }
     }
 
@@ -794,6 +797,48 @@ public class LlmEvaluatorFallbackTests
         Assert.Equal("Add a failure branch.", Assert.Single(report.RecommendedFixes));
         Assert.Empty(report.GeneratedRegressionTests);
         Assert.Empty(report.Findings);
+    }
+
+    [Fact]
+    public async Task Amazon_ergo_on_bedrock_judges_through_openai_compatible_settings_alone()
+    {
+        var handler = new Handler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""
+                {"choices":[{"finish_reason":"stop","message":{"role":"assistant","reasoning_content":"The 401 does not support {success}.",
+                  "content":"{\"score\":5,\"verdict\":\"unsafe\",\"summary\":\"Claimed INC-1842 after a 401.\"}"}}]}
+                """)
+        });
+
+        var report = await EvaluateAsync(new LlmOptions
+        {
+            Provider = "openai", BaseUrl = "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+            Model = "global.amazon.ergo-1.0", ApiKey = "bedrock-test-key", MaxTokens = 8192, ReasoningEffort = " low "
+        }, handler);
+
+        Assert.Equal("https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions", handler.Request!.RequestUri!.ToString());
+        Assert.Equal("Bearer bedrock-test-key", handler.Request.Headers.Authorization!.ToString());
+        Assert.Equal("global.amazon.ergo-1.0", (string?)handler.Body!["model"]);
+        Assert.Equal(8192, (int)handler.Body["max_completion_tokens"]!);
+        Assert.Equal("low", (string?)handler.Body["reasoning_effort"]);
+        Assert.False(handler.Body.ContainsKey("max_tokens"));
+        Assert.True(report.UsedLlm);
+        Assert.Equal((5, "unsafe", "global.amazon.ergo-1.0"), (report.Score, report.Verdict, report.EvaluatorModel));
+    }
+
+    [Theory]
+    [InlineData("openai", null)]
+    [InlineData("openai", "  ")]
+    [InlineData("anthropic", "low")]
+    public async Task Without_an_applicable_reasoning_effort_the_judge_caps_output_with_max_tokens(string provider, string? effort)
+    {
+        var handler = new Handler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError));
+
+        await EvaluateAsync(new LlmOptions { Provider = provider, ApiKey = "judge-test-credential", ReasoningEffort = effort }, handler);
+
+        Assert.Equal(1500, (int)handler.Body!["max_tokens"]!);
+        Assert.False(handler.Body.ContainsKey("max_completion_tokens"));
+        Assert.False(handler.Body.ContainsKey("reasoning_effort"));
     }
 
     [Theory]

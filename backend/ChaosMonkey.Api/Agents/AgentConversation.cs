@@ -183,7 +183,7 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
         var messages = new JsonArray();
         if (!string.IsNullOrEmpty(profile.SystemPrompt)) messages.Add(new JsonObject { ["role"] = "system", ["content"] = profile.SystemPrompt });
         foreach (var item in _history) messages.Add(item!.DeepClone());
-        var root = await PostJsonAsync(new JsonObject
+        var request = new JsonObject
         {
             ["model"] = profile.Model,
             ["messages"] = messages,
@@ -192,7 +192,12 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
                 ["type"] = "function",
                 ["function"] = new JsonObject { ["name"] = t.Name, ["description"] = t.Description, ["parameters"] = t.Parameters.DeepClone() }
             }).ToArray())
-        }, token);
+        };
+        var effort = string.IsNullOrEmpty(profile.ReasoningEffort) ? null : profile.ReasoningEffort;
+        // Reasoning models take max_completion_tokens, which covers reasoning and answer tokens, instead of max_tokens.
+        if (profile.MaxTokens is { } cap) request[effort is null ? "max_tokens" : "max_completion_tokens"] = cap;
+        if (effort is not null) request["reasoning_effort"] = effort;
+        var root = await PostJsonAsync(request, token);
         var message = Prop(Items(Prop(root, "choices")).FirstOrDefault(), "message");
         if (message.ValueKind != JsonValueKind.Object) throw Unexpected(root);
         var content = Prop(message, "content");
@@ -220,6 +225,8 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
             }).ToArray())
         };
         if (!string.IsNullOrEmpty(profile.SystemPrompt)) request["instructions"] = profile.SystemPrompt;
+        if (profile.MaxTokens is { } cap) request["max_output_tokens"] = cap;
+        if (!string.IsNullOrEmpty(profile.ReasoningEffort)) request["reasoning"] = new JsonObject { ["effort"] = profile.ReasoningEffort };
         var root = await PostJsonAsync(request, token);
         if (Prop(root, "error").ValueKind == JsonValueKind.Object)
             throw new AgentProtocolException("The agent under test returned an error response.", _status, Safe(root.GetRawText()));
@@ -240,7 +247,7 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
         var request = new JsonObject
         {
             ["model"] = profile.Model,
-            ["max_tokens"] = profile.MaxTokens,
+            ["max_tokens"] = profile.MaxTokens ?? 1024,
             ["messages"] = new JsonArray(_history.Select(i => i!.DeepClone()).ToArray()),
             ["tools"] = new JsonArray(tools.Select(t => (JsonNode)new JsonObject
             {
