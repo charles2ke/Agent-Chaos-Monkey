@@ -177,7 +177,7 @@ export function OverviewPage({ modes, evaluator, section }: OverviewPageProps) {
               {evaluator
                 ? `Runs on ${evaluator.provider} · ${evaluator.model}${
                     evaluator.configured
-                      ? '.'
+                      ? `${evaluator.endpointHost ? ` at ${evaluator.endpointHost}` : ''}.`
                       : ', without credentials, so the deterministic rule-based judge scores the run.'
                   }`
                 : 'Evaluator unavailable. Start the backend, or use the published static demo where the deterministic judge runs in the browser.'}

@@ -14,11 +14,14 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.Configure<LlmOptions>(builder.Configuration.GetSection(LlmOptions.SectionName));
 builder.Services.PostConfigure<LlmOptions>(options =>
 {
-    // The Azure provider authenticates with Entra ID, so an ambient key is never picked up for it.
-    options.ApiKey = options.IsAzure
+    // The Azure and Bedrock providers authenticate with Entra ID or AWS IAM, so no key is ever picked up for them.
+    options.ApiKey = options.IsKeyless
         ? null
         : options.ApiKey ?? Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY")
                          ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    options.Region = (string.IsNullOrWhiteSpace(options.Region)
+        ? Environment.GetEnvironmentVariable("AWS_REGION") ?? Environment.GetEnvironmentVariable("AWS_DEFAULT_REGION")
+        : options.Region)?.Trim();
 });
 
 builder.Services.ConfigureHttpJsonOptions(options =>
@@ -44,6 +47,7 @@ builder.Services.AddSingleton<DemoAgent>();
 builder.Services.AddSingleton<AgentInvoker>();
 builder.Services.AddSingleton<HeuristicEvaluator>();
 builder.Services.AddSingleton<IEvaluatorCredential, EntraIdEvaluatorCredential>();
+builder.Services.AddSingleton<IAwsEvaluatorCredential, AwsDefaultChainEvaluatorCredential>();
 builder.Services.AddSingleton<IResilienceEvaluator, LlmEvaluator>();
 builder.Services.AddSingleton<ExperimentRunner>();
 
@@ -84,8 +88,10 @@ app.MapGet("/api/evaluator", (IOptions<LlmOptions> options) => Results.Ok(new
     provider = options.Value.Provider,
     model = options.Value.IsAzure ? options.Value.DeploymentOrModel : options.Value.Model,
     configured = options.Value.IsConfigured,
-    // Reported so a reviewer can confirm that no key is in play for the Azure provider.
-    authentication = options.Value.IsAzure ? "entra-id" : "api-key"
+    // A host name only, so a reviewer can confirm where judging happens without seeing a full URL.
+    endpointHost = options.Value.EndpointHost,
+    // Reported so a reviewer can confirm that no key is in play for the Azure and Bedrock providers.
+    authentication = options.Value.Authentication
 }));
 
 app.MapPost("/api/demo-agent", (AgentPayload payload, DemoAgent agent) =>
