@@ -34,6 +34,13 @@ public sealed class LlmOptions
 
     public int MaxTokens { get; set; } = 1500;
 
+    /// <summary>
+    /// Optional reasoning effort, such as low, medium or high, for a reasoning model behind the openai or azure
+    /// provider. When set, requests carry reasoning_effort and cap output with max_completion_tokens instead of
+    /// max_tokens. The anthropic provider ignores it.
+    /// </summary>
+    public string? ReasoningEffort { get; set; }
+
     public int TimeoutSeconds { get; set; } = 90;
 
     public bool IsAnthropic => string.Equals(Provider, "anthropic", StringComparison.OrdinalIgnoreCase);

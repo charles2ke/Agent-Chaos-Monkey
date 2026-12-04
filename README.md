@@ -283,12 +283,15 @@ The resilience judge runs on any configurable LLM: the backend speaks both the A
 
 | Variable | Value |
 | --- | --- |
-| `Llm__Provider` | `anthropic` \| `openai` \| `azure` (`openai` also covers any OpenAI-compatible gateway: Ollama, vLLM) |
+| `Llm__Provider` | `anthropic` \| `openai` \| `azure` (`openai` also covers any OpenAI-compatible gateway: Ollama, vLLM, Amazon Bedrock) |
 | `Llm__Model` | Model name, e.g. `claude-opus-4-1-20250805` or `gpt-4.1` |
 | `Llm__ApiKey` | Falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. Ignored by the `azure` provider |
 | `Llm__BaseUrl` | Optional override, e.g. `http://localhost:11434/v1`; required for `azure` (`https://<resource>.openai.azure.com`) |
 | `Llm__Deployment` | Azure OpenAI / AI Foundry deployment name (`azure` provider only) |
 | `Llm__ApiVersion` | Azure REST API version, default `2024-10-21` |
+| `Llm__MaxTokens` | Output token cap for the judge's reply, default `1500`. A reasoning model's reasoning tokens count toward it |
+| `Llm__ReasoningEffort` | Optional, for a reasoning model behind `openai` or `azure`: e.g. `low`, `medium` or `high`. When set, requests carry `reasoning_effort` and cap output with `max_completion_tokens` instead of `max_tokens`. With `azure`, set `Llm__ApiVersion` to `2024-12-01-preview` or later. Ignored by `anthropic` |
+| `Llm__TimeoutSeconds` | Judge request timeout, default `90` (5–600) |
 
 ### Azure OpenAI / AI Foundry with Entra ID
 
@@ -312,6 +315,29 @@ dashboards:
 ```bash
 node cli/export-azure-eval.mjs results/chaos-results.json --output results/azure-eval
 ```
+
+### Amazon Ergo on Amazon Bedrock
+
+[Amazon Ergo 1.0](https://github.com/aws-samples/amazon-ai-samples/tree/main/Ergo) is a reasoning model that Amazon
+Bedrock serves through an OpenAI-compatible endpoint, so the `openai` provider and a
+[Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) are enough:
+
+```bash
+export Llm__Provider=openai
+export Llm__BaseUrl=https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1   # the Region you call from
+export Llm__Model=global.amazon.ergo-1.0          # or us.amazon.ergo-1.0; the base ID amazon.ergo-1.0 is rejected
+export Llm__ApiKey="$AWS_BEARER_TOKEN_BEDROCK"    # Bedrock API key, sent as a bearer token
+export Llm__MaxTokens=8192                        # Ergo reasons first; a smaller cap can end before the answer
+export Llm__ReasoningEffort=low                   # low | medium | high | xhigh | max (Ergo rejects none)
+dotnet run --project backend/ChaosMonkey.Api
+```
+
+Bedrock reserves the full `Llm__MaxTokens` against your quota for every request, so an HTTP 429 means lowering it
+or requesting more quota. Short-term Bedrock API keys expire after at most 12 hours. For a self-hosted Ergo served by
+vLLM, set `Llm__BaseUrl=http://localhost:8000/v1` and `Llm__Model=Amazon-FMR/Ergo` instead, and start vLLM with
+`--reasoning-parser ergo` so the reasoning stays out of the reply. To test an agent built on Ergo, see
+[Amazon Ergo](docs/AGENT_PLATFORMS.md#amazon-ergo). These settings follow the AWS Ergo samples and are tested
+against a local fake only, not against Bedrock or vLLM.
 
 > [!NOTE]
 > When no credentials are present, a deterministic rule-based judge scores the run instead, so the demo always works offline.
@@ -518,8 +544,8 @@ profile under **Connected agents**.
 
 | `Protocol` | Platforms | Tool loop |
 | --- | --- | --- |
-| `openai-chat` | OpenAI, Azure OpenAI v1 API, Ollama, vLLM, LiteLLM, Groq and other OpenAI-compatible servers | Hosted: every model tool call crosses the chaos boundary |
-| `openai-responses` | OpenAI Responses API | Hosted |
+| `openai-chat` | OpenAI, Azure OpenAI v1 API, Amazon Bedrock (e.g. Amazon Ergo), Ollama, vLLM, LiteLLM, Groq and other OpenAI-compatible servers | Hosted: every model tool call crosses the chaos boundary |
+| `openai-responses` | OpenAI Responses API, Amazon Bedrock | Hosted |
 | `anthropic-messages` | Anthropic Messages API | Hosted |
 | `a2a` | Agents exposing A2A JSON-RPC (0.3 or 1.0) | The agent's own |
 | `http` | Dify, Flowise, n8n or any JSON API, via `RequestTemplate` and `ReplyPath` | The agent's own |
@@ -532,9 +558,10 @@ LabGateway__Agents__0__ApiKey=<key from your secret store>
 ```
 
 For chat models, the harness hosts the tool loop. Each declared connector operation becomes a
-function tool, and the model's own calls, retries included, are faulted and recorded. Profiles,
-headers, the hosted-loop semantics, the limits and what has not been verified against live services
-are in [`docs/AGENT_PLATFORMS.md`](docs/AGENT_PLATFORMS.md).
+function tool, and the model's own calls, retries included, are faulted and recorded. Reasoning
+models such as [Amazon Ergo](docs/AGENT_PLATFORMS.md#amazon-ergo) also take `MaxTokens` and
+`ReasoningEffort`. Profiles, headers, the hosted-loop semantics, the limits and what has not been
+verified against live services are in [`docs/AGENT_PLATFORMS.md`](docs/AGENT_PLATFORMS.md).
 
 ### Headless suites and CI
 
