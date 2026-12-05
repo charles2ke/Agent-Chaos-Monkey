@@ -21,6 +21,7 @@ export function ReportCard({ result }: { result: ExperimentResult }) {
           <p className="report__summary">{report.summary}</p>
           <p className="report__model">
             Judged by {report.evaluatorModel}
+            {report.evaluatorEndpointHost ? ` at ${report.evaluatorEndpointHost}` : ''}
             {report.usedLlm ? '' : ' (deterministic rules)'}
           </p>
         </div>

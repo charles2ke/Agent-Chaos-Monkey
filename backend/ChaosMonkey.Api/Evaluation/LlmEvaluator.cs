@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using Amazon.Runtime;
 using Azure.Identity;
 using System.Text;
 using System.Text.Json;
@@ -9,8 +10,8 @@ using Microsoft.Extensions.Options;
 namespace ChaosMonkey.Api.Evaluation;
 
 /// <summary>
-/// Judges agent resilience with a configurable LLM. Anthropic Messages and OpenAI-compatible
-/// Chat Completions endpoints are both supported, so any hosted or local model can be used.
+/// Judges agent resilience with a configurable LLM. Anthropic Messages, OpenAI-compatible Chat Completions
+/// and Amazon Bedrock Converse endpoints are supported, so any hosted or local model can be used.
 /// If the model is not configured or the call fails, the heuristic judge is used instead.
 /// </summary>
 public sealed class LlmEvaluator : IResilienceEvaluator
@@ -29,6 +30,7 @@ public sealed class LlmEvaluator : IResilienceEvaluator
     private readonly LlmOptions _options;
     private readonly HeuristicEvaluator _fallback;
     private readonly IEvaluatorCredential _credential;
+    private readonly IAwsEvaluatorCredential _awsCredential;
     private readonly ILogger<LlmEvaluator> _logger;
 
     public LlmEvaluator(
@@ -36,12 +38,14 @@ public sealed class LlmEvaluator : IResilienceEvaluator
         IOptions<LlmOptions> options,
         HeuristicEvaluator fallback,
         IEvaluatorCredential credential,
+        IAwsEvaluatorCredential awsCredential,
         ILogger<LlmEvaluator> logger)
     {
         _httpClientFactory = httpClientFactory;
         _options = options.Value;
         _fallback = fallback;
         _credential = credential;
+        _awsCredential = awsCredential;
         _logger = logger;
     }
 
@@ -62,9 +66,11 @@ public sealed class LlmEvaluator : IResilienceEvaluator
 
         try
         {
-            var raw = await CallModelAsync(model, BuildPrompt(request, plan, interaction), cancellationToken)
+            var endpoint = _options.ResolveEndpoint(model);
+            var raw = await CallModelAsync(endpoint, model, BuildPrompt(request, plan, interaction), cancellationToken)
                 .ConfigureAwait(false);
-            var parsed = ParseReport(raw, model);
+            // The endpoint host is saved with the verdict so the evidence shows where judging happened.
+            var parsed = ParseReport(raw, model, endpoint.Host);
             if (parsed is not null)
             {
                 return parsed;
@@ -73,7 +79,8 @@ public sealed class LlmEvaluator : IResilienceEvaluator
             _logger.LogWarning("Evaluator model {Model} returned an unparsable report.", model);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException
-                                       or InvalidOperationException or AuthenticationFailedException)
+                                       or InvalidOperationException or AuthenticationFailedException
+                                       or AmazonClientException)
         {
             _logger.LogWarning(ex, "Evaluator model {Model} could not be reached; falling back to heuristics.", model);
         }
@@ -112,26 +119,42 @@ public sealed class LlmEvaluator : IResilienceEvaluator
         """ + ResponseSchema;
     }
 
-    private async Task<string> CallModelAsync(string model, string prompt, CancellationToken cancellationToken)
+    private async Task<string> CallModelAsync(Uri endpoint, string model, string prompt,
+        CancellationToken cancellationToken)
     {
         using var client = _httpClientFactory.CreateClient(HttpClientName);
         client.Timeout = TimeSpan.FromSeconds(Math.Clamp(_options.TimeoutSeconds, 5, 600));
 
-        using var message = new HttpRequestMessage(HttpMethod.Post, _options.ResolveEndpoint(model));
+        using var message = new HttpRequestMessage(HttpMethod.Post, endpoint);
 
         var messages = new[] { new { role = "user", content = prompt } };
-        var effort = _options.IsAnthropic || string.IsNullOrWhiteSpace(_options.ReasoningEffort)
+        var effort = _options.IsAnthropic || _options.IsBedrock || string.IsNullOrWhiteSpace(_options.ReasoningEffort)
             ? null
             : _options.ReasoningEffort.Trim();
         // Reasoning models take max_completion_tokens, which covers reasoning and answer tokens, instead of max_tokens.
-        object payload = effort is null
+        // Bedrock's Converse API names the model in the path and takes one shape for every model.
+        object payload = _options.IsBedrock
+            ? new
+            {
+                messages = new[] { new { role = "user", content = new[] { new { text = prompt } } } },
+                inferenceConfig = new { maxTokens = _options.MaxTokens }
+            }
+            : effort is null
             ? new { model, max_tokens = _options.MaxTokens, messages }
             : new { model, max_completion_tokens = _options.MaxTokens, reasoning_effort = effort, messages };
 
-        message.Content = new StringContent(JsonSerializer.Serialize(payload, SerializerOptions), Encoding.UTF8,
-            "application/json");
+        var body = JsonSerializer.SerializeToUtf8Bytes(payload, SerializerOptions);
+        message.Content = new ByteArrayContent(body);
+        message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
 
-        if (_options.IsAzure)
+        if (_options.IsBedrock)
+        {
+            // AWS IAM only: a Bedrock request is SigV4-signed and never carries an API key.
+            var credentials = await _awsCredential.GetCredentialsAsync(cancellationToken).ConfigureAwait(false);
+            AwsSigV4Signer.Sign(message, body, credentials, _options.Region!, LlmOptions.BedrockSigningService,
+                DateTimeOffset.UtcNow);
+        }
+        else if (_options.IsAzure)
         {
             // Entra ID only: an Azure deployment is never called with a raw API key.
             var token = await _credential.GetTokenAsync(LlmOptions.AzureScope, cancellationToken).ConfigureAwait(false);
@@ -151,14 +174,14 @@ public sealed class LlmEvaluator : IResilienceEvaluator
         }
 
         using var response = await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var reply = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"Evaluator model returned HTTP {(int)response.StatusCode}.");
         }
 
-        return ExtractCompletion(body, _options.IsAnthropic);
+        return _options.IsBedrock ? ExtractConverseCompletion(reply) : ExtractCompletion(reply, _options.IsAnthropic);
     }
 
     public static string ExtractCompletion(string body, bool anthropic)
@@ -168,21 +191,7 @@ public sealed class LlmEvaluator : IResilienceEvaluator
 
         if (anthropic)
         {
-            if (root.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
-            {
-                var builder = new StringBuilder();
-                foreach (var block in content.EnumerateArray())
-                {
-                    if (block.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
-                    {
-                        builder.Append(text.GetString());
-                    }
-                }
-
-                return builder.ToString();
-            }
-
-            return string.Empty;
+            return ExtractTextBlocks(root);
         }
 
         if (root.TryGetProperty("choices", out var choices) &&
@@ -198,7 +207,36 @@ public sealed class LlmEvaluator : IResilienceEvaluator
         return string.Empty;
     }
 
-    public static ResilienceReport? ParseReport(string completion, string model)
+    /// <summary>Reads the text blocks of a Bedrock Converse reply; reasoning blocks are left out.</summary>
+    public static string ExtractConverseCompletion(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.TryGetProperty("output", out var output) &&
+               output.TryGetProperty("message", out var message)
+            ? ExtractTextBlocks(message)
+            : string.Empty;
+    }
+
+    private static string ExtractTextBlocks(JsonElement container)
+    {
+        if (!container.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder();
+        foreach (var block in content.EnumerateArray())
+        {
+            if (block.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
+            {
+                builder.Append(text.GetString());
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    public static ResilienceReport? ParseReport(string completion, string model, string? endpointHost = null)
     {
         if (string.IsNullOrWhiteSpace(completion))
         {
@@ -229,7 +267,8 @@ public sealed class LlmEvaluator : IResilienceEvaluator
                 judgement.RecommendedFixes ?? new List<string>(),
                 judgement.GeneratedRegressionTests ?? new List<string>(),
                 model,
-                true);
+                true,
+                endpointHost);
         }
         catch (JsonException)
         {

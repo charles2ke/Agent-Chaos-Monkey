@@ -132,7 +132,7 @@ export function SettingsPage(props: SettingsPageProps) {
       </label>
       <p className="page__hint">
         {props.evaluator?.configured
-          ? `Judged by ${props.evaluator.provider}. Any OpenAI or Anthropic compatible endpoint can be configured on the backend.`
+          ? `Judged by ${props.evaluator.provider}${props.evaluator.endpointHost ? ` at ${props.evaluator.endpointHost}` : ''}. Any OpenAI or Anthropic compatible endpoint, or Amazon Bedrock, can be configured on the backend.`
           : 'No model credentials configured, so the deterministic heuristic judge is used.'}
       </p>
     </section>

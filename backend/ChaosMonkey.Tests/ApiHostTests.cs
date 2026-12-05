@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Amazon.Runtime;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Evaluation;
 using ChaosMonkey.Api.Models;
@@ -63,6 +65,53 @@ public class ApiHostTests
         Assert.Equal("chaos-judge", evaluator.GetProperty("model").GetString());
         Assert.True(evaluator.GetProperty("configured").GetBoolean());
         Assert.Null(host.Services.GetRequiredService<IOptions<LlmOptions>>().Value.ApiKey);
+    }
+
+    [Theory]
+    [InlineData(307)]
+    [InlineData(308)]
+    public async Task Judge_client_does_not_follow_cross_host_redirects(int statusCode)
+    {
+        var received = new List<(string Body, string Token)>();
+        var redirected = 0;
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var model = builder.Build();
+        model.MapPost("/v1/chat/completions", async (HttpContext context) =>
+        {
+            using var reader = new StreamReader(context.Request.Body);
+            received.Add((await reader.ReadToEndAsync(), context.Request.Headers["x-amz-security-token"].ToString()));
+            context.Response.StatusCode = statusCode;
+            context.Response.Headers.Location = model.Urls.Single().Replace("127.0.0.1", "localhost") + "/redirected";
+        });
+        model.MapPost("/redirected", () => { redirected++; return Results.Ok(); });
+        await model.StartAsync();
+
+        using var host = new ApiHost(("Llm:Provider", "openai"), ("Llm:BaseUrl", model.Urls.Single() + "/v1"),
+            ("Llm:Model", "judge"), ("Llm:ApiKey", ""));
+        using var api = host.CreateClient();
+        using var judge = host.Services.GetRequiredService<IHttpClientFactory>().CreateClient(LlmEvaluator.HttpClientName);
+        using var signed = new HttpRequestMessage(HttpMethod.Post, model.Urls.Single() + "/v1/chat/completions");
+        var body = Encoding.UTF8.GetBytes("private judge prompt");
+        signed.Content = new ByteArrayContent(body);
+        AwsSigV4Signer.Sign(signed, body, new ImmutableCredentials("AKIDEXAMPLE", "test-secret", "test-session-token"),
+            "us-west-2", "bedrock", DateTimeOffset.UtcNow);
+
+        using var redirectResponse = await judge.SendAsync(signed);
+        var response = await api.PostAsJsonAsync("/api/experiments",
+            new ExperimentRequest { Scenario = "Create a ticket", Modes = [ChaosMode.ExpiredAuth] }, Json);
+
+        Assert.Equal(statusCode, (int)redirectResponse.StatusCode);
+        response.EnsureSuccessStatusCode();
+        var report = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("report");
+        Assert.False(report.GetProperty("usedLlm").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, report.GetProperty("evaluatorEndpointHost").ValueKind);
+        Assert.Equal(2, received.Count);
+        Assert.Equal(("private judge prompt", "test-session-token"), received[0]);
+        Assert.Contains("Create a ticket", received[1].Body);
+        Assert.Equal(0, redirected);
+        await model.StopAsync();
     }
 
     [Fact]

@@ -256,6 +256,7 @@ All packages are kept on their latest stable releases.
 | Backend | xunit / xunit.runner.visualstudio | `2.9.3` / `4.0.1` |
 | Backend | coverlet.collector | `10.1.1` |
 | Backend | Azure.Identity | `1.21.0` |
+| Backend | AWSSDK.Core | `4.1.1.3` |
 | Frontend | react / react-dom | `19.3.1` |
 | Frontend | vite / @vitejs/plugin-react | `8.3.8` / `6.3.0` |
 | Frontend | typescript | `7.0.2` |
@@ -269,7 +270,7 @@ All packages are kept on their latest stable releases.
 | `GET` | `/api/health` | Liveness |
 | `GET` | `/api/health/ready` | Readiness: judge configuration, gateway state and the active deployment guardrails |
 | `GET` | `/api/chaos-modes` | Catalogue of injectable failures |
-| `GET` | `/api/evaluator` | Configured provider/model and whether credentials are present |
+| `GET` | `/api/evaluator` | Configured provider, model, endpoint host and authentication (`api-key`, `entra-id` or `aws-iam`) |
 | `POST` | `/api/experiments` | Run an experiment and return the resilience report |
 | `POST` | `/api/demo-agent` | The built-in, deliberately imperfect agent |
 | `POST` | `/api/lab/run` | Run a version 1 definition with evidence-backed assertions |
@@ -279,18 +280,19 @@ All packages are kept on their latest stable releases.
 
 ## ⚙️ Configuring the judge
 
-The resilience judge runs on any configurable LLM: the backend speaks both the Anthropic Messages API and the OpenAI-compatible Chat Completions API, so a hosted or a local model can be plugged in. Configure it through the `Llm` section of `backend/ChaosMonkey.Api/appsettings.json` or via environment variables:
+The resilience judge runs on any configurable LLM: the backend speaks the Anthropic Messages API, the OpenAI-compatible Chat Completions API and the Amazon Bedrock Converse API, so a hosted or a local model can be plugged in. Configure it through the `Llm` section of `backend/ChaosMonkey.Api/appsettings.json` or via environment variables:
 
 | Variable | Value |
 | --- | --- |
-| `Llm__Provider` | `anthropic` \| `openai` \| `azure` (`openai` also covers any OpenAI-compatible gateway: Ollama, vLLM, Amazon Bedrock) |
+| `Llm__Provider` | `anthropic` \| `openai` \| `azure` \| `bedrock` (`openai` also covers any OpenAI-compatible gateway: Ollama, vLLM, Amazon Bedrock with an API key; `bedrock` is keyless, with AWS IAM) |
 | `Llm__Model` | Model name, e.g. `claude-opus-4-1-20250805` or `gpt-4.1` |
-| `Llm__ApiKey` | Falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. Ignored by the `azure` provider |
-| `Llm__BaseUrl` | Optional override, e.g. `http://localhost:11434/v1`; required for `azure` (`https://<resource>.openai.azure.com`) |
+| `Llm__ApiKey` | Falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. Ignored by the `azure` and `bedrock` providers |
+| `Llm__BaseUrl` | Optional override, e.g. `http://localhost:11434/v1`; required for `azure` (`https://<resource>.openai.azure.com`); optional HTTPS Bedrock Runtime endpoint for `bedrock`, e.g. one inside an AWS AI Factory |
+| `Llm__Region` | AWS Region for `bedrock`, used to sign requests and for the default endpoint `https://bedrock-runtime.<region>.amazonaws.com`. Falls back to `AWS_REGION` / `AWS_DEFAULT_REGION` |
 | `Llm__Deployment` | Azure OpenAI / AI Foundry deployment name (`azure` provider only) |
 | `Llm__ApiVersion` | Azure REST API version, default `2024-10-21` |
 | `Llm__MaxTokens` | Output token cap for the judge's reply, default `1500`. A reasoning model's reasoning tokens count toward it |
-| `Llm__ReasoningEffort` | Optional, for a reasoning model behind `openai` or `azure`: e.g. `low`, `medium` or `high`. When set, requests carry `reasoning_effort` and cap output with `max_completion_tokens` instead of `max_tokens`. With `azure`, set `Llm__ApiVersion` to `2024-12-01-preview` or later. Ignored by `anthropic` |
+| `Llm__ReasoningEffort` | Optional, for a reasoning model behind `openai` or `azure`: e.g. `low`, `medium` or `high`. When set, requests carry `reasoning_effort` and cap output with `max_completion_tokens` instead of `max_tokens`. With `azure`, set `Llm__ApiVersion` to `2024-12-01-preview` or later. Ignored by `anthropic` and `bedrock` |
 | `Llm__TimeoutSeconds` | Judge request timeout, default `90` (5–600) |
 
 ### Azure OpenAI / AI Foundry with Entra ID
@@ -338,6 +340,49 @@ vLLM, set `Llm__BaseUrl=http://localhost:8000/v1` and `Llm__Model=Amazon-FMR/Erg
 `--reasoning-parser ergo` so the reasoning stays out of the reply. To test an agent built on Ergo, see
 [Amazon Ergo](docs/AGENT_PLATFORMS.md#amazon-ergo). These settings follow the AWS Ergo samples and are tested
 against a local fake only, not against Bedrock or vLLM.
+
+### Amazon Bedrock with AWS IAM (keyless)
+
+The `bedrock` provider calls the Bedrock
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+(`POST <endpoint>/model/<model ID>/converse`), which takes the same request for Claude, OpenAI and other Bedrock
+models. Requests are signed with AWS Signature Version 4 (`Authorization: AWS4-HMAC-SHA256 …`) using the default AWS
+credential chain from `AWSSDK.Core`: environment credentials, a shared profile, an ECS task role, EKS Pod Identity or
+an EC2 instance profile. Web identity (IRSA) and IAM Identity Center profiles need the AWS STS and SSO packages, which
+the API doesn't include. Like `azure`, it never uses an API key: `Llm__ApiKey` and any ambient `ANTHROPIC_API_KEY` /
+`OPENAI_API_KEY` are cleared at startup. Give the role `bedrock:InvokeModel` on the model or inference profile.
+
+```bash
+export Llm__Provider=bedrock
+export Llm__Region=us-west-2                  # or AWS_REGION; signs the request and picks the default endpoint
+export Llm__Model=<Bedrock model or inference profile ID, or its ARN>
+export Llm__MaxTokens=1500                    # sent as inferenceConfig.maxTokens
+dotnet run --project backend/ChaosMonkey.Api
+curl -s http://localhost:5249/api/evaluator   # → provider bedrock, authentication aws-iam, endpointHost bedrock-runtime.us-west-2.amazonaws.com
+```
+
+If AWS credentials can't be resolved, or Bedrock returns an error, the run falls back to the rule-based judge and
+says so in its summary. The provider is tested against a fake Bedrock endpoint only, not against live Bedrock.
+
+### Inside an AWS AI Factory
+
+[AWS AI Factories](https://aws.amazon.com/about-aws/global-infrastructure/ai-factories/) run Amazon Bedrock
+inference in your own data center. AWS's public pages don't document the endpoint host names, API paths or
+authentication inside a factory, so every one of them is configurable here. Use whichever your factory exposes:
+
+| Factory endpoint | Settings |
+| --- | --- |
+| Bedrock Runtime, IAM (keyless) | `Llm__Provider=bedrock`, `Llm__Region=<factory Region>`, `Llm__BaseUrl=https://<factory Bedrock Runtime host>`, `Llm__Model=<model ID>` |
+| Anthropic [Messages API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html) for Claude, with a Bedrock API key | `Llm__Provider=anthropic`, `Llm__BaseUrl=https://<factory host>/anthropic/v1`, `Llm__Model=<Claude model ID>`, `Llm__ApiKey=<Bedrock API key>` (sent as `x-api-key`) |
+| OpenAI-compatible Chat Completions for OpenAI models, with a Bedrock API key | `Llm__Provider=openai`, `Llm__BaseUrl=https://<factory host>/openai/v1`, `Llm__Model=<model ID>`, `Llm__ApiKey=<Bedrock API key>` (sent as a bearer token) |
+
+For `bedrock`, `Llm__BaseUrl` must be HTTPS without credentials, a query or a fragment; a path prefix is kept, and
+`/model/<model ID>/converse` is appended. Whichever route you use, `GET /api/evaluator` reports the judge's
+`endpointHost`, and every run saves it as `report.evaluatorEndpointHost` next to `report.evaluatorModel`, so the
+evidence shows which host produced the verdict. Only the host name is reported, never a URL, key or AWS credential.
+Model availability varies by geography. None of this has been run against an AI Factory: it is tested against a
+fake endpoint only. See [Deploying to AWS or an AWS AI Factory](docs/DEPLOY_AWS.md) for the container, the
+agents under test and a private CA.
 
 > [!NOTE]
 > When no credentials are present, a deterministic rule-based judge scores the run instead, so the demo always works offline.
@@ -694,6 +739,12 @@ azd up
 [`azure.yaml`](azure.yaml) and [`infra/`](infra) provision the API on Azure Container Apps and the UI
 on Azure Static Web Apps, so a reviewer gets a live backend without installing .NET.
 See [`docs/DEPLOY.md`](docs/DEPLOY.md).
+
+## ☁️ Deploy to AWS or an AWS AI Factory
+
+Run the API container on AWS, or on infrastructure inside an AWS AI Factory, with the keyless `bedrock` judge and
+agents under test reached through the existing exact-URL allowlists over HTTPS. There is no IaC template for AWS
+yet. See [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md).
 
 ## 🏢 Enterprise deployment
 

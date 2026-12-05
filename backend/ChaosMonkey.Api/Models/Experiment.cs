@@ -53,7 +53,9 @@ public sealed record ResilienceReport(
     IReadOnlyList<string> RecommendedFixes,
     IReadOnlyList<string> GeneratedRegressionTests,
     string EvaluatorModel,
-    bool UsedLlm);
+    bool UsedLlm,
+    // Host name of the LLM judge that produced the verdict; null when the heuristic judge scored the run.
+    string? EvaluatorEndpointHost = null);
 
 public sealed record ExperimentResult(
     string ExperimentId,

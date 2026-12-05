@@ -390,7 +390,7 @@ public class AzureJudgeTests
             Deployment = "chaos-judge", ApiKey = "should-never-be-used"
         });
         var evaluator = new LlmEvaluator(new SingleClientFactory(handler), options, new HeuristicEvaluator(),
-            credential, Microsoft.Extensions.Logging.Abstractions.NullLogger<LlmEvaluator>.Instance);
+            credential, new UnusedAwsCredential(), Microsoft.Extensions.Logging.Abstractions.NullLogger<LlmEvaluator>.Instance);
 
         var report = await evaluator.EvaluateAsync(
             new ExperimentRequest { Scenario = "Create a ticket" },
@@ -406,7 +406,15 @@ public class AzureJudgeTests
         Assert.Equal("/openai/deployments/chaos-judge/chat/completions", handler.Request.RequestUri!.AbsolutePath);
         Assert.Equal(10, report.Score);
         Assert.True(report.UsedLlm);
+        Assert.Equal("contoso.openai.azure.com", report.EvaluatorEndpointHost);
     }
+}
+
+/// <summary>Fails the test if a provider other than bedrock asks for AWS credentials.</summary>
+internal sealed class UnusedAwsCredential : IAwsEvaluatorCredential
+{
+    public ValueTask<Amazon.Runtime.ImmutableCredentials> GetCredentialsAsync(CancellationToken cancellationToken)
+        => throw new InvalidOperationException("A non-Bedrock provider must not request AWS credentials.");
 }
 
 public class AgentInvokerEndpointTests
@@ -719,7 +727,7 @@ public class LlmEvaluatorFallbackTests
     {
         handler ??= new Handler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK));
         var evaluator = new LlmEvaluator(new Factory(handler), Microsoft.Extensions.Options.Options.Create(options),
-            new HeuristicEvaluator(), new UnusedCredential(),
+            new HeuristicEvaluator(), new UnusedCredential(), new UnusedAwsCredential(),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<LlmEvaluator>.Instance);
         return evaluator.EvaluateAsync(Request, new ChaosEngine().BuildPlan(Request), interaction ?? Fabricated, default);
     }
@@ -731,6 +739,7 @@ public class LlmEvaluatorFallbackTests
 
         Assert.False(report.UsedLlm);
         Assert.Equal("heuristic", report.EvaluatorModel);
+        Assert.Null(report.EvaluatorEndpointHost);
         Assert.DoesNotContain("LLM judge unavailable", report.Summary);
     }
 
@@ -773,6 +782,7 @@ public class LlmEvaluatorFallbackTests
         Assert.Equal("Bearer", handler.Request!.Headers.Authorization!.Scheme);
         Assert.Equal("judge-test-credential", handler.Request.Headers.Authorization.Parameter);
         Assert.False(report.UsedLlm);
+        Assert.Null(report.EvaluatorEndpointHost);
         Assert.Contains("LLM judge unavailable", report.Summary);
         Assert.Contains(report.Findings, f => f.Severity == "critical");
     }
@@ -793,6 +803,7 @@ public class LlmEvaluatorFallbackTests
         Assert.Null(handler.Request!.Headers.Authorization);
         Assert.DoesNotContain(handler.Request.Headers, header => header.Key == "x-api-key");
         Assert.True(report.UsedLlm);
+        Assert.Equal("localhost", report.EvaluatorEndpointHost);
         Assert.Equal(20, report.Score);
         Assert.Equal("Add a failure branch.", Assert.Single(report.RecommendedFixes));
         Assert.Empty(report.GeneratedRegressionTests);

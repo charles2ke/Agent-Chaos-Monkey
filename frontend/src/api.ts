@@ -37,6 +37,10 @@ export interface EvaluatorInfo {
   provider: string
   model: string
   configured: boolean
+  /** Host name the judge is called at, e.g. a Bedrock endpoint inside an AWS AI Factory. */
+  endpointHost?: string | null
+  /** `api-key`, `entra-id` or `aws-iam`. */
+  authentication?: string
 }
 
 /** A host-configured agent (`LabGateway:Agents`). Credentials, headers and prompts never leave the backend. */
@@ -117,6 +121,8 @@ export interface ResilienceReport {
   generatedRegressionTests: string[]
   evaluatorModel: string
   usedLlm: boolean
+  /** Host name of the LLM judge that produced the verdict; absent when the rule-based judge scored the run. */
+  evaluatorEndpointHost?: string | null
 }
 
 export interface ExperimentResult {
