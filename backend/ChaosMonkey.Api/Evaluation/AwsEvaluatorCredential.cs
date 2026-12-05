@@ -27,7 +27,7 @@ public sealed class AwsDefaultChainEvaluatorCredential : IAwsEvaluatorCredential
     public async ValueTask<ImmutableCredentials> GetCredentialsAsync(CancellationToken cancellationToken)
     {
         // The resolver caches the chain, and the resolved credentials refresh themselves before they expire.
-        var credentials = await _resolve().ConfigureAwait(false);
-        return await credentials.GetCredentialsAsync().ConfigureAwait(false);
+        var credentials = await _resolve().WaitAsync(cancellationToken).ConfigureAwait(false);
+        return await credentials.GetCredentialsAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 }

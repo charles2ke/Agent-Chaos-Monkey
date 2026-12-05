@@ -38,7 +38,8 @@ builder.Services.AddHttpClient(AgentInvoker.HttpClientName,
         UseDefaultCredentials = false,
         UseProxy = false
     });
-builder.Services.AddHttpClient(LlmEvaluator.HttpClientName);
+builder.Services.AddHttpClient(LlmEvaluator.HttpClientName)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddLab(builder.Configuration);
 builder.Services.AddEnterprise(builder.Configuration);
 

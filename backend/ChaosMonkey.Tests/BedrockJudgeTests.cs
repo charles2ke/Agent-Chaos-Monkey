@@ -52,6 +52,12 @@ public class BedrockJudgeTests
             => throw new AmazonClientException("Unable to find credentials in the default AWS credential chain.");
     }
 
+    private sealed class PendingAwsCredentials(Task<ImmutableCredentials> pending) : AWSCredentials
+    {
+        public override ImmutableCredentials GetCredentials() => throw new NotSupportedException();
+        public override Task<ImmutableCredentials> GetCredentialsAsync() => pending;
+    }
+
     private sealed class UnusedEntraCredential : IEvaluatorCredential
     {
         public ValueTask<string> GetTokenAsync(string scope, CancellationToken cancellationToken)
@@ -304,6 +310,25 @@ public class BedrockJudgeTests
         Assert.Equal((AccessKey, SecretKey, "session-token"), (keys.AccessKey, keys.SecretKey, keys.Token));
         // The parameterless constructor only wires up the default chain; it does not contact AWS.
         Assert.IsAssignableFrom<IAwsEvaluatorCredential>(new AwsDefaultChainEvaluatorCredential());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cancelling_releases_each_pending_credential_resolution_wait(bool pendingResolver)
+    {
+        var resolve = new TaskCompletionSource<AWSCredentials>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var keys = new TaskCompletionSource<ImmutableCredentials>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!pendingResolver) resolve.SetResult(new PendingAwsCredentials(keys.Task));
+        var credential = new AwsDefaultChainEvaluatorCredential(() => resolve.Task);
+        using var cancellation = new CancellationTokenSource();
+
+        var wait = credential.GetCredentialsAsync(cancellation.Token).AsTask();
+        Assert.False(wait.IsCompleted);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(pendingResolver ? resolve.Task.IsCompleted : keys.Task.IsCompleted);
     }
 
     private sealed class BedrockHost(FakeBedrock bedrock) : WebApplicationFactory<Program>
