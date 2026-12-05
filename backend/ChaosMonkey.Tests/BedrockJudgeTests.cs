@@ -108,10 +108,27 @@ public class BedrockJudgeTests
             options.ResolveEndpoint().AbsoluteUri);
     }
 
+    [Theory]
+    [InlineData("cn-north-1", "bedrock-runtime.cn-north-1.amazonaws.com.cn")]
+    [InlineData("cn-northwest-1", "bedrock-runtime.cn-northwest-1.amazonaws.com.cn")]
+    [InlineData("us-gov-west-1", "bedrock-runtime.us-gov-west-1.amazonaws.com")]
+    [InlineData("cn-north-99", "bedrock-runtime.cn-north-99.amazonaws.com.cn")]
+    public void Default_endpoint_uses_the_regions_partition_suffix(string region, string host)
+    {
+        var options = Bedrock(baseUrl: null);
+        options.Region = region;
+
+        Assert.True(options.IsConfigured);
+        Assert.Equal(host, options.EndpointHost);
+        Assert.Equal($"https://{host}/model/anthropic.claude-3-5-sonnet-20240620-v1%3A0/converse",
+            options.ResolveEndpoint().AbsoluteUri);
+    }
+
     [Fact]
     public void An_ai_factory_endpoint_replaces_the_regional_host_and_keeps_its_path_prefix()
     {
         var options = Bedrock(FactoryUrl + "/bedrock/");
+        options.Region = "cn-north-1";
 
         Assert.Equal("bedrock.factory.example.internal", options.EndpointHost);
         Assert.Equal(FactoryUrl + "/bedrock/model/us.openai.gpt-oss-120b-1%3A0/converse",

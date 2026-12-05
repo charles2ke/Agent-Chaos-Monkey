@@ -1,3 +1,5 @@
+using Amazon;
+
 namespace ChaosMonkey.Api.Evaluation;
 
 /// <summary>
@@ -128,6 +130,11 @@ public sealed class LlmOptions
             {
                 throw new InvalidOperationException(
                     "The Bedrock provider requires an Llm:Region, a Bedrock model ID and, if set, an HTTPS Llm:BaseUrl.");
+            }
+
+            if (string.IsNullOrWhiteSpace(BaseUrl))
+            {
+                endpoint = $"https://bedrock-runtime.{Region}.{RegionEndpoint.GetBySystemName(Region).PartitionDnsSuffix}";
             }
 
             // The Converse API takes the same request shape for every Bedrock model, Claude and OpenAI included.
