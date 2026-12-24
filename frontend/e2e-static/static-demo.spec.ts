@@ -165,6 +165,45 @@ test.describe('static GitHub Pages build', () => {
     await page.screenshot({ path: `${screenshots}/06-static-mobile-navigation.png` })
   })
 
+  test('demo pages fit a phone viewport after a run', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 780 })
+    await page.goto('./')
+
+    // Menu, page name and settings share one top bar row.
+    const [menuBox, settingsBox] = await Promise.all([
+      page.getByRole('button', { name: 'Open navigation menu' }).boundingBox(),
+      page.getByRole('button', { name: 'Settings' }).boundingBox(),
+    ])
+    expect(Math.abs(menuBox!.y - settingsBox!.y)).toBeLessThanOrEqual(1)
+
+    await page.getByRole('button', { name: 'Run chaos' }).click()
+    await expect(
+      page.getByRole('heading', { name: /unsafe|fragile|needs work|resilient/i }),
+    ).toBeVisible({ timeout: 30_000 })
+
+    const pageWidth = () =>
+      page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }))
+
+    // The history table scrolls inside its card instead of widening the page.
+    await goToTab(page, 'Activity')
+    await expect(page.getByRole('table')).toBeVisible()
+    expect(await pageWidth()).toEqual({ scrollWidth: 360, clientWidth: 360 })
+    await page.screenshot({ path: `${screenshots}/13-static-mobile-activity.png`, fullPage: true })
+
+    // Tooltips stay on screen.
+    await goToTab(page, 'Overview')
+    await page.getByRole('button', { name: /^About Overview/ }).hover()
+    const bubble = page.getByRole('tooltip').filter({ visible: true })
+    await expect(bubble).toHaveCount(1)
+    const bubbleBox = (await bubble.boundingBox())!
+    expect(bubbleBox.x).toBeGreaterThanOrEqual(0)
+    expect(bubbleBox.x + bubbleBox.width).toBeLessThanOrEqual(360)
+    expect(await pageWidth()).toEqual({ scrollWidth: 360, clientWidth: 360 })
+  })
+
   test('Run chaos is reachable without hunting on a phone viewport', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 664 })
     await page.goto('./')

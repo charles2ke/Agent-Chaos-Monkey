@@ -554,7 +554,7 @@ body {
 @media (max-width: 700px) {
   .shell {
     /* The phone layout adds a full-width metadata row to the top bar. */
-    --topbar-height: 136px;
+    --topbar-height: 94px;
   }
 
   /* Stacked layout: show the run pane first so "Run chaos" is not buried
@@ -585,21 +585,43 @@ body {
     display: none;
   }
 
-  .topbar__crumbs {
-    flex: 1 1 auto;
+  /* Menu, current page and settings share the first row; the chips get the
+     second row instead of pushing the gear onto a row of its own. */
+  .topbar__meta {
+    display: contents;
   }
 
-  .topbar__meta {
-    flex: 1 1 100%;
+  .topbar__crumbs {
+    flex: 1 0 calc(100% - 96px);
+  }
+
+  .topbar__settings {
+    order: 1;
   }
 
   .chip {
+    order: 2;
     max-width: 100%;
     min-width: 0;
   }
 
   .chip--target {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+  }
+
+  /* Anchor tooltips to the heading row so they never spill past the screen edge. */
+  .tipHeading {
+    position: relative;
+  }
+
+  .tip {
+    position: static;
+  }
+
+  .tip__bubble {
+    right: 0;
+    width: auto;
+    max-width: none;
   }
 
   .session {
@@ -817,6 +839,11 @@ body {
   margin: 4px 0 0;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+/* Wide history tables scroll inside the page instead of widening it on phones. */
+.activity__scroll {
+  overflow-x: auto;
 }
 
 .activity {
