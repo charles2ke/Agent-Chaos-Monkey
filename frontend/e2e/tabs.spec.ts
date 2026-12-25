@@ -11,6 +11,44 @@ const agentLayerModes = [
 ]
 
 test.describe('agent tabs', () => {
+  test('a long judge model stays beside the target chip on a phone viewport', async ({ page }) => {
+    const model = 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-20250514-v1:0'
+    await page.route('**/api/evaluator', (route) =>
+      route.fulfill({ json: { provider: 'bedrock', model, configured: true } }),
+    )
+    await page.setViewportSize({ width: 360, height: 780 })
+    await page.goto('/')
+
+    const judge = page.locator('.chip').filter({ hasText: model })
+    await expect(judge).toBeVisible()
+    const [targetBox, judgeBox] = await Promise.all([
+      page.locator('.chip--target').boundingBox(),
+      judge.boundingBox(),
+    ])
+    expect(Math.abs(targetBox!.y - judgeBox!.y)).toBeLessThanOrEqual(1)
+    const judgeText = judge.locator('.chip__text')
+    expect(await judgeText.evaluate((element) => element.scrollWidth)).toBeGreaterThan(
+      await judgeText.evaluate((element) => element.clientWidth),
+    )
+
+    await page.mouse.wheel(0, 700)
+    const composer = page.locator('.composer')
+    await expect(composer).toBeInViewport()
+    const [topbarBox, composerBox] = await Promise.all([
+      page.locator('.topbar').boundingBox(),
+      composer.boundingBox(),
+    ])
+    expect(composerBox!.y).toBeGreaterThanOrEqual(topbarBox!.y + topbarBox!.height)
+    await expect(page.getByRole('button', { name: 'Run chaos' })).toBeInViewport()
+    expect(
+      await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      })),
+    ).toEqual({ scrollWidth: 360, clientWidth: 360 })
+    await page.screenshot({ path: `${screenshots}/14-mobile-long-judge.png` })
+  })
+
   test('every tab is published and navigable from the hamburger menu', async ({ page }) => {
     await page.goto('/')
 
