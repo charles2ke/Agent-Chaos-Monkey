@@ -191,6 +191,16 @@ test.describe('static GitHub Pages build', () => {
     await goToTab(page, 'Activity')
     await expect(page.getByRole('table')).toBeVisible()
     expect(await pageWidth()).toEqual({ scrollWidth: 360, clientWidth: 360 })
+    const history = page.getByRole('region', { name: 'Run history' })
+    await expect(history).toHaveAttribute('tabindex', '0')
+    await page.getByRole('button', { name: 'Clear history' }).focus()
+    await page.keyboard.press('Tab')
+    await expect(history).toBeFocused()
+    expect(await history.evaluate((element) => element.scrollWidth)).toBeGreaterThan(
+      await history.evaluate((element) => element.clientWidth),
+    )
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => history.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0)
     await page.screenshot({ path: `${screenshots}/13-static-mobile-activity.png`, fullPage: true })
 
     // Tooltips stay on screen.

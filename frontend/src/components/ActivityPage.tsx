@@ -43,7 +43,7 @@ export function ActivityPage({ history, onClear }: ActivityPageProps) {
           No runs yet. Go to the Run tab and run chaos to populate the activity log.
         </p>
       ) : (
-        <div className="activity__scroll">
+        <div className="activity__scroll" role="region" aria-label="Run history" tabIndex={0}>
           <table className="activity">
             <thead>
               <tr>

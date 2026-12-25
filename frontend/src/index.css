@@ -144,7 +144,8 @@ body {
 
 .rail__subitem:focus-visible,
 .iconButton:focus-visible,
-.tip__trigger:focus-visible {
+.tip__trigger:focus-visible,
+.activity__scroll:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -600,13 +601,10 @@ body {
   }
 
   .chip {
+    flex: 1 1 0;
     order: 2;
     max-width: 100%;
     min-width: 0;
-  }
-
-  .chip--target {
-    flex: 1 1 0;
   }
 
   /* Anchor tooltips to the heading row so they never spill past the screen edge. */
