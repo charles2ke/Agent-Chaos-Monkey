@@ -191,6 +191,13 @@ test.describe('static GitHub Pages build', () => {
     await goToTab(page, 'Activity')
     await expect(page.getByRole('table')).toBeVisible()
     expect(await pageWidth()).toEqual({ scrollWidth: 360, clientWidth: 360 })
+    // Page cards use the compact phone padding instead of the desktop gutters.
+    expect(
+      await page.getByRole('region', { name: 'Activity', exact: true }).evaluate((element) => {
+        const style = getComputedStyle(element)
+        return [style.paddingLeft, style.paddingRight]
+      }),
+    ).toEqual(['16px', '16px'])
     const history = page.getByRole('region', { name: 'Run history' })
     await expect(history).toHaveAttribute('tabindex', '0')
     await page.getByRole('button', { name: 'Clear history' }).focus()

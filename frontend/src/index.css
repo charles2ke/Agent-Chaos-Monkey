@@ -526,123 +526,6 @@ body {
   }
 }
 
-@media (max-width: 1000px) {
-  .rail__item,
-  .rail__subitem {
-    min-height: 44px;
-  }
-
-  /* The hamburger lives in the top bar, so it stays sticky on small screens. */
-  .topbar {
-    flex-wrap: wrap;
-    padding: 10px 16px;
-  }
-
-  .topbar__meta {
-    flex-wrap: wrap;
-  }
-
-  .panel {
-    position: static;
-  }
-
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 16px;
-  }
-}
-
-@media (max-width: 700px) {
-  .shell {
-    /* The phone layout adds a full-width metadata row to the top bar. */
-    --topbar-height: 94px;
-  }
-
-  /* Stacked layout: show the run pane first so "Run chaos" is not buried
-     below the whole configuration panel. */
-  .workspace > .session {
-    order: -1;
-  }
-
-  /* Keep the composer (and its Run chaos button) pinned while the run pane is on screen. */
-  .session > .session__header {
-    order: -2;
-  }
-
-  .composer {
-    order: -1;
-    position: sticky;
-    top: var(--topbar-height);
-    z-index: 1;
-    background: var(--surface);
-  }
-
-  .rail__brand {
-    padding: 0;
-  }
-
-  .topbar__scope,
-  .topbar__separator {
-    display: none;
-  }
-
-  /* Menu, current page and settings share the first row; the chips get the
-     second row instead of pushing the gear onto a row of its own. */
-  .topbar__meta {
-    display: contents;
-  }
-
-  .topbar__crumbs {
-    flex: 1 0 calc(100% - 96px);
-  }
-
-  .topbar__settings {
-    order: 1;
-  }
-
-  .chip {
-    flex: 1 1 0;
-    order: 2;
-    max-width: 100%;
-    min-width: 0;
-  }
-
-  /* Anchor tooltips to the heading row so they never spill past the screen edge. */
-  .tipHeading {
-    position: relative;
-  }
-
-  .tip {
-    position: static;
-  }
-
-  .tip__bubble {
-    right: 0;
-    width: auto;
-    max-width: none;
-  }
-
-  .session {
-    min-height: 60vh;
-  }
-
-  .session__header {
-    flex-wrap: wrap;
-  }
-
-  .cards {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .page {
-    padding: 18px 16px 20px;
-  }
-
-  .button {
-    min-height: 44px;
-  }
-}
-
 /* Tab pages ------------------------------------------------------------ */
 .page {
   background: var(--surface);
@@ -1497,4 +1380,123 @@ kbd {
 
 .composer__send {
   align-self: flex-end;
+}
+
+/* Responsive overrides ------------------------------------------------
+   Kept last so they win over the base rules above at equal specificity. */
+@media (max-width: 1000px) {
+  .rail__item,
+  .rail__subitem {
+    min-height: 44px;
+  }
+
+  /* The hamburger lives in the top bar, so it stays sticky on small screens. */
+  .topbar {
+    flex-wrap: wrap;
+    padding: 10px 16px;
+  }
+
+  .topbar__meta {
+    flex-wrap: wrap;
+  }
+
+  .panel {
+    position: static;
+  }
+
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+  }
+}
+
+@media (max-width: 700px) {
+  .shell {
+    /* The phone layout adds a full-width metadata row to the top bar. */
+    --topbar-height: 94px;
+  }
+
+  /* Stacked layout: show the run pane first so "Run chaos" is not buried
+     below the whole configuration panel. */
+  .workspace > .session {
+    order: -1;
+  }
+
+  /* Keep the composer (and its Run chaos button) pinned while the run pane is on screen. */
+  .session > .session__header {
+    order: -2;
+  }
+
+  .composer {
+    order: -1;
+    position: sticky;
+    top: var(--topbar-height);
+    z-index: 1;
+    background: var(--surface);
+  }
+
+  .rail__brand {
+    padding: 0;
+  }
+
+  .topbar__scope,
+  .topbar__separator {
+    display: none;
+  }
+
+  /* Menu, current page and settings share the first row; the chips get the
+     second row instead of pushing the gear onto a row of its own. */
+  .topbar__meta {
+    display: contents;
+  }
+
+  .topbar__crumbs {
+    flex: 1 0 calc(100% - 96px);
+  }
+
+  .topbar__settings {
+    order: 1;
+  }
+
+  .chip {
+    flex: 1 1 0;
+    order: 2;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  /* Anchor tooltips to the heading row so they never spill past the screen edge. */
+  .tipHeading {
+    position: relative;
+  }
+
+  .tip {
+    position: static;
+  }
+
+  .tip__bubble {
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+
+  .session {
+    min-height: 60vh;
+  }
+
+  .session__header {
+    flex-wrap: wrap;
+  }
+
+  .cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page {
+    padding: 18px 16px 20px;
+  }
+
+  .button {
+    min-height: 44px;
+  }
 }
