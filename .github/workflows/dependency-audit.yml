@@ -1,0 +1,57 @@
+name: Dependency audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 7 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Audit frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=high
+      - name: Audit MCP dependencies
+        working-directory: mcp
+        run: npm audit --audit-level=high
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+      - name: Audit NuGet dependencies
+        shell: bash
+        run: |
+          dotnet list backend/ChaosMonkey.slnx package --vulnerable --include-transitive --format json |
+            node -e '
+              let input = "";
+              process.stdin.setEncoding("utf8");
+              process.stdin.on("data", (chunk) => input += chunk);
+              process.stdin.on("end", () => {
+                const advisories = [];
+                const visit = (value) => {
+                  if (Array.isArray(value)) {
+                    value.forEach(visit);
+                  } else if (value && typeof value === "object") {
+                    if (typeof value.severity === "string" && /^(high|critical)$/i.test(value.severity)) {
+                      advisories.push(value);
+                    }
+                    Object.values(value).forEach(visit);
+                  }
+                };
+                visit(JSON.parse(input));
+                if (advisories.length) {
+                  console.error(JSON.stringify(advisories, null, 2));
+                  process.exitCode = 1;
+                }
+              });
+            '

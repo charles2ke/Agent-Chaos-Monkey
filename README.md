@@ -11,7 +11,7 @@
 [![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet&logoColor=white)](backend)
 [![React 19 + Vite](https://img.shields.io/badge/React-19%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend)
 
-[Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [Any agent platform](docs/AGENT_PLATFORMS.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Resilience laboratory](#-resilience-laboratory)
+[Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [Any agent platform](docs/AGENT_PLATFORMS.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Production readiness](docs/PRODUCTION_READINESS.md) · [Resilience laboratory](#-resilience-laboratory)
 
 ---
 
@@ -247,21 +247,24 @@ Resilience Report
 
 ### Dependencies
 
-All packages are kept on their latest stable releases.
+Direct dependencies are kept on current stable releases within their declared version ranges; committed npm lockfiles pin the resolved dependency trees.
 
 | Area | Package | Version |
 | --- | --- | --- |
 | Backend | .NET target framework | `net11.0` |
-| Backend | Microsoft.NET.Test.Sdk | `18.12.0` |
-| Backend | xunit / xunit.runner.visualstudio | `2.9.3` / `4.0.1` |
+| Backend | Microsoft.AspNetCore.Mvc.Testing | `11.0.1` |
+| Backend | Microsoft.NET.Test.Sdk | `18.13.0` |
+| Backend | xunit / xunit.runner.visualstudio | `2.9.3` / `4.0.2` |
 | Backend | coverlet.collector | `10.1.1` |
 | Backend | Azure.Identity | `1.21.0` |
-| Backend | AWSSDK.Core | `4.1.1.3` |
+| Backend | AWSSDK.Core | `4.1.100.3` |
 | Frontend | react / react-dom | `19.3.1` |
-| Frontend | vite / @vitejs/plugin-react | `8.3.8` / `6.3.0` |
-| Frontend | typescript | `7.0.2` |
-| Frontend | oxlint | `1.94.0` |
-| Frontend | @playwright/test | `1.65.1` |
+| Frontend | vite / @vitejs/plugin-react | `8.4.6` / `6.4.0` |
+| Frontend | typescript | `7.1.2` |
+| Frontend | oxlint | `1.99.0` |
+| Frontend | @playwright/test | `1.66.1` |
+| MCP | @modelcontextprotocol/sdk | `1.32.3` |
+| MCP | zod | `4.6.7` |
 
 ### API surface
 

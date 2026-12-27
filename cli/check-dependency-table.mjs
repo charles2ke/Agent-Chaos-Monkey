@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Verifies that the "Dependencies" table in README.md matches the versions
-// declared by the real sources (frontend package-lock, backend csproj files).
+// declared by the real sources (npm lockfiles and backend csproj files).
 //
 // Exit 0 when everything matches, exit 1 with a diff listing when not.
 // Dependency-free: uses only Node.js built-ins.
@@ -15,6 +15,7 @@ function parseArgs(argv) {
   const opts = {
     readme: resolve(REPO_ROOT, 'README.md'),
     frontendLock: resolve(REPO_ROOT, 'frontend/package-lock.json'),
+    mcpLock: resolve(REPO_ROOT, 'mcp/package-lock.json'),
     testsCsproj: resolve(REPO_ROOT, 'backend/ChaosMonkey.Tests/ChaosMonkey.Tests.csproj'),
     apiCsproj: resolve(REPO_ROOT, 'backend/ChaosMonkey.Api/ChaosMonkey.Api.csproj'),
   };
@@ -24,11 +25,12 @@ function parseArgs(argv) {
     switch (a) {
       case '--readme': opts.readme = next(); break;
       case '--frontend-lock': opts.frontendLock = next(); break;
+      case '--mcp-lock': opts.mcpLock = next(); break;
       case '--tests-csproj': opts.testsCsproj = next(); break;
       case '--api-csproj': opts.apiCsproj = next(); break;
       case '-h':
       case '--help':
-        console.log('Usage: check-dependency-table.mjs [--readme PATH] [--frontend-lock PATH] [--tests-csproj PATH] [--api-csproj PATH]');
+        console.log('Usage: check-dependency-table.mjs [--readme PATH] [--frontend-lock PATH] [--mcp-lock PATH] [--tests-csproj PATH] [--api-csproj PATH]');
         process.exit(0);
         break;
       default:
@@ -94,7 +96,7 @@ export function pairsForRow(row) {
   return names.map((n, i) => ({ name: n, expected: versions[i] }));
 }
 
-export function readFrontendVersion(lockJson, name) {
+export function readNpmLockVersion(lockJson, name) {
   const key = `node_modules/${name}`;
   const entry = lockJson.packages && lockJson.packages[key];
   return entry ? entry.version : undefined;
@@ -125,7 +127,10 @@ export function resolveActual(area, name, sources) {
     return sources.backendPackages.get(name);
   }
   if (area === 'Frontend') {
-    return readFrontendVersion(sources.frontendLock, name);
+    return readNpmLockVersion(sources.frontendLock, name);
+  }
+  if (area === 'MCP') {
+    return readNpmLockVersion(sources.mcpLock, name);
   }
   throw new Error(`Unknown area "${area}" in dependency table`);
 }
@@ -194,6 +199,7 @@ export function loadSources(opts) {
   const backendPackages = mergePackageReferences(testsPackages, apiPackages);
   return {
     frontendLock: JSON.parse(readFileSync(opts.frontendLock, 'utf8')),
+    mcpLock: JSON.parse(readFileSync(opts.mcpLock, 'utf8')),
     backendPackages,
     targetFramework: parseTargetFramework(apiXml),
   };
