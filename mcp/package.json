@@ -1,5 +1,6 @@
 {
   "name": "agent-chaos-monkey-mcp",
+  "mcpName": "io.github.charles2ke/agent-chaos-monkey",
   "version": "0.1.0",
   "type": "module",
   "description": "MCP server exposing the Agent Chaos Monkey resilience API as tools",
