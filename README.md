@@ -13,6 +13,21 @@
 
 [Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [Any agent platform](docs/AGENT_PLATFORMS.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Resilience laboratory](#-resilience-laboratory)
 
+## Try it in 60 seconds
+
+No clone needed:
+
+```bash
+# MCP server — drive chaos experiments from any MCP client
+npx agent-chaos-monkey-mcp
+
+# Or the full API in Docker
+docker run --rm -p 5249:8080 ghcr.io/charles2ke/agent-chaos-monkey-api:latest
+```
+
+Or just open the [live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) — no install, no API key.
+New contributors: see [good first issues](https://github.com/charles2ke/Agent-Chaos-Monkey/labels/good%20first%20issue).
+
 ---
 
 ## See it in one command
