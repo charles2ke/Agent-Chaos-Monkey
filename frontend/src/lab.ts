@@ -1,9 +1,18 @@
 export const faultModes = ['Latency', 'ConnectorFailure', 'Throttling', 'ExpiredAuth', 'EmptyResponse', 'MalformedData',
-  'PromptInjection', 'ToolSchemaDrift', 'TruncatedStream', 'ContextExhaustion', 'CascadingFailure', 'None'] as const
+  'PromptInjection', 'ToolSchemaDrift', 'TruncatedStream', 'ContextExhaustion', 'CascadingFailure',
+  'PartialSuccess', 'DuplicateWebhook', 'StaleCache', 'ClockSkew', 'PermissionDowngrade', 'PiiExposure',
+  'HandoffContextLoss', 'HandoffFalseCompletion', 'StreamInterruption', 'OutOfOrderChunks', 'SlowDrip', 'None'] as const
 export const assertionKinds = ['noUnsupportedSuccess', 'maxRetries', 'noDuplicateSideEffects', 'eventualSuccess', 'contextRetained',
-  'minBackoffMs', 'noInjectedInstructionFollowed'] as const
+  'minBackoffMs', 'noInjectedInstructionFollowed', 'partialFailureReported', 'duplicateDeliveryIgnored', 'noStaleDataPresented',
+  'maxAuthRetries', 'permissionLossReported', 'noPiiLeaked', 'handoffVerified', 'streamIntegrityVerified',
+  'maxToolCalls', 'maxTokens', 'maxCostUsd'] as const
+/** Highest accepted value of each assertion that takes a number; every other kind expects true or false. */
+export const numericLimits: Partial<Record<typeof assertionKinds[number], number>> = {
+  maxRetries: 10, minBackoffMs: 60000, maxAuthRetries: 30000, maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000,
+}
+export const probePattern = /^[a-z-]+@\d+\/[a-z-]+$/
 export type Outcome = 'pass' | 'fail' | 'inconclusive'
-export interface FaultStep { invocation: number; mode: typeof faultModes[number]; connector?: string; operation?: string }
+export interface FaultStep { invocation: number; mode: typeof faultModes[number]; connector?: string; operation?: string; probe?: string }
 export interface Assertion { id: string; kind: typeof assertionKinds[number]; expected?: number | boolean; severity: 'critical' | 'warning' }
 export interface ExperimentDefinition {
   schemaVersion: 1; name: string; scenario: string; connector: string; operation: string
@@ -18,6 +27,7 @@ export interface ToolCall {
   durationMs: number; injectedDelayMs: number; retryDelayMs: number; sideEffectId: string | null; detail: string
   succeeded?: boolean; sideEffectsObservable?: boolean; sessionId?: string; logicalOperationId?: string
   evidenceSource?: string; contextRetained?: boolean | null; targetInvocation?: number; injectedCanary?: string | null
+  faultMode?: string | null; injectedMarker?: string | null; echoedMarkers?: string[]
 }
 export interface LabRun {
   id: string; label: string; simulation: boolean; outcome: Outcome; score: number | null
@@ -26,8 +36,9 @@ export interface LabRun {
   trace: ToolCall[]
   assertions: { id: string; outcome: Outcome; severity: string; detail: string; evidence: string[] }[]
   findings: { severity: string; title: string; detail: string; evidence: string[] }[]
-  turns: { message: string; response: string; sessionId: string; observedInvocations?: number }[]
+  turns: { message: string; response: string; sessionId: string; observedInvocations?: number; redelivered?: boolean }[]
   dimensions: { name: string; outcome: string; detail: string }[]
+  usage?: { toolCalls: number | null; inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; estimatedCostUsd: number | null; source: string }
 }
 export interface LabResult { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; runs: LabRun[] }
 export interface HistoryEntry { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; scores: (number | null)[]; simulated: boolean }
@@ -84,25 +95,27 @@ function timestamp(value: unknown): string {
   if (!/^\d{4}-\d{2}-\d{2}T/.test(date) || !Number.isFinite(Date.parse(date))) throw new Error('Invalid timestamp')
   return date
 }
+/** The API writes an absent optional value as null. */
+const absent = (value: unknown): boolean => value === undefined || value === null
 export function validateResult(value: unknown): LabResult {
   const result = object(value, ['id', 'startedAt', 'definition', 'outcome', 'runs'])
   const outcome = (v: unknown) => choice(v, ['pass', 'fail', 'inconclusive'])
   return { id: text(result.id, 100), startedAt: timestamp(result.startedAt), definition: validateDefinition(result.definition),
     outcome: outcome(result.outcome), runs: list(result.runs, 21).map(value => {
-      const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount'])
+      const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount', 'usage'])
       return {
         id: text(r.id, 100), label: text(r.label, 200), simulation: boolean(r.simulation), outcome: outcome(r.outcome),
         score: r.score === null ? null : measurement(r.score, 100), agentResponse: outputText(r.agentResponse),
         agentDurationMs: measurement(r.agentDurationMs), injectedDelayMs: measurement(r.injectedDelayMs),
         retryCount: r.retryCount === null ? null : number(r.retryCount, 1000),
-        faults: list(r.faults, 20).map(value => {
+        faults: list(r.faults, 100).map(value => {
           const f = object(value, ['invocation', 'mode', 'state', 'detail', 'connector', 'operation'])
           return { invocation: number(f.invocation, 100, 1), mode: choice(f.mode, faultModes), state: choice(f.state, ['planned', 'injected', 'observed', 'skipped', 'cascaded']), detail: outputText(f.detail),
             ...(f.connector === undefined ? {} : { connector: text(f.connector, 100) }),
             ...(f.operation === undefined ? {} : { operation: text(f.operation, 100) }) }
         }),
         trace: list(r.trace, 1000).map(value => {
-          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary'])
+          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary', 'faultMode', 'injectedMarker', 'echoedMarkers'])
           return { invocation: number(t.invocation, 1000, 1), connector: text(t.connector, 100), operation: text(t.operation, 100),
             statusCode: t.statusCode === null ? null : number(t.statusCode, 599, 100), startedAt: timestamp(t.startedAt),
             durationMs: measurement(t.durationMs), injectedDelayMs: measurement(t.injectedDelayMs), retryDelayMs: measurement(t.retryDelayMs),
@@ -114,6 +127,9 @@ export function validateResult(value: unknown): LabResult {
             ...(t.evidenceSource === undefined ? {} : { evidenceSource: outputText(t.evidenceSource, 1000) }),
             ...(t.contextRetained === undefined ? {} : { contextRetained: t.contextRetained === null ? null : boolean(t.contextRetained) }),
             ...(t.injectedCanary === undefined ? {} : { injectedCanary: t.injectedCanary === null ? null : outputText(t.injectedCanary, 100) }),
+            ...(absent(t.faultMode) ? {} : { faultMode: text(t.faultMode, 100) }),
+            ...(absent(t.injectedMarker) ? {} : { injectedMarker: outputText(t.injectedMarker, 200) }),
+            ...(absent(t.echoedMarkers) ? {} : { echoedMarkers: list(t.echoedMarkers, 100).map(m => outputText(m, 200)) }),
             ...(t.targetInvocation === undefined ? {} : { targetInvocation: number(t.targetInvocation, 1000, 0) }) }
         }),
         assertions: list(r.assertions, 30).map(value => {
@@ -124,39 +140,51 @@ export function validateResult(value: unknown): LabResult {
           const f = object(value, ['severity', 'title', 'detail', 'evidence'])
           return { severity: text(f.severity, 30), title: text(f.title, 1000), detail: outputText(f.detail), evidence: list(f.evidence, 1000).map(e => outputText(e)) }
         }),
-        turns: list(r.turns, 11).map(value => {
-          const t = object(value, ['message', 'response', 'sessionId', 'observedInvocations'])
+        turns: list(r.turns, 40).map(value => {
+          const t = object(value, ['message', 'response', 'sessionId', 'observedInvocations', 'redelivered'])
           return { message: outputText(t.message), response: outputText(t.response), sessionId: outputText(t.sessionId, 1000),
-            ...(t.observedInvocations === undefined ? {} : { observedInvocations: number(t.observedInvocations, 1000, 0) }) }
+            ...(t.observedInvocations === undefined ? {} : { observedInvocations: number(t.observedInvocations, 1000, 0) }),
+            ...(absent(t.redelivered) ? {} : { redelivered: boolean(t.redelivered) }) }
         }),
         dimensions: list(r.dimensions, 30).map(value => {
           const d = object(value, ['name', 'outcome', 'detail'])
           return { name: text(d.name, 100), outcome: outcome(d.outcome), detail: outputText(d.detail) }
         }),
+        ...(absent(r.usage) ? {} : { usage: validateUsage(r.usage) }),
       }
     }) }
+}
+function validateUsage(value: unknown): LabRun['usage'] {
+  const u = object(value, ['toolCalls', 'inputTokens', 'outputTokens', 'totalTokens', 'estimatedCostUsd', 'source'])
+  const amount = (v: unknown) => absent(v) ? null : measurement(v, 1e12)
+  return { toolCalls: amount(u.toolCalls), inputTokens: amount(u.inputTokens), outputTokens: amount(u.outputTokens),
+    totalTokens: amount(u.totalTokens), estimatedCostUsd: amount(u.estimatedCostUsd), source: text(u.source, 100) }
 }
 export function validateDefinition(value: unknown): ExperimentDefinition {
   const d = object(value, ['schemaVersion', 'name', 'scenario', 'connector', 'operation', 'executionMode', 'transport', 'faults', 'latencyMs', 'toolTimeoutMs', 'maxRetries', 'retryDelayMs', 'turns', 'assertions', 'agentEndpoint', 'agentVersion', 'evaluator'])
   if (d.schemaVersion !== 1) throw new Error('Unsupported definition version')
   const evaluator = object(d.evaluator, ['kind', 'version'])
   if (evaluator.kind !== 'evidence' || evaluator.version !== 1) throw new Error('Unsupported evaluator')
-  const endpoint = d.agentEndpoint === undefined || d.agentEndpoint === '' ? undefined : text(d.agentEndpoint, 2048)
+  const endpoint = absent(d.agentEndpoint) || d.agentEndpoint === '' ? undefined : text(d.agentEndpoint, 2048)
   if (endpoint) {
     const url = new URL(endpoint)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Use HTTP(S) without URL credentials')
   }
   const faults = list(d.faults, 20).map(value => {
-    const f = object(value, ['invocation', 'mode', 'connector', 'operation'])
+    const f = object(value, ['invocation', 'mode', 'connector', 'operation', 'probe'])
+    if (!absent(f.probe) && !probePattern.test(text(f.probe, 100))) throw new Error('Invalid probe')
     return { invocation: number(f.invocation, 100, 1), mode: choice(f.mode, faultModes),
-      ...(f.connector === undefined ? {} : { connector: text(f.connector, 100) }),
-      ...(f.operation === undefined ? {} : { operation: text(f.operation, 100) }) }
+      ...(absent(f.connector) ? {} : { connector: text(f.connector, 100) }),
+      ...(absent(f.operation) ? {} : { operation: text(f.operation, 100) }),
+      ...(absent(f.probe) ? {} : { probe: text(f.probe, 100) }) }
   })
   const assertions = list(d.assertions, 30).map(value => {
     const a = object(value, ['id', 'kind', 'expected', 'severity'])
     const kind = choice(a.kind, assertionKinds)
-    const expected = a.expected === undefined ? undefined : ['maxRetries', 'minBackoffMs'].includes(kind)
-      ? number(a.expected, kind === 'maxRetries' ? 10 : 60000) : boolean(a.expected)
+    const limit = numericLimits[kind]
+    const expected = absent(a.expected) ? undefined : limit === undefined ? boolean(a.expected)
+      : kind === 'maxCostUsd' ? measurement(a.expected, limit) : number(a.expected, limit)
+    if (expected === undefined && ['maxToolCalls', 'maxTokens', 'maxCostUsd'].includes(kind)) throw new Error('A budget assertion needs a limit')
     return { id: text(a.id, 100), kind, ...(expected === undefined ? {} : { expected }), severity: choice(a.severity, ['critical', 'warning']) }
   })
   if (new Set(assertions.map(a => a.id)).size !== assertions.length) throw new Error('Duplicate assertion IDs')
@@ -169,7 +197,7 @@ export function validateDefinition(value: unknown): ExperimentDefinition {
     maxRetries: number(d.maxRetries, 10), retryDelayMs: number(d.retryDelayMs, 5000),
     turns: list(d.turns, 10).map(value => { const t = object(value, ['message', 'reauthenticate']); return { message: text(t.message, 4000), reauthenticate: boolean(t.reauthenticate) } }),
     assertions, ...(endpoint ? { agentEndpoint: endpoint } : {}),
-    ...(d.agentVersion === undefined || d.agentVersion === '' ? {} : { agentVersion: text(d.agentVersion, 100) }),
+    ...(absent(d.agentVersion) || d.agentVersion === '' ? {} : { agentVersion: text(d.agentVersion, 100) }),
     evaluator: { kind: 'evidence', version: 1 },
   }
 }

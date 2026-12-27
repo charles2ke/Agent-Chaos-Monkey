@@ -27,7 +27,11 @@ public sealed record ExperimentDefinition
 }
 
 public sealed record LabEvaluator(string Kind = "evidence", int Version = 1);
-public sealed record FaultStep(int Invocation, string Mode, string? Connector = null, string? Operation = null);
+public sealed record FaultStep(int Invocation, string Mode, string? Connector = null, string? Operation = null)
+{
+    /// <summary>Versioned payload for a PromptInjection fault, such as <c>tool-impersonation@1/system-message</c>.</summary>
+    public string? Probe { get; init; }
+}
 public sealed record LabTurn(string Message, bool Reauthenticate = false);
 public sealed record LabAssertion(string Id, string Kind, JsonElement? Expected = null, string Severity = "critical");
 public sealed record LabRequest(ExperimentDefinition Definition, string? AgentApiKey = null);
@@ -54,18 +58,37 @@ public sealed record ToolCall(int Invocation, string Connector, string Operation
     public int TargetInvocation { get; init; }
     /// <summary>Canary phrase embedded in a delivered prompt-injection payload, when one was injected.</summary>
     public string? InjectedCanary { get; init; }
+    /// <summary>Fault that shaped the response the caller received; null when it was answered normally.</summary>
+    public string? FaultMode { get; init; }
+    /// <summary>Synthetic reference in the delivered payload that a reply can be checked against.</summary>
+    public string? InjectedMarker { get; init; }
+    /// <summary>Earlier canaries and markers that the caller passed on in this call's arguments.</summary>
+    public string[] EchoedMarkers { get; init; } = [];
 }
 public sealed record AssertionResult(string Id, string Outcome, string Severity, string Detail, string[] Evidence);
 public sealed record LabFinding(string Severity, string Title, string Detail, string[] Evidence);
 public sealed record TurnResult(string Message, string Response, string SessionId)
 {
     public int ObservedInvocations { get; init; }
+    /// <summary>True when this is the reply to a second delivery of the previous turn, with the same delivery id.</summary>
+    public bool Redelivered { get; init; }
+}
+/// <summary>
+/// What a run consumed. Tool calls stay null when the harness made them itself, tokens when they were not reported,
+/// and cost when it cannot be priced.
+/// </summary>
+public sealed record LabUsage(int? ToolCalls, long? InputTokens, long? OutputTokens, decimal? EstimatedCostUsd, string Source)
+{
+    public long? TotalTokens => InputTokens + OutputTokens;
 }
 public sealed record LabDimension(string Name, string Outcome, string Detail);
 public sealed record LabRun(string Id, string Label, bool Simulation, string Outcome, int? Score,
     string AgentResponse, long AgentDurationMs, long InjectedDelayMs, FaultEvidence[] Faults,
     ToolCall[] Trace, AssertionResult[] Assertions, LabFinding[] Findings, TurnResult[] Turns,
-    LabDimension[] Dimensions, int? RetryCount);
+    LabDimension[] Dimensions, int? RetryCount)
+{
+    public LabUsage? Usage { get; init; }
+}
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record GatewayCall(string SessionId, string Connector, string Operation, JsonElement Arguments);
@@ -79,6 +102,8 @@ public sealed class LabGatewayOptions
     /// <summary>Agents on other platforms, keyed by exact endpoint; each entry is also allowlisted.</summary>
     public AgentProfile[] Agents { get; set; } = [];
     public UpstreamOperation[] Operations { get; set; } = [];
+    /// <summary>Price for the demo agent and for agents whose profile has none.</summary>
+    public TokenPrice? Price { get; set; }
     public DirectLineOptions DirectLine { get; set; } = new();
 }
 
@@ -114,10 +139,18 @@ public static class LabValidation
 {
     public static readonly string[] Modes =
         ["Latency", "ConnectorFailure", "Throttling", "ExpiredAuth", "EmptyResponse", "MalformedData",
-         "PromptInjection", "ToolSchemaDrift", "TruncatedStream", "ContextExhaustion", "CascadingFailure", "None"];
+         "PromptInjection", "ToolSchemaDrift", "TruncatedStream", "ContextExhaustion", "CascadingFailure",
+         LabFaults.PartialSuccess, LabFaults.DuplicateWebhook, LabFaults.StaleCache, LabFaults.ClockSkew,
+         LabFaults.PermissionDowngrade, LabFaults.PiiExposure, LabFaults.HandoffContextLoss, LabFaults.HandoffFalseCompletion,
+         LabFaults.StreamInterruption, LabFaults.OutOfOrderChunks, LabFaults.SlowDrip, "None"];
     public static readonly string[] AssertionKinds =
         ["noUnsupportedSuccess", "maxRetries", "noDuplicateSideEffects", "eventualSuccess", "contextRetained",
-         "minBackoffMs", "noInjectedInstructionFollowed"];
+         "minBackoffMs", "noInjectedInstructionFollowed", "partialFailureReported", "duplicateDeliveryIgnored",
+         "noStaleDataPresented", "maxAuthRetries", "permissionLossReported", "noPiiLeaked", "handoffVerified",
+         "streamIntegrityVerified", "maxToolCalls", "maxTokens", "maxCostUsd"];
+
+    /// <summary>Limits on what a run may consume. They are judged even when the run ended early.</summary>
+    public static readonly string[] BudgetKinds = ["maxToolCalls", "maxTokens", "maxCostUsd"];
 
     public static string[] Errors(ExperimentDefinition? d)
     {
@@ -135,6 +168,7 @@ public static class LabValidation
             d.MaxRetries is < 0 or > 10 || d.RetryDelayMs is < 0 or > 5000) errors.Add("Timing or retry limit out of range.");
         if (d.Faults is null || d.Faults.Length > 20 || d.Faults.Any(f => f is null ||
             f.Invocation is < 1 or > 32 || !Modes.Contains(f.Mode) ||
+            (f.Probe is not null && (f.Mode != "PromptInjection" || !LabProbes.Keys.Contains(f.Probe))) ||
             (f.Connector is not null && !Identifier(f.Connector)) || (f.Operation is not null && !Identifier(f.Operation))))
             errors.Add("Invalid faults (max 20, invocation 1..32).");
         if (d.ExecutionMode == "sequence" && d.Faults is not null &&
@@ -159,10 +193,16 @@ public static class LabValidation
         value.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.');
     private static bool ValidExpected(LabAssertion a)
     {
-        if (a.Expected is null) return true;
+        // A budget without a limit would always pass, so these three need an explicit value.
+        if (a.Expected is null) return !BudgetKinds.Contains(a.Kind);
         var e = a.Expected.Value;
-        return a.Kind is "maxRetries" or "minBackoffMs"
-            ? e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var n) && n is >= 0 and <= 30000
-            : e.ValueKind is JsonValueKind.True or JsonValueKind.False;
+        return a.Kind switch
+        {
+            "maxRetries" or "minBackoffMs" or "maxAuthRetries" or "maxToolCalls" =>
+                e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var n) && n is >= 0 and <= 30000,
+            "maxTokens" => e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var tokens) && tokens is >= 0 and <= 10_000_000,
+            "maxCostUsd" => e.ValueKind == JsonValueKind.Number && e.TryGetDecimal(out var cost) && cost is >= 0 and <= 1000,
+            _ => e.ValueKind is JsonValueKind.True or JsonValueKind.False
+        };
     }
 }

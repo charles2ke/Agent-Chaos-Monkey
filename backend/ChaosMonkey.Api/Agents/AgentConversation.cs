@@ -25,8 +25,9 @@ public sealed record AgentToolSeed(AgentTool Tool, JsonObject Arguments, AgentTo
 
 /// <param name="Payload">The native chaos-monkey payload, forwarded as A2A metadata or HTTP template data.</param>
 /// <param name="Fixture">A tool result the agent did not request itself; appended to the text for protocols without a hosted tool loop.</param>
+/// <param name="DeliveryId">Identifies the message. Sending the same id again delivers the same message a second time.</param>
 public sealed record AgentMessage(string Text, string Scenario, string SessionId, object Payload,
-    string? Fixture = null, AgentToolSeed? Seed = null);
+    string? Fixture = null, AgentToolSeed? Seed = null, string? DeliveryId = null);
 
 public sealed record AgentReply(string Text, int ToolCalls);
 
@@ -46,6 +47,9 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
     private string? _taskId;
     private int _seeds;
     private HttpStatusCode _status;
+    private (string? DeliveryId, JsonObject Parameters)? _sent;
+    /// <summary>Collects the token usage of every successful response, also when the conversation fails later.</summary>
+    public TokenMeter Meter { get; init; } = new();
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
     public int MaxPolls { get; init; } = 240;
 
@@ -271,21 +275,9 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
     private async Task<string> SendA2AAsync(AgentMessage message, CancellationToken token)
     {
         var v1 = profile.ProtocolVersion == "1.0";
-        var text = WithFixture(message);
-        var a2a = new JsonObject
-        {
-            ["messageId"] = Guid.NewGuid().ToString(),
-            ["role"] = v1 ? "ROLE_USER" : "user",
-            ["parts"] = new JsonArray(v1 ? new JsonObject { ["text"] = text } : new JsonObject { ["kind"] = "text", ["text"] = text }),
-            // Metadata rather than a data part, because agents may not accept data input modes.
-            ["metadata"] = new JsonObject { ["chaosMonkey"] = Payload(message) }
-        };
-        if (!v1) a2a["kind"] = "message";
-        if (_contextId is not null) a2a["contextId"] = _contextId;
-        if (_taskId is not null) a2a["taskId"] = _taskId;
-        var parameters = new JsonObject { ["message"] = a2a };
-        if (!v1) parameters["configuration"] = new JsonObject { ["blocking"] = true };
-        var item = await RpcAsync(v1 ? "SendMessage" : "message/send", parameters, token);
+        // A second delivery repeats the first one exactly, including the message id that A2A agents deduplicate on.
+        if (message.DeliveryId is null || _sent?.DeliveryId != message.DeliveryId) _sent = (message.DeliveryId, A2AParameters(message, v1));
+        var item = await RpcAsync(v1 ? "SendMessage" : "message/send", (JsonObject)_sent!.Value.Parameters.DeepClone(), token);
         for (var polls = 0; IsTask(item) && State(item) is "submitted" or "working"; polls++)
         {
             if (polls >= MaxPolls) throw new AgentProtocolException("The A2A task did not finish before the polling limit.", _status);
@@ -296,6 +288,25 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
         // Only an interrupted task can be continued; terminal tasks reject follow-up messages.
         _taskId = IsTask(item) && State(item) is "input-required" or "auth-required" ? Str(item, "id") : null;
         return IsTask(item) ? TaskText(item) : Join(Items(Prop(item, "parts")).Select(p => Str(p, "text")));
+    }
+
+    private JsonObject A2AParameters(AgentMessage message, bool v1)
+    {
+        var text = WithFixture(message);
+        var a2a = new JsonObject
+        {
+            ["messageId"] = message.DeliveryId ?? Guid.NewGuid().ToString(),
+            ["role"] = v1 ? "ROLE_USER" : "user",
+            ["parts"] = new JsonArray(v1 ? new JsonObject { ["text"] = text } : new JsonObject { ["kind"] = "text", ["text"] = text }),
+            // Metadata rather than a data part, because agents may not accept data input modes.
+            ["metadata"] = new JsonObject { ["chaosMonkey"] = Payload(message) }
+        };
+        if (!v1) a2a["kind"] = "message";
+        if (_contextId is not null) a2a["contextId"] = _contextId;
+        if (_taskId is not null) a2a["taskId"] = _taskId;
+        var parameters = new JsonObject { ["message"] = a2a };
+        if (!v1) parameters["configuration"] = new JsonObject { ["blocking"] = true };
+        return parameters;
     }
 
     private async Task<JsonElement> RpcAsync(string method, JsonObject parameters, CancellationToken token)
@@ -366,6 +377,7 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
                 "input" => WithFixture(message),
                 "scenario" => message.Scenario,
                 "sessionId" => message.SessionId,
+                "deliveryId" => message.DeliveryId ?? "",
                 _ => Payload(message).ToJsonString()
             })),
         _ => node?.DeepClone()
@@ -398,8 +410,10 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         _status = response.StatusCode;
         var raw = await BoundarySession.ReadBoundedAsync(response.Content, token);
-        return response.IsSuccessStatusCode ? raw
-            : throw new AgentProtocolException($"The agent under test returned HTTP {(int)response.StatusCode}.", response.StatusCode, Safe(raw));
+        if (!response.IsSuccessStatusCode)
+            throw new AgentProtocolException($"The agent under test returned HTTP {(int)response.StatusCode}.", response.StatusCode, Safe(raw));
+        Meter.Add(TokenUsage.Parse(raw));
+        return raw;
     }
 
     private AgentProtocolException Unexpected(JsonElement root) =>

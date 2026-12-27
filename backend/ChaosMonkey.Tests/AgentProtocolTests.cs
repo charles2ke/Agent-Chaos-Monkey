@@ -587,7 +587,7 @@ public class AgentProtocolTests
     public void Each_profile_rule_reports_one_actionable_error()
     {
         const string model = "A model or deployment name (max 200 characters) is required for this protocol.";
-        const string template = "RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}} or {{payload}} placeholders.";
+        const string template = "RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}}, {{deliveryId}} or {{payload}} placeholders.";
         const string replyPath = "ReplyPath must be dot-separated property names, array indexes or * wildcards.";
         const string effort = "ReasoningEffort applies only to the openai-chat and openai-responses protocols and must be a lowercase word such as low, medium or high.";
         var many = new AgentProfile { Endpoint = Endpoint };

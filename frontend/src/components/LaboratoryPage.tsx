@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { findAgentProfile } from '../api'
 import type { AgentProfileInfo } from '../api'
-import { assertionKinds, defaultDefinition, faultModes, parseImport, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
+import { assertionKinds, defaultDefinition, faultModes, numericLimits, parseImport, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
 import type { Assertion, ExperimentDefinition, LabResult, SavedTest, TestStatus } from '../lab'
 import { simulateLab } from '../labSimulation'
 import { AgentProfileHint, AgentProfileOptions } from './AgentProfiles'
@@ -191,9 +191,9 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
           <h3>02 / Regression contract</h3>
           <p className="lab-hint">Assertions run against recorded evidence. Missing observations remain inconclusive, not a passing score.</p>
           {definition.assertions.map((assertion, index) => <div className="lab-assertion" key={index}>
-            <label>Assertion {index + 1}<select value={assertion.kind} onChange={e => { const kind = e.target.value as Assertion['kind']; patchAssertion(index, { kind, expected: ['maxRetries', 'minBackoffMs'].includes(kind) ? 0 : true }) }}>{assertionKinds.map(kind => <option key={kind}>{kind}</option>)}</select></label>
+            <label>Assertion {index + 1}<select value={assertion.kind} onChange={e => { const kind = e.target.value as Assertion['kind']; patchAssertion(index, { kind, expected: numericLimits[kind] !== undefined ? 0 : true }) }}>{assertionKinds.map(kind => <option key={kind}>{kind}</option>)}</select></label>
             <div className="lab-fields">
-              <label>Expected {index + 1}{['maxRetries', 'minBackoffMs'].includes(assertion.kind) ? <input type="number" min={0} max={assertion.kind === 'maxRetries' ? 10 : 60000} value={Number(assertion.expected ?? 0)} onChange={e => patchAssertion(index, { expected: Number(e.target.value) })} /> : <select value={String(assertion.expected ?? true)} onChange={e => patchAssertion(index, { expected: e.target.value === 'true' })}><option>true</option><option>false</option></select>}</label>
+              <label>Expected {index + 1}{numericLimits[assertion.kind] !== undefined ? <input type="number" min={0} max={numericLimits[assertion.kind]} step={assertion.kind === 'maxCostUsd' ? 'any' : 1} value={Number(assertion.expected ?? 0)} onChange={e => patchAssertion(index, { expected: Number(e.target.value) })} /> : <select value={String(assertion.expected ?? true)} onChange={e => patchAssertion(index, { expected: e.target.value === 'true' })}><option>true</option><option>false</option></select>}</label>
               <label>Severity {index + 1}<select value={assertion.severity} onChange={e => patchAssertion(index, { severity: e.target.value as Assertion['severity'] })}><option>critical</option><option>warning</option></select></label>
             </div>
             <button aria-label={`Remove assertion ${index + 1}`} onClick={() => change('assertions', definition.assertions.filter((_, i) => i !== index))}>Remove assertion</button>
