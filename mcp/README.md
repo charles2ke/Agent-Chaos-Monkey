@@ -10,6 +10,8 @@ UI and the headless suite runner use — so the backend must be running.
 
 ## Install and run
 
+Requires Node.js 22.12 or later.
+
 ```bash
 cd backend/ChaosMonkey.Api && dotnet run     # Chaos API → http://localhost:5249
 

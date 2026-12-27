@@ -15,7 +15,7 @@ hosting the harness internally is in [docs/ENTERPRISE.md](docs/ENTERPRISE.md).
 You need the following installed locally:
 
 - **.NET SDK 11.0** — for the API and unit tests.
-- **Node.js 20+** — for the frontend, the MCP server, and the headless CLI.
+- **Node.js 22.12+** — for the frontend, the MCP server, and the headless CLI.
 - **Playwright browsers** — installed on demand by the frontend tests
   (`npx playwright install --with-deps chromium`).
 - **Docker** (optional) — only needed to build the API container image locally.

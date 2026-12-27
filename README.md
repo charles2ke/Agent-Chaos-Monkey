@@ -682,7 +682,7 @@ detection. It is simulation-only: dispatched suites must reside under `examples/
 ### MCP server
 
 [`mcp/`](mcp) ships an MCP server so any MCP client can drive chaos experiments
-as tools. Start the API, then:
+as tools. It requires Node.js 22.12 or later. Start the API, then:
 
 ```bash
 npx agent-chaos-monkey-mcp           # published package, no clone required
