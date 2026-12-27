@@ -137,7 +137,7 @@ function aggregateOutcome(outcomes) {
 }
 
 const server = new McpServer(
-  { name: 'agent-chaos-monkey', version: '0.1.0' },
+  { name: 'agent-chaos-monkey', version: '0.1.1' },
   {
     instructions:
       'Resilience testing for AI agents. Inject connector failures (latency, 500, 429, 401, empty and malformed responses) ' +
