@@ -26,6 +26,8 @@ Intro text.
 | Backend | xunit / xunit.runner.visualstudio | \`2.9.3\` / \`4.0.0\` |
 | Frontend | react / react-dom | \`19.3.0\` |
 | Frontend | @playwright/test | \`1.63.0\` |
+| MCP | @modelcontextprotocol/sdk | \`1.32.0\` |
+| MCP | zod | \`4.6.0\` |
 
 ### Next section
 `;
@@ -37,6 +39,15 @@ Intro text.
       'node_modules/react': { version: '19.3.0' },
       'node_modules/react-dom': { version: '19.3.0' },
       'node_modules/@playwright/test': { version: '1.63.0' },
+    },
+  };
+
+  const mcpLock = overrides.mcpLock ?? {
+    name: 'mcp',
+    lockfileVersion: 3,
+    packages: {
+      'node_modules/@modelcontextprotocol/sdk': { version: '1.32.0' },
+      'node_modules/zod': { version: '4.6.0' },
     },
   };
 
@@ -57,10 +68,12 @@ Intro text.
 
   const readmePath = join(dir, 'README.md');
   const lockPath = join(dir, 'package-lock.json');
+  const mcpLockPath = join(dir, 'mcp-package-lock.json');
   const testsPath = join(dir, 'Tests.csproj');
   const apiPath = join(dir, 'Api.csproj');
   writeFileSync(readmePath, readme);
   writeFileSync(lockPath, JSON.stringify(lock, null, 2));
+  writeFileSync(mcpLockPath, JSON.stringify(mcpLock, null, 2));
   writeFileSync(testsPath, testsCsproj);
   writeFileSync(apiPath, apiCsproj);
 
@@ -69,6 +82,7 @@ Intro text.
     opts: {
       readme: readmePath,
       frontendLock: lockPath,
+      mcpLock: mcpLockPath,
       testsCsproj: testsPath,
       apiCsproj: apiPath,
     },
@@ -81,7 +95,28 @@ test('match: reports zero problems when every row is accurate', () => {
   try {
     const { rows, problems } = runCheck(fx.opts);
     assert.equal(problems.length, 0, JSON.stringify(problems, null, 2));
-    assert.equal(rows.length, 5);
+    assert.equal(rows.length, 7);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('mismatch: reports a version mismatch from the MCP lockfile', () => {
+  const fx = makeFixture('mcp-mismatch', {
+    mcpLock: {
+      packages: {
+        'node_modules/@modelcontextprotocol/sdk': { version: '1.32.1' },
+        'node_modules/zod': { version: '4.6.0' },
+      },
+    },
+  });
+  try {
+    const { problems } = runCheck(fx.opts);
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].area, 'MCP');
+    assert.equal(problems[0].name, '@modelcontextprotocol/sdk');
+    assert.equal(problems[0].expected, '1.32.0');
+    assert.equal(problems[0].actual, '1.32.1');
   } finally {
     fx.cleanup();
   }

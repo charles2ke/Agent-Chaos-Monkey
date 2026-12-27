@@ -10,7 +10,8 @@ harness in the browser, with no backend.
 | Tool | Version | Used by |
 | --- | --- | --- |
 | [.NET SDK](https://dotnet.microsoft.com/download) | 11.0 | Chaos API, evaluator, laboratory runner |
-| [Node.js](https://nodejs.org) | 20.19+ or 22.12+ | React UI (Vite 8), CLI and MCP server |
+| [Node.js](https://nodejs.org) | 20.19+ or 22.12+ | React UI (Vite 8) and CLI |
+| [Node.js](https://nodejs.org) | 22.12+ | MCP server |
 
 An LLM API key is **optional**. Without one, a deterministic rule-based judge
 scores every run, so everything below works offline.
