@@ -37,12 +37,69 @@ Two routes stay open by design:
 | `/api/lab/gateway/{runId}` | The agent under test authenticates with its ephemeral, run-scoped capability token, not with your operator key. |
 
 Keys are compared in fixed time. Rotate by updating the secret and restarting the
-revision; there is no key list, so use a gateway or reverse proxy if you need
-per-team keys, audit trails, or OAuth/Entra ID sign-in.
+revision.
 
-> The shared key is a deployment control, not an identity system. Put the API behind
-> your existing ingress (App Gateway, Front Door, an API gateway, or a service mesh)
-> when you need per-user identity, SSO, or IP allowlisting.
+### Personal keys and roles
+
+Give each person or pipeline its own key, so that the shared history shows who ran what:
+
+```bash
+export Enterprise__Users__0__Name='ada'
+export Enterprise__Users__0__ApiKey='<generated-secret>'
+export Enterprise__Users__0__Role='editor'
+```
+
+| Role | Allowed |
+| --- | --- |
+| `viewer` (default) | Read everything, including the shared history |
+| `editor` | Also run experiments, import records and traces, set baselines and review inconclusive runs |
+| `admin` | Also delete history records |
+
+The shared key still works and acts as an admin called `shared-key`. Names can contain letters, digits, `.`, `_`,
+`-` and `@`. Every key must be different and have at least 16 characters without spaces.
+
+- **Browser:** enter the key in Laboratory under **Team access key**. It is sent with every request of the page and
+  stays in memory only, so you enter it again after a reload.
+- **CLI and MCP server:** set `CHAOS_API_KEY`.
+- **Other clients:** send the `X-Api-Key` header.
+
+> These keys are a deployment control, not single sign-on: they have no expiry and no self-service. Put the API behind
+> your existing ingress (App Gateway, Front Door, an API gateway, or a service mesh) when you need OAuth/Entra ID
+> sign-in, SSO or IP allowlisting.
+
+## Shared history
+
+By default, Laboratory history stays in each browser. To share it, give the API a folder:
+
+```bash
+export LabHistory__Path=/data/chaos-history
+```
+
+The server then records every Laboratory run, suite test and shadow result with the caller's name. A record holds the
+definition, outcome and score, redacted by the same rules as a browser export; it never holds tool payloads.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `LabHistory__Path` | off | Folder for the records. The API does not start if no key is configured or if it can't write there. |
+| `LabHistory__MaxRecords` | `1000` | The oldest records above this number are deleted, except baselines and reviewed records. |
+| `LabHistory__ReviewExcerpts` | `true` | For inconclusive runs, also keep up to 2000 characters of the agent's redacted reply, so that a reviewer can judge it. Set `false` to keep no replies. |
+
+- The container runs as UID 1654, so a mounted volume must be writable for that user.
+- Several replicas can share the folder. The AWS template can create it (`ENABLE_SHARED_HISTORY=true`); the `azd`
+  template does not, so mount your own volume there.
+- Each definition has one baseline for the whole team; the last person to set it wins.
+- Records can be exported from Laboratory and imported into another server or a browser.
+
+| Route | Role | Purpose |
+| --- | --- | --- |
+| `GET /api/lab/history?limit=100` | viewer | Newest records with author, baseline and review decisions (up to 1000) |
+| `GET /api/lab/history/labelled-cases` | viewer | Reviewed runs as a suite, to be run as regression tests |
+| `POST /api/lab/history/import` | editor | Add exported records |
+| `PUT /api/lab/history/{key}/baseline` | editor | Make a record the baseline of its definition |
+| `POST /api/lab/history/{key}/annotations` | editor | Judge an inconclusive run as `pass`, `fail` or `unclear`, with a note |
+| `DELETE /api/lab/history/{key}` | admin | Delete a record for everyone |
+
+A decision is stored next to the record; the recorded outcome never changes.
 
 ## Request budgets
 
@@ -70,7 +127,7 @@ enforces quotas, set the permit count to `0` and let the edge own it.
 | Route | Purpose | Returns |
 | --- | --- | --- |
 | `GET /api/health` | Liveness | `{ "status": "ok" }` |
-| `GET /api/health/ready` | Readiness | judge configuration, gateway state, whether a key is required, whether limiting is on |
+| `GET /api/health/ready` | Readiness | judge configuration, gateway state, whether a key is required, whether limiting and shared history are on |
 
 The `azd` template wires both into the Container App (`infra/core/resources.bicep`), so
 a revision only takes traffic once it reports the configuration it will serve with.
@@ -79,7 +136,7 @@ Readiness is also the fastest way to confirm a deployment is hardened:
 ```bash
 curl -s https://<api-host>/api/health/ready
 # {"status":"ready","evaluator":"heuristic-only","gatewayEnabled":false,
-#  "apiKeyRequired":true,"rateLimited":true}
+#  "apiKeyRequired":true,"rateLimited":true,"sharedHistory":false}
 ```
 
 ## Traceability
@@ -142,15 +199,17 @@ not against an AI Factory.
 
 ## Data handling
 
-Runs are ephemeral and held in memory; the API persists no transcripts. Saved tests and
-history live in the browser's local storage of whoever uses the UI, and exported results
-are written by the CLI to whatever path you choose. Credential-shaped fields are redacted
-from saved and exported records, but the scenarios you write are your data: do not put
-customer content or secrets into run definitions.
+Runs are held in memory, and the API stores nothing unless you turn on
+[shared history](#shared-history). Saved tests and local history live in the browser of
+whoever uses the UI, and exported results are written by the CLI to whatever path you
+choose. Credential-shaped fields are redacted from saved, shared and exported records, but
+redaction can't recognize every secret or name, and the scenarios you write are your data:
+do not put customer content or secrets into run definitions.
 
 ## Deployment checklist
 
-- [ ] `CHAOS_MONKEY_API_KEY` (or `Enterprise__ApiKey`) set from a secret store
+- [ ] `CHAOS_MONKEY_API_KEY` (or `Enterprise__ApiKey`) and any personal keys set from a secret store
+- [ ] If shared history is on: `LabHistory__Path` on backed-up storage, and `LabHistory__ReviewExcerpts` decided
 - [ ] `AllowedOrigins__*` limited to your UI origins
 - [ ] Request budget tuned, or organization-wide quotas delegated to your ingress
 - [ ] Liveness and readiness probes wired into the platform

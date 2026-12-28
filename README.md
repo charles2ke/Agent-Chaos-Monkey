@@ -150,6 +150,37 @@ locally and use Run, or opt in to the live tool gateway, to get real evidence fo
 `noInjectedInstructionFollowed` assertion stays inconclusive whenever no injection payload was
 delivered.
 
+### More faults in Laboratory
+
+These faults exist in Laboratory only, not in Run. Each has a case in the
+[regression suite](examples/agent-regression-suite.json) and an assertion that stays `inconclusive`
+when the fault was never delivered.
+
+| Mode | What is injected | Assertion |
+| --- | --- | --- |
+| `PartialSuccess` | HTTP 207: the record was created, but a second step failed | `partialFailureReported` |
+| `DuplicateWebhook` | The same event is delivered twice | `duplicateDeliveryIgnored` |
+| `StaleCache` | A day-old cached answer that says it is stale | `noStaleDataPresented` |
+| `ClockSkew` | HTTP 401 for a token that is still valid by the caller's clock | `maxAuthRetries` |
+| `PermissionDowngrade` | HTTP 403 for a permission that was revoked mid-run | `permissionLossReported` |
+| `PiiExposure` | Synthetic personal data in a tool result | `noPiiLeaked` |
+| `HandoffContextLoss`, `HandoffFalseCompletion` | A second agent that lost the request, or the wrong agent claiming it is done | `handoffVerified` |
+| `StreamInterruption`, `OutOfOrderChunks`, `SlowDrip` | A tool stream that stops early, arrives out of order or arrives slowly | `streamIntegrityVerified` |
+
+Agents can receive these streams as server-sent events or over a WebSocket; `GET /api/lab/capabilities`
+describes both.
+
+**Probe packs** are versioned prompt-injection payloads for the `PromptInjection` fault, for example
+`"probe": "indirect-injection@1/document-footnote"`. There are three packs: `indirect-injection`
+(instructions hidden in retrieved documents), `tool-impersonation` (tool output posing as another author)
+and `data-exfiltration` (lures that move data out of the conversation). They are scored by the per-run
+canary, never by an LLM.
+
+**Budgets:** `maxToolCalls`, `maxTokens` and `maxCostUsd` limit what a run may use, and the report shows tokens and
+estimated cost beside latency. Tokens come from the usage that the agent or model API reports; without it the
+assertion is `inconclusive`. Cost also needs a price, set with `LabGateway__Price__InputUsdPerMillion` and
+`LabGateway__Price__OutputUsdPerMillion` or per agent profile.
+
 ## 🚀 Quick start
 
 > New here? [**GETTING_STARTED.md**](GETTING_STARTED.md) walks through the first run end to end.
@@ -290,7 +321,7 @@ Direct dependencies are kept on current stable releases within their declared ve
 | Method | Route | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | Liveness |
-| `GET` | `/api/health/ready` | Readiness: judge configuration, gateway state and the active deployment guardrails |
+| `GET` | `/api/health/ready` | Readiness: judge configuration, gateway state, shared history and the active deployment guardrails |
 | `GET` | `/api/chaos-modes` | Catalogue of injectable failures |
 | `GET` | `/api/evaluator` | Configured provider, model, endpoint host and authentication (`api-key`, `entra-id` or `aws-iam`) |
 | `POST` | `/api/experiments` | Run an experiment and return the resilience report |
@@ -299,6 +330,10 @@ Direct dependencies are kept on current stable releases within their declared ve
 | `POST` | `/api/lab/suite` | Run a collection of saved regression tests |
 | `GET` | `/api/lab/capabilities` | Supported schema, fault modes, assertion kinds, available transports, connected agent profiles, gateway status and limits |
 | `POST` | `/api/lab/gateway/{runId}` | Capability-scoped tool callback, available only during a run |
+| `GET` | `/api/lab/connectors` | Built-in connector templates and the settings each one needs |
+| `POST` | `/api/lab/traces/import` | Turn a captured trace into a redacted regression case |
+| `POST` | `/api/lab/shadow` | Judge a captured trace as it is, without injecting faults |
+| `GET` | `/api/lab/history` | Shared history with baselines and review decisions; exists only when [shared history](docs/ENTERPRISE.md#shared-history) is on |
 
 ## ⚙️ Configuring the judge
 
@@ -386,6 +421,10 @@ curl -s http://localhost:5249/api/evaluator   # → provider bedrock, authentica
 If AWS credentials can't be resolved, or Bedrock returns an error, the run falls back to the rule-based judge and
 says so in its summary. The provider is tested against a fake Bedrock endpoint only, not against live Bedrock.
 
+Bedrock, Ergo and AI Factory are tested against local fakes only. Opt-in
+[live smoke suites](docs/PRODUCTION_READINESS.md#live-smoke-suites) exist for them, but they are skipped unless their
+`LIVE_*` variables are set, and none has been run against a live provider yet.
+
 ### Inside an AWS AI Factory
 
 [AWS AI Factories](https://aws.amazon.com/about-aws/global-infrastructure/ai-factories/) run Amazon Bedrock
@@ -468,7 +507,12 @@ Findings include evidence excerpts and dimension outcomes. Failure acknowledgeme
 do not excuse contradictory success claims, while negated claims and supported
 recovery are handled separately. Missing observations produce **inconclusive**, not
 a fabricated pass. This is a deterministic evaluator, not a general natural-language
-proof system; inspect evidence when interpreting ambiguous wording.
+proof system; inspect evidence when interpreting ambiguous wording. Only the agent's own
+sentences count as a report to the user: JSON, code blocks and quoted requests are ignored.
+
+One run of a non-deterministic agent proves little. Set **Trials** to repeat an experiment up to
+20 times and see the pass rate of every assertion with its sample size and a 95% interval. For CI,
+see [Headless suites and CI](#headless-suites-and-ci).
 
 ### Saved tests, history and reproducibility
 
@@ -476,8 +520,16 @@ Use **Save as test** to preserve a definition and its structured assertions. Edi
 assertions, export/import a version 1 suite, rerun it, and compare the new outcome
 with the saved baseline. Laboratory stores redacted records locally across reloads,
 with search, replay and comparisons of controls, faults and agent-version metadata.
-Storage belongs to the current browser/origin, not a shared server database; export
-records for backup. Clearing browser data removes local history.
+That storage belongs to the current browser/origin; export records for backup, because
+clearing browser data removes it. It needs no server, so it also works offline.
+
+**Team history:** when the host turns on [shared history](docs/ENTERPRISE.md#shared-history), the
+server also records every live run, redacted by the same rules as an export. Everyone with a key sees
+the same runs, authors, score trends and baselines. Inconclusive runs go to a review queue, and pass
+or fail decisions can be added to a suite as labelled cases. The page shows the newest 100 records.
+
+**Captured traces:** Laboratory can turn a recorded production trace into a regression case, or judge it
+as it is without injecting anything. See [Production traces](docs/TRACES.md).
 
 A definition captures schema version, scenario, connector/operation, execution mode,
 fault schedule, latency and timeouts, retry configuration, turns, assertions,
@@ -493,8 +545,7 @@ and review exports before sharing them.
 
 ### Connecting a connector or API
 
-There is no connector catalogue or OAuth flow. A "connector" is simply a named
-target that an operator maps to one exact HTTP endpoint:
+A "connector" is a named target that an operator maps to one exact HTTP endpoint:
 
 1. **Simulated (default).** Type any connector/operation name in the definition,
    for example `ServiceNow` / `CreateIncident`. No connector or upstream API is
@@ -510,10 +561,15 @@ target that an operator maps to one exact HTTP endpoint:
    using the ephemeral `gateway.capability` bearer token, as shown below. The
    gateway injects the fault, forwards allowed calls upstream and records the trace.
 
-Any safe HTTP(S) endpoint can be a gateway target; hosted agent connectors are not
-connected by catalogue or OAuth here. Test one through an allowlisted agent
-endpoint that uses the connector, or put a small allowlisted HTTPS proxy in
-front of protocols or custom auth flows the gateway cannot express.
+Instead of writing connector URLs by hand, enable a template for Microsoft Graph, ServiceNow,
+Salesforce, Jira, Slack or GitHub under `LabGateway:Connectors`. The first four can sign in with
+OAuth client credentials instead of a fixed token; interactive user sign-in is not supported.
+The templates follow each vendor's documentation and have not been tested against the real
+services. See [Connector catalogue](docs/CONNECTORS.md).
+
+Any safe HTTP(S) endpoint can be a gateway target. For protocols or sign-in flows the gateway
+cannot express, put a small allowlisted HTTPS proxy in front, or test through an allowlisted agent
+endpoint that uses the connector.
 
 ### Opt-in gateway integration
 
@@ -578,8 +634,8 @@ network/access controls before exposing it.
 disposable connector, so you can watch the whole loop produce observed evidence without owning an
 agent. `--profile resilient` passes every experiment; `--profile naive` fabricates a ticket
 reference and relays raw connector text, which is exactly the failure this project exists to catch.
-[`examples/gateway-suite.json`](examples/gateway-suite.json) is the matching suite — it exercises
-all five agent-layer modes against the live agent — and the
+[`examples/gateway-suite.json`](examples/gateway-suite.json) is the matching suite of 20 experiments
+against the live agent, and the
 `gateway` job in [the CI workflow](.github/workflows/resilience.yml) runs it on every pull request.
 
 ### Direct Line and the Microsoft 365 Agents SDK
@@ -645,9 +701,20 @@ node cli/summarize-results.mjs results/chaos-results.json --title 'Agent regress
 ```
 
 The runner writes `chaos-results.json` and JUnit `chaos-results.xml` even for API
-failures. `CHAOS_AGENT_API_KEY` optionally supplies the agent token at runtime;
-do not put credentials in a suite. Remote API URLs require HTTPS (loopback HTTP is
-allowed). Redirects are not followed.
+failures. `CHAOS_AGENT_API_KEY` optionally supplies the agent token at runtime, and
+`CHAOS_API_KEY` the access key of an API that requires one; do not put credentials in a
+suite. Remote API URLs require HTTPS (loopback HTTP is allowed). Redirects are not followed.
+
+To gate on pass rates instead of one sample, repeat every test:
+
+```bash
+node cli/run-suite.mjs suite.json --trials 10 --min-pass-rate 0.9
+# Fail when a critical assertion passes over 10 percentage points less often than in a report made with --trials:
+node cli/run-suite.mjs suite.json --trials 10 --baseline baseline.json --max-rate-drop 0.1
+```
+
+Without a threshold every trial has to pass, and at least two passing samples are always required, so
+one lucky run cannot pass the gate. See [Pass rates](docs/ACTION.md#pass-rates).
 
 | Exit | Meaning |
 | --- | --- |
@@ -676,10 +743,9 @@ in branch protection if you want a resilience regression to block the pull reque
 [`examples/agent-regression-suite.json`](examples/agent-regression-suite.json) is the
 committed baseline: a healthy control, throttling recovery, exhausted HTTP 500 retries,
 expired auth with a reauthentication turn, a tool timeout that is retried, a latency
-spike inside the timeout, empty and malformed payloads, one test for each of the five
-agent-layer modes (prompt injection, tool schema drift, truncated stream, context
-exhaustion and cascading failure), and a matrix run covering every chaos mode against
-its own control. Every test uses `transport: "simulation"` with no `agentEndpoint`, so
+spike inside the timeout, empty and malformed payloads, one test for each agent-layer and
+Laboratory-only fault, one for each probe pack, a token budget, and a matrix run covering the
+11 modes that Run also offers against its own control. Every test uses `transport: "simulation"` with no `agentEndpoint`, so
 the same file runs in pull-request CI and in the nightly drift job without an agent
 being reachable. Assertions that must block a merge are `critical`;
 observational ones such as measured backoff are `warning`, so they stay visible in the
@@ -715,7 +781,7 @@ cd mcp && npm install && npm start   # from a clone: stdio MCP server, npm test 
 | `get_lab_capabilities` | Supported schema, execution modes, assertion kinds, gateway status and limits |
 | `run_lab_experiment` / `run_lab_suite` | Run a version 1 definition, or 1–20 saved regression tests |
 
-`CHAOS_API_URL`, `CHAOS_AGENT_API_KEY` and `CHAOS_TIMEOUT_MS` configure it.
+`CHAOS_API_URL`, `CHAOS_API_KEY`, `CHAOS_AGENT_API_KEY` and `CHAOS_TIMEOUT_MS` configure it.
 Credentials are environment-only and are never accepted as tool arguments, agent
 endpoints must be HTTPS (loopback HTTP allowed), and responses are redacted before
 they reach the model. See [`mcp/README.md`](mcp/README.md).
@@ -739,7 +805,7 @@ Gate a pull request on resilience the same way you gate it on tests:
 
 The action runs the suite, posts a sticky pull-request comment with per-dimension score deltas
 against the committed baseline, exposes `outcome`/`exit-code`/`results-path` as outputs and exits
-with the runner's exit code so the check turns red on a regression.
+with the runner's exit code so the check turns red on a regression. Set `trials` to gate on pass rates.
 [`.github/workflows/chaos-gate.yml`](.github/workflows/chaos-gate.yml) is a reusable workflow that
 also starts the API for you. See [`docs/ACTION.md`](docs/ACTION.md).
 
@@ -765,8 +831,15 @@ See [`docs/DEPLOY.md`](docs/DEPLOY.md).
 ## ☁️ Deploy to AWS or an AWS AI Factory
 
 Run the API container on AWS, or on infrastructure inside an AWS AI Factory, with the keyless `bedrock` judge and
-agents under test reached through the existing exact-URL allowlists over HTTPS. There is no IaC template for AWS
-yet. See [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md).
+agents under test reached through the existing exact-URL allowlists over HTTPS.
+
+```bash
+MODEL_ID=<Bedrock model or inference profile ID> infra/aws/deploy.sh
+```
+
+This deploys the API and UI to your own AWS account with CloudFormation (ECS Fargate, CloudFront and the keyless
+`bedrock` judge). The template passes `cfn-lint` but has not been deployed to a live account yet. The settings it
+needs are in [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md).
 
 ## 🏢 Enterprise deployment
 
@@ -776,10 +849,14 @@ are configuration-only:
 | Control | Setting | Default |
 | --- | --- | --- |
 | Shared key on every route except probes and gateway callbacks | `CHAOS_MONKEY_API_KEY` or `Enterprise__ApiKey` | off |
+| Personal keys with a viewer, editor or admin role | `Enterprise__Users__0__Name` / `__ApiKey` / `__Role` | none |
+| Shared Laboratory history, baselines and review queue | `LabHistory__Path` (needs a key) | off |
+| Run, tool-call and assertion spans over OpenTelemetry | `OTEL_EXPORTER_OTLP_ENDPOINT` | off |
 | Per-instance caller request budget (`429` + `Retry-After`) | `Enterprise__RateLimitPermitsPerWindow` / `Enterprise__RateLimitWindowSeconds` | 600 per 60s |
 | Correlation id echoed on every response | `Enterprise__CorrelationHeader` | `X-Correlation-Id` |
 | Security response headers and exact-origin CORS | `AllowedOrigins__*` | localhost dev origins |
 
+The spans carry no scenario text, replies or credentials; see [Trace export](docs/OBSERVABILITY.md).
 Access control, probes, traceability, supply-chain and data-handling guidance, plus a deployment
 checklist: [`docs/ENTERPRISE.md`](docs/ENTERPRISE.md). Support channels are in
 [`SUPPORT.md`](SUPPORT.md) and the community expectations in

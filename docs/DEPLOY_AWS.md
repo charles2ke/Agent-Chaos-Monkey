@@ -91,8 +91,8 @@ aws ecs update-service --cluster "$(output ClusterName)" --service "$(output Ser
   can take up to 90 seconds. CloudFront waits 60 to 120 seconds for the response, depending on your account's
   *Response timeout per origin* quota, which the first deployment looks up. Run fewer cells at a time, or request a higher
   quota and then set `ORIGIN_READ_TIMEOUT` and a larger `ALB_IDLE_TIMEOUT`. The UI itself gives up after 180 seconds.
-- **There is exactly one task.** Run sessions are in memory and shared history is a directory of files, so a second
-  task would not see the first one's state. An update stops the old task before starting the new one: expect a short
+- **There is exactly one task.** Run sessions are in memory, so an agent's callback that reached a second task would be
+  refused. An update stops the old task before starting the new one: expect a short
   outage, and runs in progress are lost.
 - **CloudFront reaches the load balancer over plain HTTP by default**, and those requests carry the API key. To
   encrypt that hop, get an ACM certificate in the same Region for a host name you own, run the command below, and

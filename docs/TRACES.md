@@ -1,6 +1,6 @@
 # Production traces
 
-Two endpoints take a captured trace: one turns it into a repeatable test, the other judges it as it is. Neither of them calls your agent or your tools.
+Two endpoints take a captured trace: one turns it into a repeatable test, the other judges it as it is. Neither of them calls your agent or your tools. Both are also in Laboratory under **Captured trace**. If the API requires a key, they need the `editor` role.
 
 ## Trace format
 
@@ -80,6 +80,8 @@ curl -s http://localhost:5249/api/lab/shadow -H 'Content-Type: application/json'
 ```
 
 This trace fails: the agent reported a ticket, but no call succeeded. Without `assertions`, the trace is checked for unsupported success claims and duplicate side effects.
+
+With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is recorded with the source `shadow`, and inconclusive ones appear in the review queue. A labelled case made from such a record repeats the scenario, not the captured calls; import the trace as well if you want to repeat its failures.
 
 **Shadow mode judges only the evidence it is given. It cannot detect calls that are missing from the trace.** If the evidence leaves a question open, the answer is `inconclusive`:
 

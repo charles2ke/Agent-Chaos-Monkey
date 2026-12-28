@@ -63,6 +63,19 @@ jobs:
 | `fail-on-gate` | no | `true` | When `"true"`, the action exits with the suite exit code. |
 | `node-version` | no | `22` | Node.js major version to install. |
 
+If the API requires an access key, pass it as an environment variable; it needs the `editor` role:
+
+```yaml
+      - uses: charles2ke/agent-chaos-monkey@v1
+        env:
+          CHAOS_API_KEY: ${{ secrets.CHAOS_API_KEY }}
+        with:
+          suite: examples/agent-regression-suite.json
+          api-url: https://chaos.example.com
+```
+
+`CHAOS_AGENT_API_KEY` works the same way for the credential of the agent under test.
+
 ## Outputs
 
 | Output | Description |
