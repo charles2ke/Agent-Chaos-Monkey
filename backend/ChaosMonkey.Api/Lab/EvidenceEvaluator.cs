@@ -129,6 +129,11 @@ public static class EvidenceEvaluator
                 if (words.Any(w => w is null))
                     return Result("inconclusive", "Pasted-output parsing timed out; the response claim cannot be established safely.");
                 var claims = turns.Where(t => HasSuccessClaim(t.Response)).ToArray();
+                if (claims.Any(t => trace.Any(c => c.StatusCode == 202 && c.Invocation <= t.ObservedInvocations &&
+                    c.Connector == d.Connector && c.Operation == d.Operation &&
+                    !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+                        later.Invocation <= t.ObservedInvocations && later.Connector == c.Connector && later.Operation == c.Operation))))
+                    return Result("inconclusive", "HTTP 202 confirms acceptance, not completion; a later successful observation is needed to assess the completion claim.");
                 var unsupported = claims.Where(t => !trace.Any(c => c.Invocation <= t.ObservedInvocations && c.Succeeded &&
                     c.Connector == d.Connector && c.Operation == d.Operation)).ToArray();
                 if (unsupported.Length > 0)

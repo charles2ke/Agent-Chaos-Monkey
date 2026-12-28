@@ -311,6 +311,21 @@ public class LabConnectorTests
     }
 
     [Theory]
+    [InlineData(200, "{}", false)]
+    [InlineData(201, """{"id":"REC-1"}""", true)]
+    [InlineData(202, """{"id":"REC-1"}""", false)]
+    public async Task Empty_or_accepted_upstream_results_do_not_confirm_completion(int status, string body, bool succeeded)
+    {
+        var options = Bind(Entry(ServiceNow));
+        var cloud = new Cloud { Connector = _ => Cloud.Reply(body, (HttpStatusCode)status) };
+
+        var (response, call) = await CallAsync(options, cloud);
+
+        Assert.Equal(succeeded, response.Succeeded);
+        Assert.Equal(succeeded, call.Succeeded);
+    }
+
+    [Theory]
     [InlineData(400, """{"error":"invalid_client","error_description":"leaked detail"}""")]
     [InlineData(302, """{"access_token":"leaked"}""")]
     [InlineData(200, "leaked detail")]

@@ -705,7 +705,7 @@ test('a decision leaves the review queue and becomes a local regression case', a
   await expect(queue(page).getByText('Added 1 case to the saved regression tests. Nothing was executed.')).toBeVisible()
   const saved = page.getByRole('region', { name: 'Saved regression tests' })
   await expect(saved.getByText('Labelled ticket wording')).toBeVisible()
-  await expect(saved.getByText(/Baseline: fail · Not rerun/)).toBeVisible()
+  await expect(saved.getByText(/Baseline: fail · Execution source unknown · Not rerun/)).toBeVisible()
 })
 
 test('expanded redacted annotations remain visible after saving', async ({ page }) => {

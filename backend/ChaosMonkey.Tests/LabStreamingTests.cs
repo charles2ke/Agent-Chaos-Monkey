@@ -271,7 +271,7 @@ public class LabStreamingTests
         var response = await session.CallAsync(Call(session), default);
         await gateway.CloseAsync(session);
 
-        Assert.True(response.Succeeded);
+        Assert.False(response.Succeeded);
         using var parsed = JsonDocument.Parse(response.Body);
         Assert.True(parsed.RootElement.TryGetProperty("contact", out _));
         Assert.Contains(session.Faults, f => f.State == "observed" && f.Mode == LabFaults.PiiExposure);

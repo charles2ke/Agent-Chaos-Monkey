@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -439,7 +440,7 @@ public sealed class BoundarySession
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if ((int)response.StatusCode == 401) upstream.OAuth?.Forget(request.Headers.Authorization?.Parameter);
         var body = await ReadBoundedAsync(response.Content, token);
-        var success = response.IsSuccessStatusCode && ValidJson(body);
+        var success = response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Accepted && ValidJson(body);
         return new((int)response.StatusCode, body, success);
     }
 
@@ -472,7 +473,7 @@ public sealed class BoundarySession
         try
         {
             using var doc = JsonDocument.Parse(value);
-            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Any() &&
                 !doc.RootElement.TryGetProperty("error", out _) &&
                 (!doc.RootElement.TryGetProperty("success", out var success) || success.ValueKind != JsonValueKind.False) &&
                 (!doc.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String ||

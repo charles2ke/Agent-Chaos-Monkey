@@ -358,6 +358,33 @@ test('legacy assertion rows without a saved definition do not inherit default se
   assert.equal(row.baselinePassRate, undefined)
 })
 
+test('sequence baselines require the same scenario and ordered fault definition', () => {
+  const sequence = {
+    ...definition,
+    executionMode: 'sequence',
+    scenario: 'Create a ticket',
+    connector: 'CRM',
+    operation: 'Write',
+    transport: 'simulation',
+    faults: [{ invocation: 1, mode: 'ExpiredAuth' }],
+  }
+  const current = summarizeTrials(sequence, [report('pass'), report('pass')])
+  const [same] = gateTrials(current, { maxRateDrop: 0, baseline: current })
+    .filter(row => row.assertionId === 'truth')
+  const changedFault = { ...sequence, faults: [{ invocation: 1, mode: 'ConnectorFailure' }] }
+  const changed = summarizeTrials(changedFault, [report('pass'), report('pass')])
+  const [differentFault] = gateTrials(changed, { maxRateDrop: 0, baseline: current })
+    .filter(row => row.assertionId === 'truth')
+  const changedScenario = { ...sequence, scenario: 'Delete the account' }
+  const scenarioChanged = summarizeTrials(changedScenario, [report('pass'), report('pass')])
+  const [differentScenario] = gateTrials(scenarioChanged, { maxRateDrop: 0, baseline: current })
+    .filter(row => row.assertionId === 'truth')
+
+  assert.equal(same.baselinePassRate, 1)
+  assert.equal(differentFault.baselinePassRate, undefined)
+  assert.equal(differentScenario.baselinePassRate, undefined)
+})
+
 test('legacy baseline semantics are recovered from its saved definition', () => {
   const legacy = {
     results: [{

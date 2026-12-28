@@ -1,9 +1,26 @@
+import { createHash } from 'node:crypto'
+
 // Repeat-run statistics and the pass-rate gate. An inconclusive sample never counts as a pass, so missing
 // evidence cannot raise a rate.
 const Z95 = 1.96
 const round = (value) => Math.round(value * 10_000) / 10_000
 // Absorbs binary rounding, such as 10 * 0.7 evaluating to slightly more than 7.
 const EPSILON = 1e-9
+
+function sequenceIdentity(definition) {
+  if (definition.executionMode !== 'sequence') return undefined
+  const identity = [
+    definition.scenario ?? null,
+    definition.connector ?? null,
+    definition.operation ?? null,
+    definition.transport ?? null,
+    definition.turns ?? [],
+    (definition.faults ?? []).map(fault => [
+      fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
+    ]),
+  ]
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+}
 
 /** Name of the row for whatever a run reported beyond its assertions. */
 export const WHOLE_RUN = '(whole run)'
@@ -105,9 +122,11 @@ function matrixCellIdentity(run, definition) {
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition, results) {
   const rows = new Map()
+  const definitionKey = sequenceIdentity(definition)
   const add = (run, assertionId, severity, outcome, cellKey, rowKind, semantics) => {
     const key = JSON.stringify([cellKey ?? run, rowKind, assertionId])
     const row = rows.get(key) ?? { run, ...(cellKey === undefined ? {} : { cellKey }),
+      ...(definitionKey === undefined ? {} : { definitionKey }),
       rowKind, assertionId, severity, ...semantics, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
     row.samples++
     row[outcome === 'pass' ? 'passed' : outcome === 'fail' ? 'failed' : 'inconclusive']++
@@ -165,6 +184,7 @@ export function gateTrials(rows, { minPassRate = null, maxRateDrop = null, basel
     const previous = maxRateDrop === null ? undefined : baseline.find(item => {
       const itemKind = item.rowKind ?? (item.assertionId === WHOLE_RUN ? undefined : 'assertion')
       if (item.assertionId !== row.assertionId || itemKind !== row.rowKind) return false
+      if (row.definitionKey !== undefined && item.definitionKey !== row.definitionKey) return false
       if (row.cellKey === undefined ? item.cellKey !== undefined || item.run !== row.run : item.cellKey !== row.cellKey) return false
       if (row.rowKind === 'wholeRun') return true
       return item.assertionKind === row.assertionKind &&

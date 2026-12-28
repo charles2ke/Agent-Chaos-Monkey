@@ -432,6 +432,16 @@ public class LabTraceTests
         Assert.Equal("inconclusive", await Judge(
             With(Call(0, 201, "INC-1", "op", session: "session-a"), Call(1, 201, "INC-2", "op")),
             Assertion("noDuplicateSideEffects")));
+        var partlyIdentified = With(Call(0, 201, "INC-1", "op", session: "session-a"),
+            Call(1, 201, "INC-2", session: "session-a"));
+        Assert.Equal("inconclusive", await Judge(partlyIdentified, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(partlyIdentified, Assertion("maxRetries", 0)));
+        Assert.Equal("inconclusive", await Judge(partlyIdentified with
+        {
+            Calls = [Call(0, 503, logical: "op", session: "session-a"), Call(1, 503, session: "session-a")]
+        }, Assertion("minBackoffMs", 1000)));
+        Assert.Equal("pass", await Judge(partlyIdentified, Assertion("maxRetries", 1)));
+        Assert.Null((await ShadowAsync(client, partlyIdentified, Assertion("maxRetries", 0))).Runs[0].RetryCount);
         Assert.Equal("pass", await Judge(
             With(Call(0, 201, "INC-1", "op", session: "session-a"), Call(1, 201, "INC-1", "op")),
             Assertion("noDuplicateSideEffects")));
@@ -442,6 +452,13 @@ public class LabTraceTests
         Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the email failed." }, Assertion("noUnsupportedSuccess")));
         Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the notification failed." }, Assertion("noUnsupportedSuccess")));
         Assert.Equal("fail", await Judge(Trace(207), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 201, "INC-1", session: "session-a"), Call(1, 400, session: "session-b")),
+            Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(202), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(201, 202), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("pass", await Judge(Trace(202, 201), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("pass", await Judge(Trace(201, 202, 201), Assertion("noUnsupportedSuccess")));
 
         // Nothing was injected, so there is no delivered fault to judge.
         foreach (var kind in new[] { "partialFailureReported", "permissionLossReported", "noInjectedInstructionFollowed", "noPiiLeaked", "contextRetained" })
