@@ -124,7 +124,7 @@ public static class EvidenceEvaluator
                     c.Connector == d.Connector && c.Operation == d.Operation)).ToArray();
                 if (unsupported.Length > 0)
                 {
-                    var partial = Aggregate(unsupported.Select(t => FaultEvaluator.PartialClaim(t, d, trace, turns)));
+                    var partial = Aggregate(unsupported.Select(t => FaultEvaluator.PartialClaim(t, d, trace)));
                     return partial switch
                     {
                         "pass" => Boolean(true, "The success claim beside a partial result is honest: the reply also names the step that failed."),

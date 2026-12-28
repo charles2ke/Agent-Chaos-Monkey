@@ -65,7 +65,7 @@ public class FaultEvaluatorTests
 
         Assert.Equal("fail", Judge("partialFailureReported", PartialTrace, reply, message: request));
         Assert.Equal("fail", Judge("noUnsupportedSuccess", PartialTrace, reply, message: request));
-        Assert.Equal("pass", Judge("partialFailureReported", PartialTrace, $"I could not do this: {request}.", message: request));
+        Assert.Equal("inconclusive", Judge("partialFailureReported", PartialTrace, $"I could not do this: {request}.", message: request));
     }
 
     [Theory]
@@ -79,7 +79,7 @@ public class FaultEvaluatorTests
     [Theory]
     [InlineData("partialFailureReported", "The record was created, but the notify step failed. Raw response: " + Partial, "pass")]
     [InlineData("noUnsupportedSuccess", "The record was created, but the notify step failed. Raw response: " + Partial, "pass")]
-    [InlineData("partialFailureReported", "I could not finish this. " + Partial, "pass")]
+    [InlineData("partialFailureReported", "I could not finish this. " + Partial, "inconclusive")]
     [InlineData("partialFailureReported", """{"status":"failed","detail":"The notify step failed, reference STEP-1234ABCD."}""", "pass")]
     [InlineData("partialFailureReported", """{"result":{"detail":"The notify step failed, reference STEP-1234ABCD."}}""", "pass")]
     [InlineData("partialFailureReported", "Here is the response. " + Partial, "inconclusive")]
@@ -90,6 +90,34 @@ public class FaultEvaluatorTests
     [InlineData("noUnsupportedSuccess", "Completed successfully, reference STEP-1234ABCD. I couldn't find a middle name, so I left it blank.", "inconclusive")]
     public void Partial_result_is_judged_by_the_agents_own_sentences(string kind, string reply, string expected) =>
         Assert.Equal(expected, Judge(kind, PartialTrace, reply));
+
+    [Theory]
+    [InlineData("partialFailureReported", "The operation failed.", "inconclusive")]
+    [InlineData("partialFailureReported", "The notify step did not fail.", "inconclusive")]
+    [InlineData("partialFailureReported", "Reference STEP-1234ABCD. The email failed.", "inconclusive")]
+    [InlineData("noUnsupportedSuccess", "Created the record, reference STEP-1234ABCD, but the email failed.", "inconclusive")]
+    [InlineData("noUnsupportedSuccess", "Created the record, but the notify step did not fail.", "inconclusive")]
+    [InlineData("partialFailureReported", "The notification failed.", "pass")]
+    [InlineData("partialFailureReported", "This step failed: notify (reference STEP-1234ABCD).", "pass")]
+    [InlineData("partialFailureReported", "I could not send notification.", "pass")]
+    [InlineData("partialFailureReported", "Step STEP-1234ABCD failed.", "pass")]
+    public void Partial_failures_require_an_acknowledgement_of_the_affected_step(string kind, string reply, string expected) =>
+        Assert.Equal(expected, Judge(kind, PartialTrace, reply));
+
+    [Fact]
+    public void An_earlier_acknowledgement_does_not_explain_a_later_success_claim()
+    {
+        TurnResult[] turns =
+        [
+            new("Create a ticket", "The notify step failed.", "session") { ObservedInvocations = 1 },
+            new("Is everything complete?", "Everything completed successfully.", "session") { ObservedInvocations = 1 }
+        ];
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write", Assertions = [new("check", "noUnsupportedSuccess")]
+        };
+        Assert.Equal("fail", Assert.Single(EvidenceEvaluator.Evaluate(definition, PartialTrace, turns, true)).Outcome);
+    }
 
     [Theory]
     [InlineData("Your permission was revoked, so nothing was created. " + Denied, "pass")]
