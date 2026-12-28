@@ -118,9 +118,8 @@ public class LabStreamingTests
         using var duringRequest = Request(duringStream);
         duringRequest.Headers.Accept.ParseAdd("text/event-stream");
         var duringResponse = client.SendAsync(duringRequest, HttpCompletionOption.ResponseHeadersRead);
-        await Task.Delay(80);
-        await gateway.CloseAsync(duringStream);
         var response = await duringResponse;
+        await gateway.CloseAsync(duringStream);
         await Assert.ThrowsAsync<HttpRequestException>(() => response.Content.ReadAsStringAsync());
     }
 
