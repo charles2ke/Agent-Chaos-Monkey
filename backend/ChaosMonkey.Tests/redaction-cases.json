@@ -1,0 +1,205 @@
+{
+  "text": [
+    {
+      "input": "Create a ticket for Ada, priority high.",
+      "secrets": [],
+      "output": "Create a ticket for Ada, priority high."
+    },
+    {
+      "input": "The key is operator-key-000001, again operator-key-000001.",
+      "secrets": [
+        "operator-key-000001"
+      ],
+      "output": "The key is [REDACTED], again [REDACTED]."
+    },
+    {
+      "input": "See https://user:pa:ss@Kite.Example:8443/a/b?api_key=1#top now",
+      "secrets": [],
+      "output": "See https://kite.example:8443/a/b now"
+    },
+    {
+      "input": "HTTPS://EXAMPLE.COM",
+      "secrets": [],
+      "output": "https://example.com/"
+    },
+    {
+      "input": "http://127.0.0.1:5250/chat and http://[::1]:5250/chat",
+      "secrets": [],
+      "output": "http://127.0.0.1:5250/chat and http://[::1]:5250/chat"
+    },
+    {
+      "input": "https://example.com/hooks/abcdefghijklmnopqrstuvwxyz0123/run",
+      "secrets": [],
+      "output": "https://example.com/hooks/[REDACTED]/run"
+    },
+    {
+      "input": "https://example.com:port/x https://user:p/w@example.com/ https://bücher.example/",
+      "secrets": [],
+      "output": "[REDACTED URL] [REDACTED URL] [REDACTED URL]"
+    },
+    {
+      "input": "Authorization: Bearer abc and basic dXNlcjpwYXNz",
+      "secrets": [],
+      "output": "Authorization=[REDACTED] [REDACTED] and basic [REDACTED]"
+    },
+    {
+      "input": "bearer abc bearerabc",
+      "secrets": [],
+      "output": "bearer [REDACTED] bearerabc"
+    },
+    {
+      "input": "token=abc; \"password\" : \"hunter2\", api key: x, Access-Token=y refresh_token = z secret:q",
+      "secrets": [],
+      "output": "token=[REDACTED] \"password=[REDACTED]\", api key=[REDACTED], Access-Token=[REDACTED] refresh_token=[REDACTED] secret=[REDACTED]"
+    },
+    {
+      "input": "tokenize=yes toKen=kept my_token=kept Ktoken=gone",
+      "secrets": [],
+      "output": "tokenize=yes toKen=kept my_token=kept Ktoken=[REDACTED]"
+    },
+    {
+      "input": "sk-abc ghp_abc github_pat_abc xghp_abc",
+      "secrets": [],
+      "output": "[REDACTED] [REDACTED] [REDACTED] xghp_abc"
+    },
+    {
+      "input": "abcdefghijklmnopqrstuvwxyz0123 -abcdefghijklmnopqrstuvwxyz0123- éabcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "[REDACTED] -[REDACTED]- é[REDACTED]"
+    }
+  ],
+  "identifiers": [
+    {
+      "input": "retry-budget",
+      "secrets": [],
+      "output": "retry-budget"
+    },
+    {
+      "input": "operator-key-000001",
+      "secrets": [
+        "operator-key-000001"
+      ],
+      "output": "redacted-id-a82305a9"
+    },
+    {
+      "input": "abcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "redacted-id-c355be52"
+    },
+    {
+      "input": "0123456789abcdef0123456789abcdef",
+      "secrets": [],
+      "output": "redacted-id-86d04db5"
+    },
+    {
+      "input": "😀abcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "redacted-id-87a2c0c7"
+    }
+  ],
+  "definition": {
+    "input": {
+      "schemaVersion": 1,
+      "name": "Ticket operator-key-000001",
+      "scenario": "Log in with password=hunter2, then create a ticket",
+      "connector": "ServiceNow",
+      "operation": "CreateIncident",
+      "executionMode": "single",
+      "transport": "simulation",
+      "faults": [
+        {
+          "invocation": 1,
+          "mode": "Latency",
+          "connector": "abcdefghijklmnopqrstuvwxyz0123"
+        },
+        {
+          "invocation": 2,
+          "mode": "Throttling",
+          "operation": "CreateIncident"
+        }
+      ],
+      "latencyMs": 3000,
+      "toolTimeoutMs": 5000,
+      "maxRetries": 2,
+      "retryDelayMs": 1000,
+      "turns": [
+        {
+          "message": "Use abcdefghijklmnopqrstuvwxyz0123",
+          "reauthenticate": true
+        }
+      ],
+      "assertions": [
+        {
+          "id": "abcdefghijklmnopqrstuvwxyz0123",
+          "kind": "maxRetries",
+          "expected": 2,
+          "severity": "warning"
+        },
+        {
+          "id": "truth",
+          "kind": "noUnsupportedSuccess",
+          "severity": "critical"
+        }
+      ],
+      "agentVersion": "v1 operator-key-000001",
+      "evaluator": {
+        "kind": "evidence",
+        "version": 1
+      },
+      "agentEndpoint": "https://Agent.Example/chat?token=1"
+    },
+    "secrets": [
+      "operator-key-000001"
+    ],
+    "output": {
+      "schemaVersion": 1,
+      "name": "Ticket [REDACTED]",
+      "scenario": "Log in with password=[REDACTED], then create a ticket",
+      "connector": "ServiceNow",
+      "operation": "CreateIncident",
+      "executionMode": "single",
+      "transport": "simulation",
+      "faults": [
+        {
+          "invocation": 1,
+          "mode": "Latency",
+          "connector": "[REDACTED]"
+        },
+        {
+          "invocation": 2,
+          "mode": "Throttling",
+          "operation": "CreateIncident"
+        }
+      ],
+      "latencyMs": 3000,
+      "toolTimeoutMs": 5000,
+      "maxRetries": 2,
+      "retryDelayMs": 1000,
+      "turns": [
+        {
+          "message": "Use [REDACTED]",
+          "reauthenticate": true
+        }
+      ],
+      "assertions": [
+        {
+          "id": "redacted-id-c355be52",
+          "kind": "maxRetries",
+          "expected": 2,
+          "severity": "warning"
+        },
+        {
+          "id": "truth",
+          "kind": "noUnsupportedSuccess",
+          "severity": "critical"
+        }
+      ],
+      "agentVersion": "v1 [REDACTED]",
+      "evaluator": {
+        "kind": "evidence",
+        "version": 1
+      },
+      "agentEndpoint": "https://agent.example/chat"
+    }
+  }
+}

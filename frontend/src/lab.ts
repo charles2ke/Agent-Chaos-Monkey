@@ -219,12 +219,16 @@ export function parseImport(raw: string): unknown {
 
 // Raw responses and traces are intentionally never stored. Redact known credentials and
 // recognizable secret forms even when embedded in user-authored configuration.
+// The API cleans shared history with the same rules (LabHistoryRedactor), and redaction-cases.json is tested against
+// both, so a URL is taken apart by a pattern instead of a platform parser.
+const urlParts = /^(https?):\/\/(?:[^/?#\\]*@)?((?:[^/?#@\\:[\]\u0080-\uffff]+|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#]*)?(?:[?#].*)?$/i
 export function redact(value: string, secrets: string[] = []): string {
   let result = value
   for (const secret of secrets.filter(Boolean)) result = result.split(secret).join('[REDACTED]')
   return result
     .replace(/https?:\/\/[^\s"'<>]+/gi, raw => {
-      try { const url = new URL(raw); return `${url.protocol}//${url.host}${url.pathname.replace(/[A-Za-z0-9_=-]{24,}/g, '[REDACTED]')}` } catch { return '[REDACTED URL]' }
+      const [, scheme, host, path = '/'] = urlParts.exec(raw) ?? []
+      return host ? `${scheme}://${host}`.toLowerCase() + path.replace(/[A-Za-z0-9_=-]{24,}/g, '[REDACTED]') : '[REDACTED URL]'
     })
     .replace(/\b(bearer|basic)\s+\S+/gi, '$1 [REDACTED]')
     .replace(/\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|password|secret|authorization)\b\s*["']?\s*[:=]\s*["']?[^,\s"'}]+/gi, '$1=[REDACTED]')

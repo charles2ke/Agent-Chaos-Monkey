@@ -1,4 +1,5 @@
 using ChaosMonkey.Api.Agents;
+using ChaosMonkey.Api.Enterprise;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ChaosMonkey.Api.Lab;
@@ -16,6 +17,8 @@ public static class LabEndpoints
                     AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false, UseProxy = false
                 });
         }
+        services.Configure<LabHistoryOptions>(configuration.GetSection("LabHistory"));
+        services.AddSingleton<LabHistory>();
         services.AddLabConnectors();
         services.AddSingleton<LabGateway>();
         services.AddSingleton<LabRunner>();
@@ -72,25 +75,26 @@ public static class LabEndpoints
             }
         }));
 
-        app.MapPost("/api/lab/run", async (LabRequest request, LabRunner runner, CancellationToken token) =>
+        app.MapPost("/api/lab/run", async (LabRequest request, LabRunner runner, LabHistory history, HttpContext http, CancellationToken token) =>
         {
             var errors = runner.Validate(request);
             if (errors.Length > 0) return Results.BadRequest(new { errors });
-            try { return Results.Ok(await runner.RunAsync(request, token)); }
+            try { return Results.Ok(history.Record(await runner.RunAsync(request, token), http.Caller())); }
             catch (InvalidOperationException) { return Results.Problem("Laboratory run capacity exceeded or run ended.", statusCode: 409); }
         }).WithMetadata(new RequestSizeLimitAttribute(262144));
 
-        app.MapPost("/api/lab/suite", async (LabSuiteRequest request, LabRunner runner, CancellationToken token) =>
+        app.MapPost("/api/lab/suite", async (LabSuiteRequest request, LabRunner runner, LabHistory history, HttpContext http, CancellationToken token) =>
         {
             if (request.Tests is null || request.Tests.Length is < 1 or > 20 || request.Tests.Any(t => t is null))
                 return Results.BadRequest(new { errors = new[] { "A suite requires 1..20 saved tests." } });
             var errors = request.Tests.SelectMany((t, i) => runner.Validate(new(t.Definition)).Select(e => $"tests[{i}]: {e}")).ToArray();
             if (errors.Length > 0) return Results.BadRequest(new { errors });
             var results = new List<LabResult>();
-            foreach (var test in request.Tests) results.Add(await runner.RunAsync(new(test.Definition), token));
+            foreach (var test in request.Tests) results.Add(history.Record(await runner.RunAsync(new(test.Definition), token), http.Caller()));
             return Results.Ok(new LabSuiteResult(results.ToArray(), EvidenceEvaluator.Aggregate(results.Select(r => r.Outcome))));
         }).WithMetadata(new RequestSizeLimitAttribute(1048576));
 
+        app.MapLabHistory();
         app.MapLabConnectors();
         app.MapLabCallback();
     }
