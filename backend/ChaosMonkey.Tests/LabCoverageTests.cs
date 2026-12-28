@@ -54,6 +54,9 @@ public class LabCoverageTests
         Assert.Equal(new TokenUsage(10, 12), meter.Total);
         meter.Add(null);
         Assert.Null(meter.Total);
+        var missing = new TokenMeter();
+        missing.Add(null);
+        Assert.Null(missing.Reported);
     }
 
     [Fact]

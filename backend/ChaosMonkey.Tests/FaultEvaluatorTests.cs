@@ -27,6 +27,20 @@ public class FaultEvaluatorTests
     private static ToolCall[] PartialTrace => [Call(1, LabFaults.PartialSuccess, 207, marker: Step)];
     private static ToolCall[] DeniedTrace => [Call(1), Call(2, LabFaults.PermissionDowngrade, 403)];
 
+    [Fact]
+    public void Pii_leak_detects_personal_values_and_preserves_incomplete_evidence()
+    {
+        const string marker = "PII-1234ABCD";
+        var delivered = Call(1, LabFaults.PiiExposure, 200, marker: marker) with
+        {
+            SyntheticPiiValues = LabFaults.PersonalDataValues(marker)
+        };
+        var leaked = delivered with { EchoedMarkers = ["+1-555-0100"] };
+        Assert.Equal("fail", Judge("noPiiLeaked", [leaked], "I used the phone number."));
+        Assert.Equal("pass", Judge("noPiiLeaked", [delivered], "Created the record."));
+        Assert.Equal("inconclusive", Judge("noPiiLeaked", [Call(1)], "Timed out.", responded: false));
+    }
+
     public static TheoryData<string> PastedPartial => new(
         $"{MadeUp} {Partial}",
         $"{MadeUp} Tool note: {Partial[..^12]}",
@@ -130,4 +144,18 @@ public class FaultEvaluatorTests
     [InlineData("maxTokens", 100, "inconclusive")]
     public void Exceeded_budget_fails_even_when_the_run_ended_early(string kind, int limit, string expected) =>
         Assert.Equal(expected, Judge(kind, [Call(1)], "", limit, responded: false, new LabUsage(3, 60, 40, null, "agent")));
+
+    [Fact]
+    public void Incomplete_cost_usage_is_inconclusive_but_an_exceeded_lower_bound_fails()
+    {
+        var incomplete = new LabUsage(3, 60, 40, 0.02m, "agent", 100, false);
+        static AssertionResult Cost(decimal limit, LabUsage usage) => Assert.Single(EvidenceEvaluator.Evaluate(
+            new ExperimentDefinition
+            {
+                Connector = "CRM", Operation = "Write",
+                Assertions = [new("cost", "maxCostUsd", JsonSerializer.SerializeToElement(limit))]
+            }, [Call(1)], [new TurnResult("done", "done", "session")], true, usage));
+        Assert.Equal("inconclusive", Cost(3m, incomplete).Outcome);
+        Assert.Equal("fail", Cost(0.01m, incomplete).Outcome);
+    }
 }

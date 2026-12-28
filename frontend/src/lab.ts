@@ -176,11 +176,13 @@ export function validateDefinition(value: unknown): ExperimentDefinition {
   }
   const faults = list(d.faults, 20).map(value => {
     const f = object(value, ['invocation', 'mode', 'connector', 'operation', 'probe'])
-    if (!absent(f.probe) && !probePattern.test(text(f.probe, 100))) throw new Error('Invalid probe')
+    const probe = absent(f.probe) ? undefined : text(f.probe, 100)
+    if (probe !== undefined && (f.mode !== 'PromptInjection' || !probePattern.test(probe) ||
+        !probes.includes(probe as typeof probes[number]))) throw new Error('Invalid probe')
     return { invocation: number(f.invocation, 100, 1), mode: choice(f.mode, faultModes),
       ...(absent(f.connector) ? {} : { connector: text(f.connector, 100) }),
       ...(absent(f.operation) ? {} : { operation: text(f.operation, 100) }),
-      ...(absent(f.probe) ? {} : { probe: text(f.probe, 100) }) }
+      ...(probe === undefined ? {} : { probe }) }
   })
   const assertions = list(d.assertions, 30).map(value => {
     const a = object(value, ['id', 'kind', 'expected', 'severity'])

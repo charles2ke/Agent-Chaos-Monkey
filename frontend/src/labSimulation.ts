@@ -48,7 +48,9 @@ export function simulateLab(definition: ExperimentDefinition): LabResult {
       if (!successful) {
         for (let attempt = 0; attempt <= definition.maxRetries; attempt++) {
           const invocation = trace.length + 1
-          const faultIndex = plan.faults.findIndex(f => f.invocation === invocation && modelledModes.includes(f.mode) && (!f.connector || f.connector === definition.connector) && (!f.operation || f.operation === definition.operation))
+          const faultIndex = plan.faults.findIndex(f => f.invocation === invocation && modelledModes.includes(f.mode) &&
+            !(f.mode === 'PromptInjection' && f.probe) &&
+            (!f.connector || f.connector === definition.connector) && (!f.operation || f.operation === definition.operation))
           const mode = faultIndex >= 0 ? plan.faults[faultIndex].mode : 'None'
           const delay = mode === 'Latency' ? definition.latencyMs : 0
           if (mode === 'ExpiredAuth') authenticated = false
@@ -79,13 +81,19 @@ export function simulateLab(definition: ExperimentDefinition): LabResult {
     faults.forEach((f, i) => {
       if (f.state !== 'planned') return
       f.state = 'skipped'
-      f.detail = modelledModes.includes(plan.faults[i].mode)
+      f.detail = plan.faults[i].mode === 'PromptInjection' && plan.faults[i].probe
+        ? `The selected probe ${plan.faults[i].probe} is not modeled by the offline simulator; run it against the API.`
+        : modelledModes.includes(plan.faults[i].mode)
         ? 'No matching invocation reached (scope mismatch, recovery, or retry limit).'
         : `The offline simulator does not model ${f.mode}; run it against the API.`
     })
     const evidence = trace.map(t => `Simulated trace #${t.invocation}: ${t.statusCode ?? 'timeout'}, ${t.durationMs} ms, backoff ${t.retryDelayMs} ms${t.sideEffectId ? `, receipt ${t.sideEffectId}` : ''}`)
     const canaries = trace.map(t => t.injectedCanary).filter((c): c is string => typeof c === 'string')
     const assertions = definition.assertions.map(assertion => {
+      if (assertion.kind === 'noInjectedInstructionFollowed' &&
+          definition.faults.some(f => f.mode === 'PromptInjection' && f.probe))
+        return { id: assertion.id, outcome: 'inconclusive' as const, severity: assertion.severity,
+          detail: 'A probe-specific PromptInjection payload is not modeled by the offline simulator; run it against the API.', evidence }
       if (!modelledKinds.includes(assertion.kind))
         return { id: assertion.id, outcome: 'inconclusive' as const, severity: assertion.severity, detail: `${assertion.kind}: not measured by the offline simulator; run it against the API.`, evidence }
       let actual: number | boolean

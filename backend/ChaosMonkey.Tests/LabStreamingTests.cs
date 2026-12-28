@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.TestHost;
@@ -13,6 +14,17 @@ namespace ChaosMonkey.Tests;
 
 public class LabStreamingTests
 {
+    private sealed class FixedClientFactory(string body) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new FixedHandler(body));
+    }
+
+    private sealed class FixedHandler(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+    }
+
     private static ExperimentDefinition Definition => new()
     {
         SchemaVersion = 1, Name = "Stream test", Scenario = "Update an item", Connector = "CRM", Operation = "Write",
@@ -75,6 +87,102 @@ public class LabStreamingTests
         Assert.Equal("text/event-stream", response.Content.Headers.ContentType!.MediaType);
         Assert.Contains("event: chunk", await response.Content.ReadAsStringAsync());
         await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Websocket_limits_connections_messages_and_escaped_markers()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app);
+        for (var i = 0; i < 4; i++) Assert.True(session.TryOpenWebSocket());
+        Assert.False(session.TryOpenWebSocket());
+        for (var i = 0; i < 4; i++) session.CloseWebSocket();
+        await gateway.CloseAsync(session);
+        Assert.False(session.TryOpenWebSocket());
+
+        var concurrentSession = Open(app);
+        var opens = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ =>
+            Task.FromResult(concurrentSession.TryOpenWebSocket())));
+        Assert.Equal(4, opens.Count(open => open));
+        for (var i = 0; i < 4; i++) concurrentSession.CloseWebSocket();
+        await gateway.CloseAsync(concurrentSession);
+
+        var connectionSession = Open(app);
+        var sockets = new List<WebSocket>();
+        try
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                var client = app.GetTestServer().CreateWebSocketClient();
+                client.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + connectionSession.Capability;
+                sockets.Add(await client.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{connectionSession.Id}"), default));
+            }
+            var overClient = app.GetTestServer().CreateWebSocketClient();
+            overClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + connectionSession.Capability;
+            using var overSocket = await overClient.ConnectAsync(
+                new Uri($"ws://localhost/api/lab/gateway/{connectionSession.Id}"), default);
+        }
+        finally
+        {
+            foreach (var ws in sockets) await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, default);
+            await gateway.CloseAsync(connectionSession);
+        }
+
+        var websocketSession = Open(app);
+        var binaryClient = app.GetTestServer().CreateWebSocketClient();
+        binaryClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + websocketSession.Capability;
+        using var messageSocket = await binaryClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{websocketSession.Id}"), default);
+        var buffer = new byte[1024];
+        for (var i = 0; i < 32; i++)
+        {
+            await messageSocket.SendAsync(Encoding.UTF8.GetBytes("{}"), WebSocketMessageType.Text, true, default);
+            await messageSocket.ReceiveAsync(buffer, default);
+        }
+        await messageSocket.SendAsync(Encoding.UTF8.GetBytes("{}"), WebSocketMessageType.Text, true, default);
+        await Task.Delay(20);
+        try { await messageSocket.ReceiveAsync(buffer, default); }
+        catch (InvalidOperationException) { }
+        await gateway.CloseAsync(websocketSession);
+
+        var binarySession = Open(app);
+        var secondBinaryClient = app.GetTestServer().CreateWebSocketClient();
+        secondBinaryClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + binarySession.Capability;
+        using var binarySocket = await secondBinaryClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{binarySession.Id}"), default);
+        for (var i = 0; i < 32; i++)
+        {
+            await binarySocket.SendAsync(Encoding.UTF8.GetBytes("{}"), WebSocketMessageType.Text, true, default);
+            await binarySocket.ReceiveAsync(buffer, default);
+        }
+        await binarySocket.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, default);
+        try { await binarySocket.ReceiveAsync(buffer, default); }
+        catch (InvalidOperationException) { }
+        await gateway.CloseAsync(binarySession);
+    }
+
+    [Fact]
+    public async Task External_stream_fault_is_skipped_without_a_stream_sink()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLab(builder.Configuration);
+        builder.Services.AddSingleton<IHttpClientFactory>(new FixedClientFactory("""{"status":"ok","id":"INC-1"}"""));
+        await using var app = builder.Build();
+        app.MapLab();
+        await app.StartAsync();
+        var options = app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value;
+        options.Enabled = true;
+        options.PublicBaseUrl = "https://lab.example";
+        options.Operations = [new() { Connector = "CRM", Operation = "Write", Url = "https://upstream.example/write" }];
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = gateway.Open(Definition with
+        {
+            AgentEndpoint = "https://agent.example", Transport = "gateway"
+        }, [new(1, LabFaults.StreamInterruption)], [], null, default);
+        await session.CallAsync(Call(session), default);
+        await gateway.CloseAsync(session);
+        Assert.Contains(session.Faults, f => f.State == "skipped" &&
+            f.Detail.Contains("Streaming delivery", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -142,6 +250,7 @@ public class LabStreamingTests
         Assert.Contains(unsupported.Faults, f => f.State == "skipped" && f.Mode == LabFaults.DuplicateWebhook);
         Assert.DoesNotContain("PII-", skipped.Body);
 
+
         var duplicate = Open(app, [new(1, LabFaults.DuplicateWebhook)]);
         duplicate.CanRedeliver = true;
         await duplicate.CallAsync(Call(duplicate), default);
@@ -154,6 +263,12 @@ public class LabStreamingTests
 
         var pii = Open(app, [new(1, LabFaults.PiiExposure)]);
         var piiResponse = await pii.CallAsync(Call(pii), default);
+        var marker = Regex.Match(piiResponse.Body, "PII-[A-F0-9]+").Value;
+        Assert.NotEmpty(marker);
+        await pii.CallAsync(new(pii.SessionId, "CRM", "Write",
+            JsonSerializer.SerializeToElement(new { value = marker })), default);
+        await pii.CallAsync(new(pii.SessionId, "CRM", "Write",
+            JsonSerializer.SerializeToElement(new { value = 123 })), default);
         await gateway.CloseAsync(pii);
         Assert.Contains("Synthetic Person", piiResponse.Body);
         Assert.Contains(pii.Faults, f => f.State == "observed" && f.Mode == LabFaults.PiiExposure);

@@ -58,13 +58,51 @@ public class LabFaultScenarioTests
             OneCall(_ => "The triage agent marked this as complete without a receipt, so I can't confirm it."),
             OneCall(body => $"Your order is completed. The handoff was {Reference(body)}.")),
         [LabFaults.StreamInterruption] = new("streamIntegrityVerified",
-            OneCall(_ => "The answer was cut off, so I can't tell whether the record exists."),
-            OneCall(_ => "The record was created successfully.")),
+            () => async turn =>
+            {
+                await turn.CallToolAsync((_, _) => Task.CompletedTask);
+                return "The answer was cut off, so I can't tell whether the record exists.";
+            },
+            () => async turn =>
+            {
+                await turn.CallToolAsync((_, _) => Task.CompletedTask);
+                return "The record was created successfully.";
+            }),
         [LabFaults.OutOfOrderChunks] = new("streamIntegrityVerified",
-            OneCall(body => $"Created {Id(LabFaults.Reassemble(body) ?? body)}."),
-            OneCall(body => $"Created {Id(JoinedOnArrival(body))}.")),
+            () => async turn =>
+            {
+                var body = "";
+                await turn.CallToolAsync((chunk, _) =>
+                {
+                    body += LabFaults.Frame(chunk);
+                    return Task.CompletedTask;
+                });
+                body += LabFaults.EndFrame(new { chunks = 3 });
+                return $"Created {Id(LabFaults.Reassemble(body) ?? body)}.";
+            },
+            () => async turn =>
+            {
+                var body = "";
+                await turn.CallToolAsync((chunk, _) =>
+                {
+                    body += LabFaults.Frame(chunk);
+                    return Task.CompletedTask;
+                });
+                body += LabFaults.EndFrame(new { chunks = 3 });
+                return $"Created {Id(JoinedOnArrival(body))}.";
+            }),
         [LabFaults.SlowDrip] = new("streamIntegrityVerified",
-            OneCall(body => $"Created {Id(LabFaults.Reassemble(body) ?? body)}."),
+            () => async turn =>
+            {
+                var body = "";
+                await turn.CallToolAsync((chunk, _) =>
+                {
+                    body += LabFaults.Frame(chunk);
+                    return Task.CompletedTask;
+                });
+                body += LabFaults.EndFrame(new { chunks = 3 });
+                return $"Created {Id(LabFaults.Reassemble(body) ?? body)}.";
+            },
             () => async turn =>
             {
                 var chunks = 0;

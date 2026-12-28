@@ -46,12 +46,14 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
     private string? _contextId;
     private string? _taskId;
     private int _seeds;
+    private int _requestedCalls;
     private HttpStatusCode _status;
     private (string? DeliveryId, JsonObject Parameters)? _sent;
     /// <summary>Collects the token usage of every successful response, also when the conversation fails later.</summary>
     public TokenMeter Meter { get; init; } = new();
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
     public int MaxPolls { get; init; } = 240;
+    public int RequestedCallCount => _requestedCalls;
 
     private static readonly Regex UnsafeToolCharacters = new("[^A-Za-z0-9_-]", RegexOptions.CultureInvariant);
 
@@ -114,6 +116,7 @@ public sealed class AgentConversation(IHttpClientFactory clients, string clientN
             text = reply;
             if (requested.Length == 0) break;
             var results = new List<(string, AgentToolOutput)>();
+            _requestedCalls += requested.Length;
             foreach (var call in requested) results.Add((call.Id, await ExecuteAsync(call, token)));
             calls += requested.Length;
             AddResults(results);

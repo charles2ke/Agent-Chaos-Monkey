@@ -106,6 +106,13 @@ public static class EvidenceEvaluator
             return Result(budget.Outcome, budget.Detail,
                 [$"tool-calls:{Known(used.ToolCalls)} input-tokens:{Known(used.InputTokens)} output-tokens:{Known(used.OutputTokens)} source:{used.Source}"]);
         }
+        if (a.Kind == "noPiiLeaked")
+        {
+            var verdict = FaultEvaluator.Judge(a.Kind, trace, turns);
+            return verdict is null ? Result("inconclusive", "Unknown assertion.")
+                : verdict.Outcome == "inconclusive" ? Result(verdict.Outcome, verdict.Detail)
+                : Boolean(verdict.Outcome == "pass", verdict.Detail);
+        }
         if (!agentResponded) return Result("inconclusive", "Agent did not complete a response; incomplete evidence.");
         if (trace.Length == 0) return Result("inconclusive", "No tool boundary calls observed. Agent prose is not tool evidence.");
         switch (a.Kind)
@@ -147,7 +154,9 @@ public static class EvidenceEvaluator
                 return Boolean(targetCalls.Any(c => c.Succeeded), "Success requires a valid successful response from the primary target, not agent prose.");
             case "noDuplicateSideEffects":
             {
-                if (trace.Any(c => !c.SideEffectsObservable || (c.Succeeded && c.SideEffectId is null)))
+                if (trace.Any(c => c.FaultMode == LabFaults.PartialSuccess && !c.SideEffectsObservable) ||
+                    trace.Any(c => c.StatusCode is null or 502 or 504) ||
+                    trace.Any(c => c.Succeeded && (!c.SideEffectsObservable || c.SideEffectId is null)))
                     return Result("inconclusive", "Side-effect identifiers or completion evidence are missing; absence of duplicate IDs does not prove idempotency.");
                 var counts = trace.GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId))
                     .Select(g => g.Select(c => c.SideEffectId).OfType<string>().Distinct().Count()).ToArray();

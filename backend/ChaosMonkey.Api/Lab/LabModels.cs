@@ -64,6 +64,8 @@ public sealed record ToolCall(int Invocation, string Connector, string Operation
     public string? InjectedMarker { get; init; }
     /// <summary>Earlier canaries and markers that the caller passed on in this call's arguments.</summary>
     public string[] EchoedMarkers { get; init; } = [];
+    /// <summary>Individual synthetic personal-data values carried by a PII-exposure payload.</summary>
+    public string[] SyntheticPiiValues { get; init; } = [];
 }
 public sealed record AssertionResult(string Id, string Outcome, string Severity, string Detail, string[] Evidence);
 public sealed record LabFinding(string Severity, string Title, string Detail, string[] Evidence);
@@ -77,7 +79,8 @@ public sealed record TurnResult(string Message, string Response, string SessionI
 /// What a run consumed. Tool calls stay null when the harness made them itself, tokens when they were not reported,
 /// and cost when it cannot be priced.
 /// </summary>
-public sealed record LabUsage(int? ToolCalls, long? InputTokens, long? OutputTokens, decimal? EstimatedCostUsd, string Source)
+public sealed record LabUsage(int? ToolCalls, long? InputTokens, long? OutputTokens, decimal? EstimatedCostUsd, string Source,
+    long? ReportedTotalTokens = null, bool UsageComplete = true)
 {
     public long? TotalTokens => InputTokens + OutputTokens;
 }

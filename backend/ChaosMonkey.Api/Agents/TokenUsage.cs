@@ -9,7 +9,7 @@ public sealed class TokenPrice
     public decimal OutputUsdPerMillion { get; set; }
     public bool IsValid => InputUsdPerMillion is >= 0 and <= 1_000_000 && OutputUsdPerMillion is >= 0 and <= 1_000_000;
     public decimal Estimate(TokenUsage usage) =>
-        decimal.Round((usage.InputTokens * InputUsdPerMillion + usage.OutputTokens * OutputUsdPerMillion) / 1_000_000m, 6);
+        (usage.InputTokens * InputUsdPerMillion + usage.OutputTokens * OutputUsdPerMillion) / 1_000_000m;
 }
 
 public sealed record TokenUsage(long InputTokens, long OutputTokens)
@@ -44,14 +44,23 @@ public sealed record TokenUsage(long InputTokens, long OutputTokens)
 public sealed class TokenMeter
 {
     private TokenUsage _sum = new(0, 0);
+    private TokenUsage _reported = new(0, 0);
     private bool _any;
     private bool _incomplete;
+    private bool _reportedAny;
     public TokenUsage? Total => _any && !_incomplete ? _sum : null;
+    public TokenUsage? Reported => _reportedAny ? _reported : null;
+    public bool UsageComplete => _any && !_incomplete;
 
     public void Add(TokenUsage? usage)
     {
         _any = true;
         if (usage is null) _incomplete = true;
-        else _sum = new(_sum.InputTokens + usage.InputTokens, _sum.OutputTokens + usage.OutputTokens);
+        else
+        {
+            _reportedAny = true;
+            _sum = new(_sum.InputTokens + usage.InputTokens, _sum.OutputTokens + usage.OutputTokens);
+            _reported = new(_reported.InputTokens + usage.InputTokens, _reported.OutputTokens + usage.OutputTokens);
+        }
     }
 }

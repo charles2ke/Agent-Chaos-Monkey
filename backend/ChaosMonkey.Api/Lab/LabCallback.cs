@@ -78,12 +78,14 @@ internal static class LabCallback
         if (!http.WebSockets.IsWebSocketRequest)
             return Results.BadRequest(new { error = "Call this URL with POST or open it as a WebSocket." });
         using var socket = await http.WebSockets.AcceptWebSocketAsync();
-        using var ended = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, session.Token);
-        Task SendAsync(object message, CancellationToken token) =>
-            socket.SendAsync(Encoding.UTF8.GetBytes(LabFaults.Serialize(message)), WebSocketMessageType.Text, true, token);
+        if (!session.TryOpenWebSocket())
+        { await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "WebSocket connection limit reached.", http.RequestAborted); return Results.StatusCode(StatusCodes.Status429TooManyRequests); }
         try
         {
-            while (await ReceiveAsync(socket, ended.Token) is { } message)
+            using var ended = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, session.Token);
+            Task SendAsync(object message, CancellationToken token) =>
+                socket.SendAsync(Encoding.UTF8.GetBytes(LabFaults.Serialize(message)), WebSocketMessageType.Text, true, token);
+            while (await ReceiveAsync(socket, session, ended.Token) is { } message)
             {
                 var chunks = 0;
                 try
@@ -120,13 +122,13 @@ internal static class LabCallback
                 }
             }
         }
-        // The caller left or the run ended; either way nobody is waiting for another message.
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { socket.Abort(); }
+        finally { session.CloseWebSocket(); }
         return Results.Empty;
     }
 
     /// <summary>The next text message, or null once the socket is closed.</summary>
-    private static async Task<string?> ReceiveAsync(WebSocket socket, CancellationToken token)
+    private static async Task<string?> ReceiveAsync(WebSocket socket, BoundarySession session, CancellationToken token)
     {
         var buffer = new byte[MaxMessageBytes];
         var length = 0;
@@ -136,9 +138,16 @@ internal static class LabCallback
             length += part.Count;
             if (part.MessageType == WebSocketMessageType.Text)
             {
-                if (part.EndOfMessage) return Encoding.UTF8.GetString(buffer, 0, length);
+                if (part.EndOfMessage)
+                {
+                    if (!session.CountWebSocketMessage())
+                    { await socket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message budget reached.", token); return null; }
+                    return Encoding.UTF8.GetString(buffer, 0, length);
+                }
                 if (length < buffer.Length) continue;
             }
+            if (!session.CountWebSocketMessage())
+            { await socket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message budget reached.", token); return null; }
             await socket.CloseAsync(part.MessageType switch
             {
                 WebSocketMessageType.Close => WebSocketCloseStatus.NormalClosure,

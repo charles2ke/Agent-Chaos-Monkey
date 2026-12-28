@@ -77,6 +77,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         session.CanRedeliver = demo is not null || (callsBack && AgentProtocols.SendsDeliveryId(profile));
         var meter = new TokenMeter();
         var turns = new List<TurnResult>();
+        AgentConversation? conversation = null;
         var responded = true;
         var clock = Stopwatch.StartNew();
         var failure = "";
@@ -137,7 +138,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         {
             // Tool schemas are validated for, and offered to, hosted tool loops only. Setup sits inside the try so
             // that a failure still closes the session and releases its run slot.
-            var conversation = protocol == AgentProtocols.ChaosMonkey ? null : new AgentConversation(clients, AgentClientName,
+            conversation = protocol == AgentProtocols.ChaosMonkey ? null : new AgentConversation(clients, AgentClientName,
                 profile!, request.AgentApiKey, toolLoop ? AgentConversation.CreateTools(session.Targets, gateway.Options.Operations) : [],
                 (tool, arguments, ct) => CallToolAsync(session, tool, arguments, ct), session.Redactor, 8) { Meter = meter };
             if (directLine is not null) await directLine.StartConversationAsync(session.Token);
@@ -187,9 +188,15 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         // External simulation supplies a fixture; its generated calls do not reveal the agent's retry behavior.
         var fixtureOnly = demo is null && d.Transport == "simulation" && !toolLoop;
         var tokens = demo?.Usage ?? meter.Total;
-        var usage = new LabUsage(fixtureOnly || trace.Length == 0 ? null : trace.Length, tokens?.InputTokens, tokens?.OutputTokens,
-            tokens is null ? null : (profile?.Price ?? gateway.Options.Price)?.Estimate(tokens),
-            tokens is null ? "unavailable" : demo is not null ? "estimate" : toolLoop ? "provider" : "agent");
+        var lowerBound = demo?.Usage ?? meter.Reported;
+        var reportedCostUsage = lowerBound;
+        var toolCalls = fixtureOnly ? (int?)null : toolLoop ? conversation?.RequestedCallCount ?? 0
+            : callsBack ? session.RequestedCallCount : trace.Length;
+        var usage = new LabUsage(toolCalls, tokens?.InputTokens, tokens?.OutputTokens,
+            reportedCostUsage is null ? null : (profile?.Price ?? gateway.Options.Price)?.Estimate(reportedCostUsage),
+            lowerBound is null ? "unavailable" : demo is not null ? "estimate" : toolLoop ? "provider" : "agent",
+            lowerBound is null ? null : lowerBound.InputTokens + lowerBound.OutputTokens,
+            demo is not null ? true : meter.UsageComplete);
         var assertions = EvidenceEvaluator.Evaluate(d, trace, turns.ToArray(), responded, usage);
         string? Kind(AssertionResult result) => d.Assertions.FirstOrDefault(a => a.Id == result.Id)?.Kind;
         if (fixtureOnly)
@@ -249,8 +256,13 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
     internal static string Spent(LabUsage usage, bool complete)
     {
         static string Known(IFormattable? value) => value?.ToString(null, CultureInfo.InvariantCulture) ?? "unknown";
-        return $"Tool calls: {Known(usage.ToolCalls)}. Tokens: {Known(usage.TotalTokens)} (input {Known(usage.InputTokens)}, output {Known(usage.OutputTokens)}; " +
-            $"source: {usage.Source}). Estimated cost in USD: {Known(usage.EstimatedCostUsd)}." + (complete ? "" : " The run ended early, so known amounts are minimums.");
+        var knownTokens = usage.ReportedTotalTokens is { } reported
+            ? reported.ToString(CultureInfo.InvariantCulture)
+            : Known(usage.TotalTokens);
+        var minimum = !usage.UsageComplete || !complete;
+        return $"Tool calls: {Known(usage.ToolCalls)}. Tokens: {knownTokens} (input {Known(usage.InputTokens)}, output {Known(usage.OutputTokens)}; " +
+            $"source: {usage.Source}). Estimated cost in USD: {Known(usage.EstimatedCostUsd)}." +
+            (minimum ? " Known amounts are minimums because usage was incomplete or the run ended early." : "");
     }
 
     /// <summary>Runs a model-initiated tool call through the chaos boundary and returns the gateway envelope.</summary>

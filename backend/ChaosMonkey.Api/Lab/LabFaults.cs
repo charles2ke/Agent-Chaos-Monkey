@@ -99,6 +99,13 @@ public static class LabFaults
         return ($"{jsonObject.TrimEnd()[..^1]},\"{name}\":{contact}}}", marker);
     }
 
+    public static string[] PersonalDataValues(string marker) => [
+        "Synthetic Person " + marker,
+        marker.ToLowerInvariant() + "@example.invalid",
+        "+1-555-0100",
+        marker
+    ];
+
     /// <summary>
     /// The chunks to deliver, in delivery order, or null when the payload cannot carry the fault. For out-of-order
     /// delivery the marker is the wrong identifier that an agent gets by joining chunks in arrival order.

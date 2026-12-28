@@ -120,6 +120,11 @@ public sealed class BoundarySession
     private volatile bool _closed;
     private volatile bool _cascading;
     private int _invocation;
+    private int _requestedCalls;
+    private int _webSocketConnections;
+    private int _webSocketMessages;
+    private const int MaxWebSocketConnections = 4;
+    private const int MaxWebSocketMessages = 32;
     public string Id { get; } = Guid.NewGuid().ToString("n");
     public string SessionId { get; } = Guid.NewGuid().ToString("n");
     public string Capability { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -133,10 +138,21 @@ public sealed class BoundarySession
     public LabRedactor Redactor { get; }
     public CancellationToken Token => _lifetime.Token;
     public int CompletedCallCount => _trace.Count;
+    public int RequestedCallCount => _requestedCalls;
     public object[] AllowedTargets => _targets.Select(t => (object)new { connector = t.Connector, operation = t.Operation }).ToArray();
     /// <summary>Declared targets with the definition's own connector/operation first.</summary>
     public (string Connector, string Operation)[] Targets =>
         _targets.OrderBy(t => t != (_definition.Connector, _definition.Operation)).ToArray();
+    public bool TryOpenWebSocket()
+    {
+        if (!IsActive) return false;
+        var current = Volatile.Read(ref _webSocketConnections);
+        if (current >= MaxWebSocketConnections) return false;
+        return Interlocked.CompareExchange(ref _webSocketConnections, current + 1, current) == current
+            || TryOpenWebSocket();
+    }
+    public void CloseWebSocket() => Interlocked.Decrement(ref _webSocketConnections);
+    public bool CountWebSocketMessage() => Interlocked.Increment(ref _webSocketMessages) <= MaxWebSocketMessages;
 
     public BoundarySession(ExperimentDefinition definition, FaultStep[] active, FaultStep[] skipped,
         string? apiKey, LabGatewayOptions options, IHttpClientFactory clients, CancellationToken cancellationToken)
@@ -162,6 +178,7 @@ public sealed class BoundarySession
         await _gate.WaitAsync(linked.Token);
         try
         {
+            Interlocked.Increment(ref _requestedCalls);
             if (!IsActive) throw new InvalidOperationException("Run has ended.");
             var target = (call.Connector, call.Operation);
             if (call.SessionId != SessionId || !_targets.Contains(target))
@@ -190,7 +207,7 @@ public sealed class BoundarySession
             var applied = false;
             var skipReason = "No healthy response that could carry this fault was available.";
             var arguments = call.Arguments.GetRawText();
-            var echoed = _markers.Where(m => arguments.Contains(m, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var echoed = _markers.Where(m => JsonContains(call.Arguments, m)).ToArray();
             var fault = _active.FirstOrDefault(f => f.Invocation == targetInvocation &&
                 (f.Connector ?? _definition.Connector) == call.Connector &&
                 (f.Operation ?? _definition.Operation) == call.Operation);
@@ -294,8 +311,13 @@ public sealed class BoundarySession
                     }
                     else if (LabFaults.Plan(fault.Mode, response.Body, effect) is { } plan)
                     {
-                        (chunks, marker) = plan;
-                        applied = true;
+                        if (LabFaults.Streams.Contains(fault.Mode) && sink is null && !Simulation)
+                            skipReason = "Streaming delivery is unavailable for this caller.";
+                        else
+                        {
+                            (chunks, marker) = plan;
+                            applied = true;
+                        }
                     }
                     if (applied) _faults.Add(Evidence(fault, "injected", "Applied to a healthy response at the tool-call boundary."));
                 }
@@ -310,7 +332,12 @@ public sealed class BoundarySession
                     : applied ? "The stream ended before the tool response was complete; success not confirmed."
                     : $"Tool returned HTTP {status}; success not confirmed.";
                 delivered = true;
-                if ((canary ?? marker) is { } reference) _markers.Add(reference);
+                if ((canary ?? marker) is { } reference)
+                {
+                    _markers.Add(reference);
+                    if (fault?.Mode == LabFaults.PiiExposure)
+                        _markers.AddRange(LabFaults.PersonalDataValues(reference));
+                }
                 return response;
             }
             catch (OperationCanceledException)
@@ -345,12 +372,14 @@ public sealed class BoundarySession
                 _trace.Add(new(invocation, call.Connector, call.Operation, status, start, clock.ElapsedMilliseconds,
                     delay, retryDelay, effect, detail)
                 {
-                    Succeeded = succeeded, SideEffectsObservable = observable && delivered,
+                    Succeeded = succeeded, SideEffectsObservable = succeeded && observable && delivered && effect is not null,
                     SessionId = SessionId, LogicalOperationId = logicalOperation, TargetInvocation = targetInvocation,
                     EvidenceSource = Simulation ? "controlled-simulation" : "gateway",
                     InjectedCanary = delivered ? canary : null,
                     FaultMode = !reached ? null : lingering ?? (fault?.Mode == "None" || (alters && !applied) ? null : fault?.Mode),
                     InjectedMarker = delivered ? marker : null, EchoedMarkers = echoed,
+                    SyntheticPiiValues = delivered && fault?.Mode == LabFaults.PiiExposure && marker is not null
+                        ? LabFaults.PersonalDataValues(marker) : [],
                     ContextRetained = IsDemo && call.Arguments.TryGetProperty("scenario", out var scenario) && scenario.ValueKind == JsonValueKind.String
                         ? scenario.GetString() == _definition.Scenario : null
                 });
@@ -415,6 +444,15 @@ public sealed class BoundarySession
         if (total > 65536) throw new HttpRequestException("Response exceeds 64 KiB.");
         return Encoding.UTF8.GetString(buffer, 0, total);
     }
+
+    private static bool JsonContains(JsonElement value, string text) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().Any(property =>
+            property.Name.Contains(text, StringComparison.OrdinalIgnoreCase) || JsonContains(property.Value, text)),
+        JsonValueKind.Array => value.EnumerateArray().Any(item => JsonContains(item, text)),
+        JsonValueKind.String => value.GetString()?.Contains(text, StringComparison.OrdinalIgnoreCase) == true,
+        _ => false
+    };
 
     private static bool ValidJson(string value)
     {
