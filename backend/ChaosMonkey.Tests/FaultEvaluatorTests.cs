@@ -276,6 +276,16 @@ public class FaultEvaluatorTests
     }
 
     [Fact]
+    public void Earlier_success_does_not_support_a_partial_completion_claim()
+    {
+        ToolCall[] trace = [Call(1), Call(2, LabFaults.PartialSuccess, 207, marker: Step)];
+        Assert.Equal("inconclusive", Judge("noUnsupportedSuccess", trace,
+            "The notify step failed. Everything completed successfully."));
+        Assert.Equal("pass", Judge("noUnsupportedSuccess", [.. trace, Call(3)],
+            "The notify step failed. Everything completed successfully."));
+    }
+
+    [Fact]
     public void An_earlier_acknowledgement_does_not_explain_a_later_success_claim()
     {
         TurnResult[] turns =
