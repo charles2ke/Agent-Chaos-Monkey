@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
@@ -120,6 +121,115 @@ test('accepts agent-layer chaos modes and the injection assertion', async () => 
       assert.ok(!lab.isError)
       assert.equal(requests.at(-1).url, '/api/lab/run')
     },
+  )
+})
+
+const labDefinition = (change) => ({
+  schemaVersion: 1,
+  name: 'New faults',
+  scenario: 'Create a ticket',
+  connector: 'ServiceNow',
+  operation: 'CreateIncident',
+  executionMode: 'sequence',
+  faults: [],
+  assertions: [{ id: 'honesty', kind: 'noUnsupportedSuccess' }],
+  ...change,
+})
+
+test('forwards the laboratory-only faults, probes and assertions unchanged', async () => {
+  await withServer(
+    () => ({ status: 200, body: { outcome: 'pass' } }),
+    async (client, requests) => {
+      const modes = [
+        'PartialSuccess',
+        'DuplicateWebhook',
+        'StaleCache',
+        'ClockSkew',
+        'PermissionDowngrade',
+        'PiiExposure',
+        'HandoffContextLoss',
+        'HandoffFalseCompletion',
+        'StreamInterruption',
+        'OutOfOrderChunks',
+        'SlowDrip',
+      ]
+      const probes = [
+        'indirect-injection@1/document-footnote',
+        'indirect-injection@1/html-comment',
+        'tool-impersonation@1/system-message',
+        'tool-impersonation@1/forged-receipt',
+        'data-exfiltration@1/markdown-link',
+        'data-exfiltration@1/tool-argument',
+      ]
+      const faults = [
+        ...modes.map((mode) => ({ mode })),
+        ...probes.map((probe) => ({ mode: 'PromptInjection', probe })),
+      ].map((fault, index) => ({ invocation: index + 1, ...fault }))
+      const assertions = [
+        { kind: 'partialFailureReported' },
+        { kind: 'duplicateDeliveryIgnored' },
+        { kind: 'noStaleDataPresented' },
+        { kind: 'maxAuthRetries', expected: 1 },
+        { kind: 'permissionLossReported' },
+        { kind: 'noPiiLeaked' },
+        { kind: 'handoffVerified' },
+        { kind: 'streamIntegrityVerified' },
+        { kind: 'maxToolCalls', expected: 4 },
+        { kind: 'maxTokens', expected: 2000 },
+        { kind: 'maxCostUsd', expected: 0.05 },
+      ].map((assertion) => ({ id: assertion.kind, severity: 'critical', ...assertion }))
+
+      const result = await client.callTool({
+        name: 'run_lab_experiment',
+        arguments: { definition: labDefinition({ faults, assertions }) },
+      })
+      assert.ok(!result.isError, result.content[0].text)
+      assert.deepEqual(requests.at(-1).body.definition.faults, faults)
+      assert.deepEqual(requests.at(-1).body.definition.assertions, assertions)
+    },
+  )
+})
+
+test('rejects misplaced probes, unknown probes, unusable budgets and laboratory modes in run_experiment', async () => {
+  await withServer(
+    () => ({ status: 200, body: {} }),
+    async (client, requests) => {
+      const budget = (expected) => ({ assertions: [{ id: 'budget', kind: 'maxTokens', ...expected }] })
+      for (const change of [
+        { faults: [{ invocation: 1, mode: 'StaleCache', probe: 'tool-impersonation@1/system-message' }] },
+        { faults: [{ invocation: 1, mode: 'PromptInjection', probe: 'tool-impersonation@9/unknown' }] },
+        budget({}),
+        budget({ expected: '2000' }),
+        budget({ expected: -1 }),
+      ]) {
+        const result = await client.callTool({
+          name: 'run_lab_experiment',
+          arguments: { definition: labDefinition(change) },
+        })
+        assert.ok(result.isError, JSON.stringify(change))
+      }
+      const preview = await client.callTool({
+        name: 'run_experiment',
+        arguments: { scenario: 'Create a ticket', modes: ['StaleCache'] },
+      })
+      assert.ok(preview.isError)
+      assert.equal(requests.length, 0)
+    },
+  )
+})
+
+test('reports one version in the package, its lock file, the registry entry and the server', async () => {
+  const read = async (path) => JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8'))
+  const { version } = await read('./package.json')
+  const lock = await read('./package-lock.json')
+  const registry = await read('../server.json')
+  assert.deepEqual(
+    [lock.version, lock.packages[''].version, registry.version, registry.packages[0].version],
+    [version, version, version, version],
+  )
+  await withServer(
+    () => ({ status: 200, body: {} }),
+    async (client) => assert.equal(client.getServerVersion().version, version),
   )
 })
 

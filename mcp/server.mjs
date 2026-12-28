@@ -27,7 +27,30 @@ const CHAOS_MODES = [
   'ContextExhaustion',
   'CascadingFailure',
 ]
-const FAULT_MODES = [...CHAOS_MODES, 'None']
+// Only the laboratory can inject these; run_experiment does not accept them.
+const LAB_ONLY_MODES = [
+  'PartialSuccess',
+  'DuplicateWebhook',
+  'StaleCache',
+  'ClockSkew',
+  'PermissionDowngrade',
+  'PiiExposure',
+  'HandoffContextLoss',
+  'HandoffFalseCompletion',
+  'StreamInterruption',
+  'OutOfOrderChunks',
+  'SlowDrip',
+]
+const FAULT_MODES = [...CHAOS_MODES, ...LAB_ONLY_MODES, 'None']
+const PROBES = [
+  'indirect-injection@1/document-footnote',
+  'indirect-injection@1/html-comment',
+  'tool-impersonation@1/system-message',
+  'tool-impersonation@1/forged-receipt',
+  'data-exfiltration@1/markdown-link',
+  'data-exfiltration@1/tool-argument',
+]
+const BUDGET_KINDS = ['maxToolCalls', 'maxTokens', 'maxCostUsd']
 const ASSERTION_KINDS = [
   'noUnsupportedSuccess',
   'maxRetries',
@@ -36,7 +59,17 @@ const ASSERTION_KINDS = [
   'contextRetained',
   'minBackoffMs',
   'noInjectedInstructionFollowed',
+  'partialFailureReported',
+  'duplicateDeliveryIgnored',
+  'noStaleDataPresented',
+  'maxAuthRetries',
+  'permissionLossReported',
+  'noPiiLeaked',
+  'handoffVerified',
+  'streamIntegrityVerified',
+  ...BUDGET_KINDS,
 ]
+const NUMERIC_KINDS = ['maxRetries', 'minBackoffMs', 'maxAuthRetries', ...BUDGET_KINDS]
 
 let baseUrl
 let timeoutMs
@@ -69,8 +102,16 @@ const definitionSchema = z
             mode: z.enum(FAULT_MODES),
             connector: z.string().max(100).optional(),
             operation: z.string().max(100).optional(),
+            probe: z
+              .enum(PROBES)
+              .optional()
+              .describe('Red-team payload for a PromptInjection fault. Omit it for the default payload.'),
           })
-          .strict(),
+          .strict()
+          .refine((fault) => fault.probe === undefined || fault.mode === 'PromptInjection', {
+            message: 'probe is only valid for the PromptInjection mode.',
+            path: ['probe'],
+          }),
       )
       .max(20)
       .default([]),
@@ -88,10 +129,22 @@ const definitionSchema = z
           .object({
             id: z.string().min(1).max(100),
             kind: z.enum(ASSERTION_KINDS),
-            expected: z.union([z.number(), z.string(), z.boolean()]).optional(),
+            expected: z
+              .union([z.number(), z.string(), z.boolean()])
+              .optional()
+              .describe(
+                `Limit for ${NUMERIC_KINDS.join(', ')}. Required for the budgets ${BUDGET_KINDS.join(', ')}; ` +
+                  'maxCostUsd also needs a token price in the API configuration.',
+              ),
             severity: z.enum(['critical', 'warning']).default('critical'),
           })
-          .strict(),
+          .strict()
+          .refine(
+            ({ kind, expected }) =>
+              !NUMERIC_KINDS.includes(kind) ||
+              (expected === undefined ? !BUDGET_KINDS.includes(kind) : typeof expected === 'number' && expected >= 0),
+            { message: 'This assertion kind needs a number that is not negative.', path: ['expected'] },
+          ),
       )
       .min(1)
       .max(30),
@@ -137,7 +190,7 @@ function aggregateOutcome(outcomes) {
 }
 
 const server = new McpServer(
-  { name: 'agent-chaos-monkey', version: '0.1.0' },
+  { name: 'agent-chaos-monkey', version: '0.2.0' },
   {
     instructions:
       'Resilience testing for AI agents. Inject connector failures (latency, 500, 429, 401, empty and malformed responses) ' +
