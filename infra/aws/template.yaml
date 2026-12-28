@@ -1,0 +1,694 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Agent Chaos Monkey: API on ECS Fargate behind an ALB, UI in a private S3 bucket, both served by one CloudFront
+  distribution, with a keyless Amazon Bedrock judge. Deploy it with infra/aws/deploy.sh.
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Description: Bedrock model or inference profile ID, or its ARN (Llm__Model).
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}"
+  BedrockModelArns:
+    Type: CommaDelimitedList
+    Description: >-
+      ARNs of the foundation models the judge may invoke. For an inference profile, list every model it routes to.
+  BedrockInferenceProfileArn:
+    Type: String
+    Default: ""
+    Description: ARN of the inference profile, or empty when BedrockModelId is a foundation model.
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: "pl-[0-9a-f]+"
+    Description: >-
+      ID, in this Region, of the AWS managed prefix list com.amazonaws.global.cloudfront.origin-facing.
+  ImageTag:
+    Type: String
+    Default: bootstrap
+    AllowedPattern: "[A-Za-z0-9_][A-Za-z0-9._-]{0,127}"
+    Description: Tag of the API image in this stack's ECR repository.
+  DesiredCount:
+    Type: Number
+    Default: 1
+    AllowedValues: [0, 1]
+    Description: >-
+      Use 0 to create the stack before an image exists, then 1. Never more: run sessions live in memory and the
+      history store is a directory of files, so a second task would not see the first one's state.
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: Must match the platform the image was built for.
+  OriginReadTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 180
+    Description: >-
+      Seconds CloudFront waits for the API to respond, and so the longest API request. Values above your account's
+      "Response timeout per origin" quota fail to deploy.
+  AlbIdleTimeout:
+    Type: Number
+    Default: 125
+    MinValue: 60
+    MaxValue: 4000
+    Description: >-
+      ALB idle timeout in seconds. Keep it above OriginReadTimeout, and below Kestrel's 130 second keep-alive timeout
+      so the ALB never reuses a connection the API has just closed.
+  JudgeTimeoutSeconds:
+    Type: Number
+    Default: 45
+    MinValue: 5
+    MaxValue: 600
+    Description: >-
+      Llm__TimeoutSeconds. Kept below OriginReadTimeout so a slow judge ends in the rule-based fallback, not a 504.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731]
+  EnableSharedHistory:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create an encrypted EFS file system, mount it in the API and set LabHistory__Path to it.
+  OriginDomainName:
+    Type: String
+    Default: ""
+    AllowedPattern: "|[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]"
+    Description: >-
+      Optional. Host name you own and point at the ALB, so CloudFront can reach it over HTTPS. Needs
+      OriginCertificateArn.
+  OriginCertificateArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "|arn:[^:]+:acm:.+"
+    Description: Optional. ACM certificate in this Region that covers OriginDomainName.
+
+Rules:
+  OriginTlsNeedsBothParameters:
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - !Equals [!Ref OriginDomainName, ""]
+                - !Equals [!Ref OriginCertificateArn, ""]
+            - Fn::And:
+                - !Not [!Equals [!Ref OriginDomainName, ""]]
+                - !Not [!Equals [!Ref OriginCertificateArn, ""]]
+        AssertDescription: Set both OriginDomainName and OriginCertificateArn, or neither.
+
+Conditions:
+  UsesInferenceProfile: !Not [!Equals [!Ref BedrockInferenceProfileArn, ""]]
+  SharedHistory: !Equals [!Ref EnableSharedHistory, "true"]
+  OriginTls: !Not [!Equals [!Ref OriginCertificateArn, ""]]
+
+Resources:
+  # ---------- Image registry ----------
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep the 10 newest images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+            "action":{"type":"expire"}}]}
+
+  # ---------- Network: two public subnets and no NAT gateway ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # The CloudFront prefix list counts as 55 of the 60 rules a security group allows by default, so open one port only.
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer, reachable from CloudFront only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: CloudFront origin-facing servers
+          IpProtocol: tcp
+          FromPort: !If [OriginTls, 443, 80]
+          ToPort: !If [OriginTls, 443, 80]
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+      SecurityGroupEgress:
+        - Description: API container
+          IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !GetAtt Vpc.CidrBlock
+  # Outbound stays open: the task calls ECR, Bedrock, Secrets Manager, CloudWatch and any allowlisted agent.
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API task, reachable from the load balancer only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: Load balancer
+          IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  # ---------- Secrets ----------
+  ApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: Agent Chaos Monkey shared API key, sent as X-Api-Key
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+  # Letters and digits only: a listener rule treats * and ? in a header value as wildcards.
+  OriginSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: Header value that proves a request came through this stack's CloudFront distribution
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ---------- Load balancer ----------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: DefaultRoute
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: !Ref AlbIdleTimeout
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+        # CloudFront appends the viewer's address last. "preserve" stops the ALB appending CloudFront's own address, so
+        # the API, which trusts only the last entry, applies its rate limit per viewer.
+        - Key: routing.http.xff_header_processing.mode
+          Value: preserve
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /api/health/ready
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [OriginTls, 443, 80]
+      Protocol: !If [OriginTls, HTTPS, HTTP]
+      SslPolicy: !If [OriginTls, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref "AWS::NoValue"]
+      Certificates: !If
+        - OriginTls
+        - - CertificateArn: !Ref OriginCertificateArn
+        - !Ref AWS::NoValue
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "403"
+            ContentType: text/plain
+            MessageBody: Forbidden
+  ListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values:
+              - !Sub "{{resolve:secretsmanager:${OriginSecret}}}"
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------- API ----------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+  Cluster:
+    Type: AWS::ECS::Cluster
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets ECS pull the image, write logs and inject the API key
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: start-task
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ApiKeySecret
+  # The only permission the application itself has. The Converse API is authorised by bedrock:InvokeModel.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets the API call the Bedrock judge model and nothing else
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: bedrock-judge
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: !If
+              - UsesInferenceProfile
+              - - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Ref BedrockInferenceProfileArn
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Ref BedrockModelArns
+                  Condition:
+                    StringLike:
+                      bedrock:InferenceProfileArn: !Ref BedrockInferenceProfileArn
+              - - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Ref BedrockModelArns
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub "${Repository.RepositoryUri}:${ImageTag}"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: Llm__Provider
+              Value: bedrock
+            - Name: Llm__Region
+              Value: !Ref AWS::Region
+            - Name: Llm__Model
+              Value: !Ref BedrockModelId
+            - Name: Llm__TimeoutSeconds
+              Value: !Ref JudgeTimeoutSeconds
+            # Reads the client address from X-Forwarded-For; see the load balancer's xff_header_processing.mode.
+            - Name: ASPNETCORE_FORWARDEDHEADERS_ENABLED
+              Value: "true"
+            # Two entries, because appsettings.json ships two localhost origins and each index overrides one.
+            - Name: AllowedOrigins__0
+              Value: !Sub "https://${Distribution.DomainName}"
+            - Name: AllowedOrigins__1
+              Value: !Sub "https://${Distribution.DomainName}"
+            - !If
+              - SharedHistory
+              - Name: LabHistory__Path
+                Value: /mnt/lab-history
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: Enterprise__ApiKey
+              ValueFrom: !Ref ApiKeySecret
+          MountPoints: !If
+            - SharedHistory
+            - - SourceVolume: lab-history
+                ContainerPath: /mnt/lab-history
+                ReadOnly: false
+            - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+      Volumes: !If
+        - SharedHistory
+        - - Name: lab-history
+            EFSVolumeConfiguration:
+              FilesystemId: !Ref HistoryFileSystem
+              TransitEncryption: ENABLED
+              AuthorizationConfig:
+                AccessPointId: !Ref HistoryAccessPoint
+        - !Ref AWS::NoValue
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - ListenerRule
+      - PublicSubnetARoutes
+      - PublicSubnetBRoutes
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 60
+      # Stop the old task before starting the new one, so two tasks never run at once. Deployments are a short outage.
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+          SecurityGroups: [!Ref ApiSecurityGroup]
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 8080
+          TargetGroupArn: !Ref TargetGroup
+      # Makes the service wait for the mount targets when they exist.
+      Tags:
+        - Key: lab-history
+          Value: !If
+            - SharedHistory
+            - !Sub "${HistoryMountTargetA} ${HistoryMountTargetB}"
+            - "off"
+
+  # ---------- Optional shared Laboratory history ----------
+  HistorySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: SharedHistory
+    Properties:
+      GroupDescription: Laboratory history file system, reachable from the API task only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: NFS from the API task
+          IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref ApiSecurityGroup
+  # Kept when the stack is deleted or the feature is switched off, so history is never lost by accident.
+  HistoryFileSystem:
+    Type: AWS::EFS::FileSystem
+    Condition: SharedHistory
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-lab-history"
+  HistoryMountTargetA:
+    Type: AWS::EFS::MountTarget
+    Condition: SharedHistory
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroups: [!Ref HistorySecurityGroup]
+  HistoryMountTargetB:
+    Type: AWS::EFS::MountTarget
+    Condition: SharedHistory
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      SubnetId: !Ref PublicSubnetB
+      SecurityGroups: [!Ref HistorySecurityGroup]
+  # 1654 is APP_UID, the non-root user of the .NET base image that the Dockerfile runs as.
+  HistoryAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Condition: SharedHistory
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      PosixUser:
+        Uid: "1654"
+        Gid: "1654"
+      RootDirectory:
+        Path: /lab-history
+        CreationInfo:
+          OwnerUid: "1654"
+          OwnerGid: "1654"
+          Permissions: "0750"
+
+  # ---------- UI and the public entry point ----------
+  UiBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  UiBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UiBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ThisDistributionOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${UiBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt UiBucket.Arn
+              - !Sub "${UiBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+  UiOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub
+          - "chaos-ui-${Id}"
+          - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  ApiKeyPrompt:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub
+        - "chaos-key-${Id}"
+        - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Turns the browser sign-in prompt into the X-Api-Key header
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        // The UI has no field for the shared API key, and the key must not be built into its JavaScript. The browser's
+        // sign-in prompt collects it instead (any user name, the key as the password), and this function passes it on
+        // as X-Api-Key. It checks nothing: the API validates the key, and the UI files are not secret.
+        function handler(event) {
+          var request = event.request;
+          var headers = request.headers;
+          var basic = /^basic +(\S+)$/i.exec(headers.authorization ? headers.authorization.value : '');
+
+          if (request.uri.startsWith('/api/')) {
+            if (basic) {
+              var pair = Buffer.from(basic[1], 'base64').toString();
+              var key = pair.slice(pair.indexOf(':') + 1);
+              if (!headers['x-api-key'] && /^[\x21-\x7e]{1,256}$/.test(key)) headers['x-api-key'] = { value: key };
+              delete headers.authorization;
+            }
+            return request;
+          }
+
+          if (basic) return request;
+          return {
+            statusCode: 401,
+            statusDescription: 'Unauthorized',
+            headers: {
+              'www-authenticate': { value: 'Basic realm="Agent Chaos Monkey"' },
+              'cache-control': { value: 'no-store' }
+            }
+          };
+        }
+  # No custom error responses: they apply to the whole distribution and would hide API errors. The UI has no
+  # client-side routes, so it needs no fallback to index.html either.
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} UI and API"
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        Origins:
+          - Id: ui
+            DomainName: !GetAtt UiBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt UiOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          - Id: api
+            DomainName: !If [OriginTls, !Ref OriginDomainName, !GetAtt LoadBalancer.DNSName]
+            CustomOriginConfig:
+              OriginProtocolPolicy: !If [OriginTls, https-only, http-only]
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: !Ref OriginReadTimeout
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Sub "{{resolve:secretsmanager:${OriginSecret}}}"
+        DefaultCacheBehavior:
+          TargetOriginId: ui
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03 # Managed-SecurityHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt ApiKeyPrompt.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt ApiKeyPrompt.FunctionARN
+
+Outputs:
+  Url:
+    Description: The UI. The API is under /api on the same host.
+    Value: !Sub "https://${Distribution.DomainName}"
+  ApiKeySecretArn:
+    Description: Secrets Manager secret that holds the shared API key
+    Value: !Ref ApiKeySecret
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  UiBucketName:
+    Value: !Ref UiBucket
+  DistributionId:
+    Value: !Ref Distribution
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  LogGroupName:
+    Value: !Ref LogGroup
+  LoadBalancerDnsName:
+    Description: Point OriginDomainName at this name when you use OriginCertificateArn
+    Value: !GetAtt LoadBalancer.DNSName
+  HistoryFileSystemId:
+    Condition: SharedHistory
+    Description: Kept when the stack is deleted
+    Value: !Ref HistoryFileSystem
