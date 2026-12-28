@@ -186,7 +186,7 @@ public class LabTraceTests
         using var client = host.CreateClient();
         var key = "sk-" + "live42";
         var run = new string('q', 12) + new string('7', 12);
-        string[] secrets = [key, run, "hunter2", "swordfish", "opensesame", "topsecret", "jane.doe@example.com", "415", "0100", "4111", "leaked"];
+        string[] secrets = [key, run, "hunter2", "swordfish", "opensesame", "topsecret", "jane.doe@example.com", "(415)", "555-0100", "4111 1111", "leaked"];
         var link = "https://" + "agent:hunter2" + "@" + "example.com/path?sig=swordfish";
         var header = "Bea" + "rer opensesame";
         var text = $"Use {link} with {header} and OPENAI_API_KEY=topsecret or {key}, {run}, " +
@@ -208,7 +208,7 @@ public class LabTraceTests
         foreach (var secret in secrets)
         {
             Assert.DoesNotContain(secret, imported, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain(secret, judged.Replace(Start.ToString("yyyy-MM-dd"), ""), StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secret, judged, StringComparison.OrdinalIgnoreCase);
         }
         Assert.Contains("https://example.com/path with " + "Bea" + "rer [REDACTED] and OPENAI_API_KEY=[REDACTED] or [REDACTED], [REDACTED], mail [REDACTED]", imported);
         Assert.DoesNotContain("Created.", imported);
@@ -219,6 +219,7 @@ public class LabTraceTests
         await ReplayAsync(client, test);
         var shadow = Assert.Single(JsonSerializer.Deserialize<LabResult>(judged, Json)!.Runs);
         Assert.Equal(("assertion-1", "pass"), (shadow.Assertions[0].Id, shadow.Outcome));
+        Assert.All([test.Test.Definition.Scenario, shadow.AgentResponse!], redacted => Assert.EndsWith("mail [REDACTED] or call +[REDACTED], card [REDACTED]", redacted));
         Assert.Equal(["connector-2", "connector-1"], shadow.Trace.Select(c => c.Connector));
         Assert.Equal(("effect-1", "session-1", "operation-1"), (shadow.Trace[0].SideEffectId, shadow.Trace[0].SessionId, shadow.Trace[0].LogicalOperationId));
     }

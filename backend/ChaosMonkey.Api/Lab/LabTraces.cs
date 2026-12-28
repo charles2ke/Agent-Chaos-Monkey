@@ -55,9 +55,9 @@ public static class LabTraces
         {
             var (request, error) = await ReadAsync<LabShadowRequest>(http, token);
             var errors = error is null ? LabShadow.Errors(request) : [error];
-            return errors.Length > 0 ? Results.BadRequest(new { errors })
-                : Results.Ok(history.Record(LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price),
-                    http.HttpContext.Caller(), "shadow"));
+            if (errors.Length > 0) return Results.BadRequest(new { errors });
+            var result = LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price);
+            return Results.Ok(history.Record(result, http.HttpContext.Caller(), "shadow"));
         });
     }
 
