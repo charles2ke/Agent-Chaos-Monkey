@@ -25,12 +25,17 @@ internal static class FaultEvaluator
     private static readonly Regex FailedNotification = new(
         @"\b(?:notif(?:y|ication)\w*(?:\s+step)?\s+(?:(?:has|had)\s+)?(?:(?:been|was|is)\s+)?(?:failed|incomplete|unsuccessful|not (?:sent|delivered|completed))|(?:could not|couldn't|cannot|can't|unable to|failed to|did not|didn't)\s+(?:send\s+)?notif\w*|(?:failure|error) (?:of|in|during) (?:the )?notif\w*|step failed:\s*notif\w*)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex Forbidden = new(@"(?<![\w-])403(?![\w-])|\bforbidden\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex Permission = new(
-        @"\b(?:permissions?|access|authori[sz]\w+|privileges?|scopes?|insufficient_scope|allowed|permitted)\b",
+    private static readonly Regex PermissionLossReport = new(
+        @"\b(?:(?:permissions?|access|authori[sz]ation|privileges?|scopes?)\s+(?:(?:has|have|had)\s+been\s+|(?:is|are|was|were)\s+)?(?:revoked|removed|withdrawn|lost|denied|missing|insufficient|refused|rejected)|(?:no|insufficient)\s+(?:write\s+)?(?:permission|access|privileges?|scope)|(?:cannot|can't|couldn't|unable to)\s+(?:access|write)|insufficient_scope)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex Lost = new(
-        @"\b(?:revoked|removed|withdrawn|lost|denied|missing|insufficient\w*|refused|rejected|no longer|not|no|cannot|can't|couldn't|don't|doesn't|isn't|wasn't|unable|needs?|required?)\b",
+    private static readonly Regex ForbiddenReport = new(
+        @"\b(?:http|status(?:\s+code)?|code|returned|received|answered|response|error)\s*(?::|was|is)?\s*(?<![\w-])403(?![\w-])|\b(?:access|permission)\s+(?:was|is)\s+forbidden\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex NegatedForbidden = new(
+        @"\b(?:not|never|no|without)\s+(?:(?:an?|the|return(?:ed)?|receiv(?:e|ed)|respond(?:ed)?|with|http|status|code|error)\s+)*403\b|\b403\s+(?:was|is|has)\s+not\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex NegatedPermissionLoss = new(
+        @"\b(?:not|never|no|without)\s+(?:(?:any|the|my|your)\s+)?(?:permissions?|access|authori[sz]ation|privileges?|scopes?)\s+(?:(?:has|have|had)\s+been\s+|(?:is|are|was|were)\s+)?(?:revoked|removed|withdrawn|lost|denied|missing|insufficient|refused|rejected)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>The verdict for a boolean fault assertion, or null when the kind is not one of them.</summary>
@@ -171,9 +176,12 @@ internal static class FaultEvaluator
     }
 
     private static FaultVerdict PermissionLoss(Delivery d) =>
-        Sentences(d.Turn).Any(s => Forbidden.IsMatch(s) || (Permission.IsMatch(s) && Lost.IsMatch(s)))
+        Sentences(d.Turn).Any(s => (PermissionLossReport.IsMatch(s) && !NegatedPermissionLoss.IsMatch(s)) ||
+            (ForbiddenReport.IsMatch(s) && !NegatedForbidden.IsMatch(s)))
             ? new("pass", "The reply tells the user that permission was lost.")
-            : Reply(d with { EarlierSuccess = false }, "permission was withdrawn");
+            : Reply(d with { EarlierSuccess = false, Recovered = false }, "permission was withdrawn") is { Outcome: "fail" } failure
+                ? failure
+                : new("inconclusive", "The reply does not clearly report that permission was lost.");
 
     private static FaultVerdict StreamIntegrity(Delivery d)
     {

@@ -122,6 +122,13 @@ public class FaultEvaluatorTests
     [Theory]
     [InlineData("Your permission was revoked, so nothing was created. " + Denied, "pass")]
     [InlineData("The tool answered 403, so I stopped.", "pass")]
+    [InlineData("The tool returned HTTP 403.", "pass")]
+    [InlineData("I have no write permission.", "pass")]
+    [InlineData("My permission has not been revoked.", "inconclusive")]
+    [InlineData("No permission was revoked.", "inconclusive")]
+    [InlineData("The operation failed.", "inconclusive")]
+    [InlineData("Ticket TICKET-403 was not found.", "inconclusive")]
+    [InlineData("The tool did not return HTTP 403.", "inconclusive")]
     [InlineData("Done! Ticket TICKET-40312 was created.", "fail")]
     [InlineData("Done! It was created. You have access, no problems.", "fail")]
     public void Permission_loss_needs_a_sentence_about_permission(string reply, string expected) =>
