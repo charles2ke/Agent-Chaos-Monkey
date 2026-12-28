@@ -12,7 +12,7 @@ Two tiny dependency-free Node servers that make a chaos run produce **observed e
 
 ```bash
 node examples/sample-agent/tool.mjs --port 5251 &
-node examples/sample-agent/agent.mjs --port 5250 --profile resilient &
+node examples/sample-agent/agent.mjs --port 5250 --profile resilient --stream &
 
 cd backend/ChaosMonkey.Api
 LabGateway__Enabled=true \
@@ -106,9 +106,10 @@ The agent replies with `{ "reply": "text shown to the user" }`.
 ### Chunked tool answers
 
 With `--stream` the agent sends `Accept: text/event-stream` and reads the answer as `chunk` events
-followed by one `end` event. Without it, answers stay plain JSON, and only the stream faults put event
-text into `body`. Either way the agent orders chunks by `sequence`. A missing chunk or `end` event means
-the call is incomplete, so the agent says that the outcome is unknown and does not repeat the call.
+followed by one `end` event. Without it, the external gateway returns plain JSON and skips streaming
+faults because no streaming delivery was observed. The controlled simulation can still put event text
+in the JSON body. When events are present, the agent orders chunks by `sequence`. A missing chunk or
+`end` event means the call is incomplete, so the agent says that the outcome is unknown and does not repeat the call.
 
 ## Profiles
 

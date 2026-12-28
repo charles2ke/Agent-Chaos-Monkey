@@ -100,6 +100,8 @@ definition, outcome and score, redacted by the same rules as a browser export; i
 | `DELETE /api/lab/history/{key}` | admin | Delete a record for everyone |
 
 A decision is stored next to the record; the recorded outcome never changes.
+For older records, pass the response's `nextCursor` as the `cursor` query parameter until it is null.
+The cursor remains usable if records already returned are deleted; pagination is not a snapshot of concurrent writes.
 
 ## Request budgets
 

@@ -16,7 +16,7 @@
       "suite": "examples/gateway-suite.json",
       "launch": {
         "command": "node",
-        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "resilient"],
+        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "resilient", "--stream"],
         "readyUrl": "http://127.0.0.1:5250/agent"
       }
     },
@@ -28,7 +28,7 @@
       "suite": "examples/gateway-suite.json",
       "launch": {
         "command": "node",
-        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "optimistic"],
+        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "optimistic", "--stream"],
         "readyUrl": "http://127.0.0.1:5250/agent"
       }
     },
@@ -40,7 +40,7 @@
       "suite": "examples/gateway-suite.json",
       "launch": {
         "command": "node",
-        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "naive"],
+        "args": ["examples/sample-agent/agent.mjs", "--port", "5250", "--profile", "naive", "--stream"],
         "readyUrl": "http://127.0.0.1:5250/agent"
       }
     }

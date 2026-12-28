@@ -91,6 +91,9 @@ public sealed record LabRun(string Id, string Label, bool Simulation, string Out
     LabDimension[] Dimensions, int? RetryCount)
 {
     public LabUsage? Usage { get; init; }
+    /// <summary>True only when agent transport or run lifetime prevented a normal completed response.</summary>
+    public bool InfrastructureError { get; init; }
+    public string? InfrastructureErrorDetail { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Http.Json;
 using System.Text;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
@@ -188,6 +189,38 @@ public class LabTelemetryTests
         var result = Result();
         using (Listen(spans, ActivitySamplingResult.None)) Assert.Same(result, LabTelemetry.Record(result));
         Assert.Empty(spans);
+    }
+
+    [Fact]
+    public async Task Shadow_results_are_exported_with_parent_spans_covering_historical_calls()
+    {
+        var spans = new List<Activity>();
+        var start = Start.AddDays(-30);
+        using var listener = Listen(spans);
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/lab/shadow", new
+        {
+            trace = new
+            {
+                schemaVersion = 1, name = "Historical ticket", scenario = "Create a ticket",
+                response = "The ticket was created.",
+                calls = new[] { new { connector = "ServiceNow", operation = "CreateIncident", statusCode = 201, startedAt = start, durationMs = 180 } }
+            }
+        });
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<LabResult>())!;
+
+        Assert.InRange((DateTimeOffset.UtcNow - result.StartedAt).Duration(), TimeSpan.Zero, TimeSpan.FromMinutes(1));
+        var tree = Of(result, spans);
+        var root = tree.Single(s => s.DisplayName == "chaos.experiment");
+        var run = tree.Single(s => s.DisplayName == "chaos.run");
+        var tool = tree.Single(s => s.DisplayName == "execute_tool ServiceNow.CreateIncident");
+        Assert.Equal(start.UtcDateTime, tool.StartTimeUtc);
+        Assert.True(root.StartTimeUtc <= tool.StartTimeUtc);
+        Assert.True(root.StartTimeUtc + root.Duration >= tool.StartTimeUtc + tool.Duration);
+        Assert.True(run.StartTimeUtc <= tool.StartTimeUtc);
+        Assert.True(run.StartTimeUtc + run.Duration >= tool.StartTimeUtc + tool.Duration);
     }
 
     [Fact]

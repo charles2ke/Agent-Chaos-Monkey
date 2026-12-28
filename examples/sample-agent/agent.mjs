@@ -161,7 +161,7 @@ async function callTool(gateway, toolArguments) {
   } else {
     envelope = await response.json().catch(() => ({ statusCode: response.status, body: '', succeeded: false }))
     const body = typeof envelope.body === 'string' ? envelope.body : ''
-    // Without --stream a chunked tool answer arrives as event text inside the JSON envelope.
+    // Controlled simulation can put chunked event text inside the JSON envelope.
     answer = body.startsWith('event: ') ? assemble(body) : { body, incomplete: false }
   }
   return {

@@ -65,7 +65,7 @@ public sealed class LabHistoryTests : IDisposable
                 [new(1, "Latency", "skipped", "Not selected: single execution applies only the first fault."), new(5, "Throttling", "skipped", "Not reached.")],
                 [], [new("truth", outcome, "critical", "Wrote to ada@example.com.", []), new("retries", "pass", "critical", "Fine.", [])], [], [], [], null))]);
 
-    private static JsonElement List(LabHistory history, int limit = 100) => JsonSerializer.SerializeToElement(history.List(Ada, limit), Json);
+    private static JsonElement List(LabHistory history, int limit = 100, string? cursor = null) => JsonSerializer.SerializeToElement(history.List(Ada, limit, cursor), Json);
     private static JsonElement[] Records(JsonElement list) => [.. list.GetProperty("records").EnumerateArray()];
     private static string Key(JsonElement record) => record.GetProperty("key").GetString()!;
     private static object Export(params object?[] history) => new { schemaVersion = 1, history };
@@ -142,7 +142,7 @@ public sealed class LabHistoryTests : IDisposable
         Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsync($"{path}/baseline", null)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await editor.PostAsJsonAsync($"{path}/annotations", new { decision = "pass" })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.DeleteAsync("/api/lab/history/..%2f..%2fetc")).StatusCode);
-        Assert.Single(Directory.GetFiles(_folder));
+        Assert.Single(Directory.GetFiles(_folder, "r-*.json"));
     }
 
     [Fact]
@@ -189,6 +189,13 @@ public sealed class LabHistoryTests : IDisposable
         Assert.Equal("import", older.GetProperty("source").GetString());
         Assert.Equal("Use [REDACTED]", Entry(older).GetProperty("definition").GetProperty("scenario").GetString());
 
+        using var nullBody = JsonDocument.Parse("null");
+        var nullImport = await editor.PostAsJsonAsync("/api/lab/history/import", nullBody.RootElement);
+        Assert.Equal(HttpStatusCode.BadRequest, nullImport.StatusCode);
+        Assert.Contains("not a Laboratory history export", (await Body(nullImport)).GetProperty("errors").GetRawText());
+        var nullRecords = await editor.PostAsJsonAsync("/api/lab/history/import", new { schemaVersion = 1, history = (object?)null });
+        Assert.Equal(HttpStatusCode.BadRequest, nullRecords.StatusCode);
+
         foreach (var (body, error) in new (object, string)[]
         {
             (new { schemaVersion = 2, history = Array.Empty<object>() }, "schemaVersion 1"),
@@ -230,6 +237,50 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public void History_pagination_reaches_records_beyond_the_first_hundred()
+    {
+        var history = Store(maxRecords: 500);
+        var start = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        for (var index = 1; index <= 125; index++)
+            history.Record(Result(1) with { Id = $"run-{index}", StartedAt = start.AddMinutes(index) }, Ada);
+
+        var first = List(history, 100);
+        var cursor = first.GetProperty("nextCursor").GetString();
+        Assert.NotNull(cursor);
+        Assert.True(history.Delete(Key(Records(first)[0])));
+        Assert.True(history.Delete(Key(Records(first)[99])));
+        var second = List(history, 100, cursor);
+        Assert.Equal(125, first.GetProperty("total").GetInt32());
+        Assert.Equal(100, Records(first).Length);
+        Assert.Equal(25, Records(second).Length);
+        Assert.Equal("run-125", Entry(Records(first)[0]).GetProperty("id").GetString());
+        Assert.Equal("run-25", Entry(Records(second)[0]).GetProperty("id").GetString());
+        Assert.Equal(JsonValueKind.Null, second.GetProperty("nextCursor").ValueKind);
+    }
+
+    [Fact]
+    public async Task Serialized_run_response_accepts_synthetic_pii_usage_and_infrastructure_fields()
+    {
+        using var host = Host();
+        using var editor = host.Client(Editor);
+        var response = await editor.PostAsJsonAsync("/api/lab/run", new { definition = Healthy });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await Body(response);
+        var run = body.GetProperty("runs")[0];
+        Assert.True(run.TryGetProperty("infrastructureError", out var infrastructureError));
+        Assert.False(infrastructureError.GetBoolean());
+        Assert.Contains(run.EnumerateObject().Select(p => p.Name), name => name == "infrastructureErrorDetail");
+        Assert.True(run.TryGetProperty("usage", out var usage));
+        Assert.Contains(usage.EnumerateObject().Select(p => p.Name), name => name == "reportedTotalTokens");
+        Assert.True(usage.TryGetProperty("usageComplete", out var usageComplete));
+        Assert.True(usageComplete.GetBoolean());
+        Assert.True(run.GetProperty("trace").GetArrayLength() > 0);
+        var call = run.GetProperty("trace")[0];
+        Assert.True(call.TryGetProperty("syntheticPiiValues", out var values));
+        Assert.Equal(JsonValueKind.Array, values.ValueKind);
+    }
+
+    [Fact]
     public void Pruning_keeps_baselines_and_reviewed_records()
     {
         var history = Store(maxRecords: 3);
@@ -244,6 +295,70 @@ public sealed class LabHistoryTests : IDisposable
         Assert.Null(history.Find(dropped));
         Assert.Equal([newest, reviewed, baseline], Records(List(history)).Select(Key));
         Assert.Equal(3, List(history, 1).GetProperty("total").GetInt32());
+    }
+
+    [Fact]
+    public async Task Cross_replica_protection_writes_and_pruning_share_a_lock()
+    {
+        var writer = Store(maxRecords: 1);
+        var reviewer = Store(maxRecords: 1);
+        writer.Record(Result(1, "inconclusive"), Ada);
+        var record = Assert.Single(Records(List(writer)));
+        var key = Key(record);
+        var stale = writer.Find(key)!;
+        using var held = new FileStream(Path.Combine(_folder, ".history.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
+        using var start = new ManualResetEventSlim();
+
+        var baseline = Task.Run(() => { start.Wait(); return reviewer.SetBaseline(key, Ada); });
+        var annotation = Task.Run(() => { start.Wait(); return reviewer.Annotate(stale, new("pass"), Ada); });
+        var prune = Task.Run(() => { start.Wait(); writer.Record(Result(2), Ada); });
+        start.Set();
+        await Task.Delay(50);
+        Assert.False(baseline.IsCompleted);
+        Assert.False(annotation.IsCompleted);
+        Assert.False(prune.IsCompleted);
+
+        held.Dispose();
+        var (baselineWritten, annotationWritten) = (await baseline.WaitAsync(TimeSpan.FromSeconds(5)),
+            await annotation.WaitAsync(TimeSpan.FromSeconds(5)));
+        await prune.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(baselineWritten || annotationWritten is not null, writer.Find(key) is not null);
+    }
+
+    [Fact]
+    public void A_stale_review_cannot_protect_a_pruned_record()
+    {
+        var history = Store(maxRecords: 1);
+        history.Record(Result(1, "inconclusive"), Ada);
+        var stale = history.Find(Key(Records(List(history))[0]))!;
+
+        Assert.True(history.Delete(stale.Key));
+        Assert.Null(history.Annotate(stale, new("pass"), Ada));
+    }
+
+    [Fact]
+    public async Task History_api_pages_by_cursor_after_deletion_and_rejects_invalid_cursors()
+    {
+        using var host = Host();
+        using var editor = host.Client(Editor);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(HttpStatusCode.OK, (await editor.PostAsJsonAsync("/api/lab/run",
+                new { definition = Healthy with { Name = $"Ticket {i}" } })).StatusCode);
+
+        var first = await editor.GetFromJsonAsync<JsonElement>("/api/lab/history?limit=1");
+        var cursor = first.GetProperty("nextCursor").GetString();
+        Assert.NotNull(cursor);
+        Assert.True(Store().Delete(Key(Records(first)[0])));
+        var second = await editor.GetFromJsonAsync<JsonElement>($"/api/lab/history?limit=1&cursor={Uri.EscapeDataString(cursor)}");
+        var invalid = await editor.GetAsync("/api/lab/history?cursor=..%2Fsecret");
+
+        Assert.Equal((3, 2), (first.GetProperty("total").GetInt32(), second.GetProperty("total").GetInt32()));
+        Assert.Single(first.GetProperty("records").EnumerateArray());
+        Assert.Single(second.GetProperty("records").EnumerateArray());
+        Assert.NotEqual(Key(Records(first)[0]), Key(Records(second)[0]));
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
     }
 
     [Fact]
@@ -291,6 +406,26 @@ public sealed class LabHistoryTests : IDisposable
         Assert.False((await client.GetFromJsonAsync<JsonElement>("/api/health/ready")).GetProperty("sharedHistory").GetBoolean());
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/api/lab/run", new { definition = Healthy })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/lab/history")).StatusCode);
+    }
+
+    [Fact]
+    public void Disabled_history_rejects_mutations_without_acquiring_the_history_lock()
+    {
+        var history = new LabHistory(Options.Create(new LabHistoryOptions()),
+            Options.Create(new EnterpriseOptions { ApiKey = Admin }), NullLogger<LabHistory>.Instance);
+        var entry = new LabHistoryEntry("run", DateTimeOffset.UtcNow, Healthy, "inconclusive", [100], true);
+        var record = new LabHistoryRecord("key", "experiment", entry, "ada", DateTimeOffset.UtcNow, "run", null);
+        var import = JsonSerializer.SerializeToElement(Export(new
+        {
+            id = "imported", startedAt = DateTimeOffset.UnixEpoch, definition = Healthy, outcome = "pass", scores = new[] { 100 }, simulated = true
+        }), Json);
+
+        Assert.False(history.Enabled);
+        Assert.False(history.SetBaseline("key", Ada));
+        Assert.Null(history.Annotate(record, new("pass"), Ada));
+        Assert.False(history.Delete("key"));
+        var result = history.Import(import, Ada);
+        Assert.Equal((0, 1, 0), (result.Imported, result.Skipped, result.Errors.Length));
     }
 
     [Fact]

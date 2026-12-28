@@ -56,6 +56,8 @@ public class LabTests
         Assert.True(Assert.Single(run.Trace).Succeeded);
         Assert.Equal(0, run.RetryCount);
         Assert.All(run.Assertions, a => Assert.Equal("pass", a.Outcome));
+        Assert.False(run.InfrastructureError);
+        Assert.Null(run.InfrastructureErrorDetail);
     }
 
     [Fact]
@@ -850,10 +852,13 @@ public class LabTests
         var options = DirectLineGateway();
         var definition = Definition with { Transport = "directline", AgentEndpoint = options.AgentEndpoints[0] };
 
-        var run = Assert.Single((await Services(DirectLineChannel(null), options).Runner.RunAsync(new(definition), default)).Runs);
+        var result = await Services(DirectLineChannel(null), options).Runner.RunAsync(new(definition), default);
+        var run = Assert.Single(result.Runs);
 
         Assert.Equal("inconclusive", run.Outcome);
         Assert.Empty(run.AgentResponse);
+        Assert.True(run.InfrastructureError);
+        Assert.Contains("timeout", run.InfrastructureErrorDetail);
         Assert.Contains(run.Findings, f => f.Title == "Incomplete run" && f.Detail.Contains("timeout"));
     }
 

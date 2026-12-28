@@ -39,7 +39,8 @@ public static class LabTelemetry
         {
             var definition = result.Definition;
             var runs = Schedule(result);
-            Emit("chaos.experiment", default, result.StartedAt, runs.Select(r => r.End).Append(result.StartedAt).Max(), result.Outcome,
+            Emit("chaos.experiment", default, runs.Select(r => r.Start).Append(result.StartedAt).Min(),
+                runs.Select(r => r.End).Append(result.StartedAt).Max(), result.Outcome,
             [
                 ("chaos.result.id", result.Id),
                 ("chaos.experiment.name", definition.Name),

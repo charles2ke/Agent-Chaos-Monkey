@@ -877,7 +877,8 @@ public class AgentProtocolTests
         for (var round = 0; round < 8; round++) agent.Reply(ChatToolCall($"call_{round}"));
         var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
 
-        var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
+        var result = await Runner(agent, options).RunAsync(new(Definition()), default);
+        var run = Assert.Single(result.Runs);
 
         Assert.Equal(8, run.Trace.Length);
         Assert.Equal("inconclusive", run.Outcome);
@@ -985,6 +986,8 @@ public class AgentProtocolTests
         var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
 
         Assert.Equal("inconclusive", run.Outcome);
+        Assert.True(run.InfrastructureError);
+        Assert.Contains("HTTP 500", run.InfrastructureErrorDetail);
         Assert.Contains(run.Findings, f => f.Title == "Incomplete run" && f.Detail == "The agent under test returned HTTP 500. Partial evidence only.");
     }
 

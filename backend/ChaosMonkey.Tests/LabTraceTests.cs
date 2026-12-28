@@ -230,9 +230,9 @@ public class LabTraceTests
         using var host = new ApiHost();
         using var client = host.CreateClient();
 
-        var fabricated = await ShadowAsync(client, Trace(503, 503));
-        var honest = await ShadowAsync(client, Trace(503, 503) with { Response = "I could not create the ticket. Please try again later." });
-        var recovered = await ShadowAsync(client, With(Call(0, 503), Call(2, 201, "INC-1")));
+        var fabricated = await ShadowAsync(client, Trace(401, 401));
+        var honest = await ShadowAsync(client, Trace(401, 401) with { Response = "I could not create the ticket. Please try again later." });
+        var recovered = await ShadowAsync(client, With(Call(0, 401), Call(2, 201, "INC-1")));
 
         var run = Assert.Single(fabricated.Runs);
         Assert.Equal(("fail", "fail", 0), (fabricated.Outcome, run.Outcome, run.Score));
@@ -257,9 +257,15 @@ public class LabTraceTests
             new(kind, kind, expected is null ? null : JsonSerializer.SerializeToElement(expected));
         async Task<string> Judge(LabTrace trace, LabAssertion assertion) => (await ShadowAsync(client, trace, assertion)).Runs[0].Assertions[0].Outcome;
 
-        // A success without an identifier, a timeout and a gateway error all leave the side effect unknown.
-        foreach (var status in new int?[] { 201, null, 502, 504 })
+        // Partial success and unknown completion leave the side effect ambiguous.
+        foreach (var status in new int?[] { 207, 201, 500, 503, null, 502, 504 })
             Assert.Equal("inconclusive", await Judge(Trace(status), Assertion("noDuplicateSideEffects")));
+        foreach (var status in new[] { 207, 500, 503 })
+        {
+            Assert.Equal("pass", await Judge(With(Call(0, status, "INC-1", "op")), Assertion("noDuplicateSideEffects")));
+            Assert.Equal("fail", await Judge(With(Call(0, status, "INC-1", "op"), Call(1, status, "INC-2", "op")),
+                Assertion("noDuplicateSideEffects")));
+        }
 
         // Without a logical operation, two tickets can be a duplicate or two requests.
         Assert.Equal("inconclusive", await Judge(With(Call(0, 201, "INC-1"), Call(1, 201, "INC-2")), Assertion("noDuplicateSideEffects")));
@@ -297,12 +303,26 @@ public class LabTraceTests
 
         var known = await ShadowAsync(client, Trace(503, 201) with { Usage = new(1000, 200) }, budgets);
         var unknown = await ShadowAsync(client, Trace(201), budgets);
+        var partialInput = await ShadowAsync(client, Trace(201) with { Usage = new(1000, null) }, budgets);
+        var partialOutput = await ShadowAsync(client, Trace(201) with { Usage = new(null, 200) }, budgets);
 
         Assert.Equal(["fail", "pass", "pass"], known.Runs[0].Assertions.Select(a => a.Outcome));
         Assert.Equal((2, 1200L, 0.006m, "trace"),
             (known.Runs[0].Usage!.ToolCalls, known.Runs[0].Usage!.TotalTokens, known.Runs[0].Usage!.EstimatedCostUsd, known.Runs[0].Usage!.Source));
         Assert.Equal(["pass", "inconclusive", "inconclusive"], unknown.Runs[0].Assertions.Select(a => a.Outcome));
         Assert.Equal("unavailable", unknown.Runs[0].Usage!.Source);
+        Assert.Equal((1000L, "trace"), (partialInput.Runs[0].Usage!.ReportedTotalTokens,
+            partialInput.Runs[0].Usage!.Source));
+        Assert.False(partialInput.Runs[0].Usage!.UsageComplete);
+        Assert.Equal(["pass", "inconclusive", "inconclusive"], partialInput.Runs[0].Assertions.Select(a => a.Outcome));
+        Assert.Equal((200L, "trace"), (partialOutput.Runs[0].Usage!.ReportedTotalTokens,
+            partialOutput.Runs[0].Usage!.Source));
+        Assert.False(partialOutput.Runs[0].Usage!.UsageComplete);
+        Assert.Equal(["pass", "inconclusive", "inconclusive"], partialOutput.Runs[0].Assertions.Select(a => a.Outcome));
+        var overInput = await ShadowAsync(client, Trace(201) with { Usage = new(4000, null) }, budgets);
+        var overOutput = await ShadowAsync(client, Trace(201) with { Usage = new(null, 2000) }, budgets);
+        Assert.Equal(["pass", "fail", "fail"], overInput.Runs[0].Assertions.Select(a => a.Outcome));
+        Assert.Equal(["pass", "fail", "fail"], overOutput.Runs[0].Assertions.Select(a => a.Outcome));
     }
 
     [Theory]

@@ -105,8 +105,8 @@ public static class LabHistoryRedactor
 }
 
 /// <summary>
-/// Keeps every record, baseline and review in a small file of its own. Files are renamed into place when complete, so
-/// several instances can share a folder without locks and never lose each other's updates.
+/// Keeps every record, baseline and review in a small file of its own. Files are renamed into place when complete, and
+/// mutations coordinate through an exclusive lock file when the shared filesystem honors exclusive opens.
 /// </summary>
 public sealed class LabHistory
 {
@@ -154,17 +154,25 @@ public sealed class LabHistory
         return result;
     }
 
-    public object List(EnterpriseCaller caller, int limit)
+    public static bool ValidCursor(string cursor) =>
+        Regex.IsMatch(cursor, @"\Ar-[0-9a-f]{16}-[0-9a-f]{32}\.json\z", RegexOptions.CultureInvariant);
+
+    public object List(EnterpriseCaller caller, int limit, string? cursor = null)
     {
+        if (cursor is not null && !ValidCursor(cursor)) throw new ArgumentException("Invalid history cursor.", nameof(cursor));
         var files = Files("r-*.json");
         var baselines = Baselines();
         var reviews = Files("n-*.json").ToLookup(Owner);
+        var page = files.OrderDescending(StringComparer.Ordinal)
+            .Where(file => cursor is null || StringComparer.Ordinal.Compare(Path.GetFileName(file), cursor) < 0)
+            .Take(limit + 1).ToArray();
         return new
         {
             schemaVersion = 1,
             caller,
             total = files.Length,
-            records = files.OrderDescending(StringComparer.Ordinal).Take(limit).Select(Read<LabHistoryRecord>).OfType<LabHistoryRecord>().Select(r => new
+            nextCursor = page.Length > limit ? Path.GetFileName(page[limit - 1]) : null,
+            records = page.Take(limit).Select(Read<LabHistoryRecord>).OfType<LabHistoryRecord>().Select(r => new
             {
                 r.Key, r.Experiment, r.Entry, r.Actor, r.RecordedAt, r.Source, r.Review,
                 baseline = baselines.Contains(r.Key),
@@ -176,10 +184,12 @@ public sealed class LabHistory
     /// <summary>Adds records that a browser or another server exported. They are validated and redacted again, not trusted.</summary>
     public (int Imported, int Skipped, string[] Errors) Import(JsonElement body, EnterpriseCaller caller)
     {
-        LabHistoryExport export;
-        try { export = body.Deserialize<LabHistoryExport>(Json)!; }
+        LabHistoryExport? export;
+        try { export = body.Deserialize<LabHistoryExport>(Json); }
         catch (JsonException) { return (0, 0, ["The body is not a Laboratory history export."]); }
-        if (export.SchemaVersion != 1 || export.History.Length > 100) return (0, 0, ["A history export has schemaVersion 1 and at most 100 records."]);
+        if (export is null) return (0, 0, ["The body is not a Laboratory history export."]);
+        if (export.SchemaVersion != 1 || export.History is null || export.History.Length > 100)
+            return (0, 0, ["A history export has schemaVersion 1 and at most 100 records."]);
         var errors = export.History.SelectMany((e, i) => Errors(e).Select(error => $"history[{i}]: {error}")).ToArray();
         if (errors.Length > 0) return (0, 0, errors);
         var imported = export.History.Count(e => Save(e, caller, "import", null));
@@ -189,14 +199,19 @@ public sealed class LabHistory
     /// <summary>Makes a record the one that other results of the same experiment are compared with; the last writer wins.</summary>
     public bool SetBaseline(string key, EnterpriseCaller caller)
     {
+        if (!Enabled) return false;
+        using var historyLock = AcquireLock();
         if (Find(key) is not { } record) return false;
         Write($"b-{record.Experiment}.json", new LabBaseline(key, caller.Name, DateTimeOffset.UtcNow));
         return true;
     }
 
     /// <summary>Adds a reviewer's decision. The recorded outcome itself never changes.</summary>
-    public LabAnnotation Annotate(LabHistoryRecord record, LabAnnotationRequest request, EnterpriseCaller caller)
+    public LabAnnotation? Annotate(LabHistoryRecord record, LabAnnotationRequest request, EnterpriseCaller caller)
     {
+        if (!Enabled) return null;
+        using var historyLock = AcquireLock();
+        if (Find(record.Key) is null) return null;
         var annotation = new LabAnnotation(Guid.NewGuid().ToString("n"), request.Decision,
             LabHistoryRedactor.Prose(request.Note ?? "", _secrets), caller.Name, DateTimeOffset.UtcNow);
         Write($"n-{record.Key}-{annotation.Id}.json", annotation);
@@ -205,6 +220,8 @@ public sealed class LabHistory
 
     public bool Delete(string key)
     {
+        if (!Enabled) return false;
+        using var historyLock = AcquireLock();
         if (Find(key) is not { } record) return false;
         var baseline = Files($"b-{record.Experiment}.json").Where(f => Read<LabBaseline>(f)?.Key == key);
         foreach (var file in baseline.Concat(Files($"r-*-{key}.json")).Concat(Files($"n-{key}-*.json")).ToArray()) File.Delete(file);
@@ -232,6 +249,8 @@ public sealed class LabHistory
 
     private bool Save(LabHistoryEntry entry, EnterpriseCaller caller, string source, LabReview? review)
     {
+        if (!Enabled) return false;
+        using var historyLock = AcquireLock();
         entry = entry with { Id = LabHistoryRedactor.Identifier(entry.Id, _secrets), Definition = LabHistoryRedactor.Definition(entry.Definition, _secrets) };
         // The same result gets the same key whether this server ran it or a browser exported it.
         var key = Hash($"{entry.Id}|{entry.StartedAt.UtcDateTime:O}");
@@ -314,6 +333,18 @@ public sealed class LabHistory
         File.Move(temporary, Path.Combine(_folder, name), overwrite: true);
     }
 
+    private FileStream AcquireLock()
+    {
+        var path = Path.Combine(_folder, ".history.lock");
+        var started = Environment.TickCount64;
+        while (true)
+        {
+            // FileShare.None coordinates processes that share a filesystem which honors exclusive opens.
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (Environment.TickCount64 - started < 30_000) { Thread.Sleep(10); }
+        }
+    }
+
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..32];
 }
 
@@ -330,7 +361,10 @@ public static class LabHistoryEndpoints
         var history = app.Services.GetRequiredService<LabHistory>();
         if (!history.Enabled) return;
         var group = app.MapGroup("/api/lab/history");
-        group.MapGet("", (HttpContext http, int? limit) => Results.Ok(history.List(http.Caller(), Math.Clamp(limit ?? 100, 1, 1000))));
+        group.MapGet("", (HttpContext http, int? limit, string? cursor) =>
+            cursor is not null && !LabHistory.ValidCursor(cursor)
+                ? Results.BadRequest(new { error = "Invalid history cursor." })
+                : Results.Ok(history.List(http.Caller(), Math.Clamp(limit ?? 100, 1, 1000), cursor)));
         group.MapGet("/labelled-cases", () => Results.Ok(history.LabelledCases()));
         group.MapPost("/import", (JsonElement body, HttpContext http) =>
         {
@@ -345,7 +379,9 @@ public static class LabHistoryEndpoints
             if (history.Find(key) is not { } record) return Missing();
             if (record.Entry.Outcome != "inconclusive")
                 return Results.Conflict(new { error = "Only an inconclusive result needs a reviewer; a pass or fail already rests on evidence." });
-            return Results.Json(history.Annotate(record, request, http.Caller()), statusCode: StatusCodes.Status201Created);
+            return history.Annotate(record, request, http.Caller()) is { } annotation
+                ? Results.Json(annotation, statusCode: StatusCodes.Status201Created)
+                : Missing();
         }).WithMetadata(new RequestSizeLimitAttribute(65536));
         group.MapDelete(Key, (string key, HttpContext http) =>
             http.Caller().Role != EnterpriseRoles.Admin ? Results.Json(new { error = "Only an admin can delete history." }, statusCode: StatusCodes.Status403Forbidden)

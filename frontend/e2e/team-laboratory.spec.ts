@@ -29,8 +29,8 @@ const teamRecords = () => [
 ].map(item => item.key === hex(5) ? { ...item, review } : item)
 
 /** A server with the shared history of the contract, kept in memory. */
-async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], protectedServer = true } = {}) {
-  const server = { records, requests: [] as Request[], imported: null as unknown }
+async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], protectedServer = true, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false } = {}) {
+  const server = { records, requests: [] as Request[], imported: null as unknown, historyPages: 0 }
   await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: protectedServer, sharedHistory: true } }))
   await page.route(/\/api\/(lab|chaos-modes|evaluator)/, route => {
     const request = route.request()
@@ -52,7 +52,19 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
     if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: undecided, baselineOutcome: 'fail' }] } })
     if (path.endsWith('/history/import')) { server.imported = request.postDataJSON(); return route.fulfill({ json: { imported: 1, skipped: 0 } }) }
     if (request.method() === 'DELETE' && target) { server.records = server.records.filter(item => item !== target); return route.fulfill({ status: 204 }) }
-    if (path.endsWith('/lab/history')) return route.fulfill({ json: { schemaVersion: 1, caller: { name: 'dana', role }, total: server.records.length, records: server.records } })
+    if (path.endsWith('/lab/history')) {
+      const url = new URL(request.url())
+      const limit = Number(url.searchParams.get('limit') ?? 100)
+      const cursor = url.searchParams.get('cursor')
+      const cursorFor = (item: object) => `r-0000000000000000-${(item as TeamRecord).key}.json`
+      const ordered = [...server.records].sort((a, b) => cursorFor(b).localeCompare(cursorFor(a)))
+      const matches = ordered.filter(item => cursor === null || cursorFor(item) < cursor)
+      const selected = matches.slice(0, limit)
+      const nextCursor = malformedCursor ? '../secret' : repeatCursor && cursor !== null ? cursor : matches.length > limit ? cursorFor(selected[selected.length - 1]) : null
+      const total = server.records.length
+      if (deleteAfterFirstPage && server.historyPages++ === 0) server.records = server.records.filter(item => item !== selected[0])
+      return route.fulfill({ json: { schemaVersion: 1, caller: { name: 'dana', role }, total, records: selected, nextCursor } })
+    }
     return route.fulfill({ json: [] })
   })
   return server
@@ -93,6 +105,52 @@ test('the team access key is sent as a header and stays in memory', async ({ pag
   await page.reload()
   await goToTab(page, 'Laboratory')
   await expect(page.getByLabel('Team access key (memory only)')).toHaveValue('')
+})
+
+test('team history pagination loads more than 100 records safely', async ({ page }) => {
+  const records = Array.from({ length: 205 }, (_, index) => record(index + 1, [100]))
+  const server = await mockServer(page, { records })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Signed in as dana \(admin\)/)).toBeVisible()
+  await expect(team(page).getByText(/Showing 205 of 205 records, newest first/)).toBeVisible()
+  const cursors = server.requests
+    .map(request => new URL(request.url()).searchParams.get('cursor'))
+    .filter((cursor): cursor is string => cursor !== null)
+  expect(cursors).toHaveLength(2)
+  expect(cursors[0]).not.toBe(cursors[1])
+})
+
+test('pagination reaches older records after deletion and a fully invalid page', async ({ page }) => {
+  const records = Array.from({ length: 205 }, (_, index) =>
+    index >= 105 ? { ...record(index + 1, [100]), surprise: true } :
+      index === 0 ? record(1, [100], { review }, undecided, 'inconclusive') :
+        record(index + 1, [100], index === 1 ? { baseline: true } : {}))
+  const server = await mockServer(page, { records, deleteAfterFirstPage: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 105 of 204 records/)).toBeVisible()
+  await expect(team(page).getByText(/^100 records cannot be shown/)).toBeVisible()
+  await expect(queue(page).getByRole('heading', { name: 'Ticket wording' })).toBeVisible()
+  await expect(team(page).getByText('±0 against the baseline').first()).toBeVisible()
+  expect(server.requests.filter(request => new URL(request.url()).searchParams.has('cursor'))).toHaveLength(2)
+})
+
+test('pagination rejects a malformed cursor', async ({ page }) => {
+  const server = await mockServer(page, { malformedCursor: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByRole('alert')).toContainText('Invalid history cursor')
+  expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(1)
+})
+
+test('pagination rejects a non-advancing cursor', async ({ page }) => {
+  const records = Array.from({ length: 205 }, (_, index) => record(index + 1, [100]))
+  const server = await mockServer(page, { records, repeatCursor: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByRole('alert')).toContainText('History cursor did not advance')
+  expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(2)
 })
 
 test('team history compares runs with their baseline and offers actions by role', async ({ page }) => {

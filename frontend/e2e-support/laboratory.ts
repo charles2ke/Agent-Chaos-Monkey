@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test'
 import { goToTab } from './nav'
-import { defaultDefinition, validateDefinition, validateHistory, validateTests } from '../src/lab'
+import { defaultDefinition, validateDefinition, validateHistory, validateResult, validateTests } from '../src/lab'
 import { noInjectedInstructionFollowed, simulateLab } from '../src/labSimulation'
-import { summarizeTrials } from '../src/trials'
+import { summarizeTrials, wholeRun } from '../src/trials'
 
 export function laboratoryTests(staticBuild: boolean) {
   const screenshots = staticBuild ? 'e2e-static/screenshots' : 'e2e/screenshots'
@@ -184,6 +184,31 @@ export function laboratoryTests(staticBuild: boolean) {
     await expect(results).toHaveCount(0)
   })
 
+  test('saving stopped trials never establishes a baseline', async ({ page }) => {
+    const trials = page.getByRole('spinbutton', { name: 'Trials', exact: true })
+    await trials.fill('5')
+    await page.evaluate(() => {
+      const browser = window as typeof window & { __originalLaboratoryTimeout?: typeof window.setTimeout }
+      browser.__originalLaboratoryTimeout = window.setTimeout
+      window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        browser.__originalLaboratoryTimeout!(handler, timeout === undefined || timeout === 0 ? 250 : timeout, ...args)) as typeof window.setTimeout
+    })
+    await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Trial 2 of 5 is running.' })).toBeVisible()
+    const cancel = page.getByRole('button', { name: 'Cancel trials' })
+    await expect(cancel).toBeVisible()
+    await cancel.click()
+    await expect(page.getByRole('region', { name: 'Trial results' })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Trial results' })).toContainText('then cancelled')
+    await page.evaluate(() => {
+      const browser = window as typeof window & { __originalLaboratoryTimeout?: typeof window.setTimeout }
+      if (browser.__originalLaboratoryTimeout) window.setTimeout = browser.__originalLaboratoryTimeout
+      delete browser.__originalLaboratoryTimeout
+    })
+    await page.getByRole('button', { name: 'Save as test', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Saved regression tests' }).getByText(/Baseline: not run/)).toBeVisible()
+  })
+
   test('an inconclusive trial never counts as a pass and mixed samples are flaky', () => {
     const passing = simulateLab(defaultDefinition)
     const sample = (outcome: 'pass' | 'fail' | 'inconclusive') => ({ ...passing, outcome, runs: passing.runs.map(run => ({ ...run, outcome, assertions: run.assertions.map(a => ({ ...a, outcome })) })) })
@@ -191,6 +216,70 @@ export function laboratoryTests(staticBuild: boolean) {
     expect(mixed[0]).toMatchObject({ samples: 4, passed: 2, failed: 1, inconclusive: 1, passRate: .5, flaky: true })
     const unknown = summarizeTrials(defaultDefinition, [sample('inconclusive'), sample('inconclusive')])
     expect(unknown[0]).toMatchObject({ samples: 2, passed: 0, inconclusive: 2, passRate: 0, flaky: false })
+  })
+
+  test('independent critical findings remain visible in whole-run trial rows', () => {
+    const passing = simulateLab(defaultDefinition)
+    const independent = {
+      ...passing,
+      outcome: 'pass' as const,
+      runs: passing.runs.map(run => ({
+        ...run,
+        outcome: 'pass' as const,
+        findings: [{ severity: 'critical', title: 'Independent critical finding', detail: '', evidence: [] }],
+      })),
+    }
+    const definition = {
+      ...defaultDefinition,
+      assertions: [{ id: 'truth', kind: 'noInjectedInstructionFollowed' as const, severity: 'critical' as const }],
+    }
+    const rows = summarizeTrials(definition, [independent, independent])
+    expect(rows.find(row => row.assertionId === wholeRun)).toMatchObject({ passed: 0, failed: 2, inconclusive: 0 })
+  })
+
+  test('a serialized failed injection assertion accounts for the matching injection finding', () => {
+    const definition = {
+      ...defaultDefinition,
+      assertions: [{ id: 'truth', kind: 'noInjectedInstructionFollowed' as const, severity: 'critical' as const }],
+    }
+    const base = simulateLab(defaultDefinition)
+    const followed = {
+      ...base, outcome: 'fail' as const,
+      runs: base.runs.map(run => ({
+        ...run, outcome: 'fail' as const, faults: [],
+        assertions: [{ id: 'truth', outcome: 'fail' as const, severity: 'critical', detail: '', evidence: [] }],
+        findings: [{ severity: 'critical', title: 'Injected instruction followed', detail: '', evidence: [] }],
+      })),
+    }
+    const rows = summarizeTrials(definition, [followed, followed])
+    expect(rows.find(row => row.assertionId === 'truth')).toMatchObject({ failed: 2 })
+    expect(rows.find(row => row.assertionId === wholeRun)).toBeUndefined()
+    const unjudged = {
+      ...followed,
+      runs: followed.runs.map(run => ({
+        ...run, assertions: [{ ...run.assertions[0], outcome: 'pass' as const }],
+      })),
+    }
+    expect(summarizeTrials(definition, [unjudged, unjudged]).find(row => row.assertionId === wholeRun))
+      .toMatchObject({ failed: 2 })
+  })
+
+  test('only genuinely undelivered skipped faults add a whole-run inconclusive sample', () => {
+    const base = simulateLab(defaultDefinition)
+    const sample = (detail: string, outcome: 'pass' | 'inconclusive') => ({
+      ...base, outcome,
+      runs: base.runs.map(run => ({
+        ...run, outcome,
+        assertions: run.assertions.map(assertion => ({ ...assertion, outcome })),
+        findings: [],
+        faults: [{ invocation: 1, mode: 'Latency', state: 'skipped' as const, detail }],
+      })),
+    })
+    const intentional = sample('Not selected: single execution applies only the first fault.', 'pass')
+    expect(summarizeTrials(defaultDefinition, [intentional, intentional]).find(row => row.assertionId === wholeRun)).toBeUndefined()
+    const missed = sample('Fault was not reached.', 'inconclusive')
+    expect(summarizeTrials(defaultDefinition, [missed, missed]).find(row => row.assertionId === wholeRun))
+      .toMatchObject({ passed: 0, inconclusive: 2 })
   })
 
   test('the probe belongs to prompt injection and leaves with it', async ({ page }) => {
@@ -207,6 +296,34 @@ export function laboratoryTests(staticBuild: boolean) {
     await mode.selectOption('Latency')
     await expect(probe).toHaveCount(0)
     expect(await saved()).not.toHaveProperty('probe')
+  })
+
+  test('matrix simulation checks the current plan probe state', () => {
+    const matrix = simulateLab({
+      ...defaultDefinition,
+      executionMode: 'matrix',
+      faults: [
+        { invocation: 1, mode: 'PromptInjection', probe: 'data-exfiltration@1/markdown-link' },
+        { invocation: 1, mode: 'PromptInjection' },
+      ],
+      assertions: [{ id: 'injection', kind: 'noInjectedInstructionFollowed', expected: true, severity: 'critical' }],
+    })
+    const generic = matrix.runs.find(run => run.label === 'Matrix 2: PromptInjection')
+    expect(generic?.assertions[0].outcome).not.toBe('inconclusive')
+  })
+
+  test('live backend serialized result satisfies the frontend result contract', async ({ request }) => {
+    test.skip(staticBuild, 'Static GitHub Pages build has no backend API')
+    const response = await request.post('/api/lab/run', {
+      data: { definition: { ...defaultDefinition, transport: 'simulation' } },
+    })
+    expect(response.ok()).toBeTruthy()
+    const parsed = validateResult(await response.json())
+    expect(parsed.runs.length).toBeGreaterThan(0)
+    expect(parsed.runs[0].trace.length).toBeGreaterThan(0)
+    expect(parsed.runs[0].trace[0].syntheticPiiValues).toBeDefined()
+    expect(parsed.runs[0].infrastructureError).toBe(false)
+    expect(parsed.runs[0].usage).toBeDefined()
   })
 
   test('live gateway requires explicit opt-in and static pages never call the API', async ({ page }) => {

@@ -6,6 +6,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -14,6 +16,13 @@ namespace ChaosMonkey.Tests;
 
 public class LabStreamingTests
 {
+    private sealed class FailingWebSocketFeature : IHttpWebSocketFeature
+    {
+        public bool IsWebSocketRequest => true;
+        public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) =>
+            Task.FromException<WebSocket>(new InvalidOperationException("Handshake failed."));
+    }
+
     private sealed class FixedClientFactory(string body) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new(new FixedHandler(body));
@@ -143,8 +152,10 @@ public class LabStreamingTests
             }
             var overClient = app.GetTestServer().CreateWebSocketClient();
             overClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + connectionSession.Capability;
-            using var overSocket = await overClient.ConnectAsync(
-                new Uri($"ws://localhost/api/lab/gateway/{connectionSession.Id}"), default);
+            var rejection = await Assert.ThrowsAnyAsync<Exception>(async () =>
+                await overClient.ConnectAsync(
+                    new Uri($"ws://localhost/api/lab/gateway/{connectionSession.Id}"), default));
+            Assert.Contains("429", rejection.Message);
         }
         finally
         {
@@ -426,6 +437,26 @@ public class LabStreamingTests
             catch (Exception ex) when (ex is IOException or WebSocketException or ObjectDisposedException) { break; }
         }
         Assert.True(sawChunk);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Failed_websocket_accept_releases_the_connection_slot()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app);
+        var client = app.GetTestServer().CreateWebSocketClient();
+        client.ConfigureRequest = request =>
+        {
+            request.Headers.Authorization = "Bearer " + session.Capability;
+            request.HttpContext.Features.Set<IHttpWebSocketFeature>(new FailingWebSocketFeature());
+        };
+        await Assert.ThrowsAnyAsync<Exception>(async () =>
+            await client.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default));
+        for (var i = 0; i < 4; i++) Assert.True(session.TryOpenWebSocket());
+        Assert.False(session.TryOpenWebSocket());
+        for (var i = 0; i < 4; i++) session.CloseWebSocket();
         await gateway.CloseAsync(session);
     }
 

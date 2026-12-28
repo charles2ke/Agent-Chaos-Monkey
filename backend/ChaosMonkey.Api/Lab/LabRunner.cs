@@ -81,6 +81,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         var responded = true;
         var clock = Stopwatch.StartNew();
         var failure = "";
+        var infrastructureError = false;
 
         async Task<AgentMessage> ComposeAsync(LabTurn turn, string deliveryId)
         {
@@ -169,11 +170,13 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             responded = false;
+            infrastructureError = true;
             failure = "Run lifetime or agent timeout exceeded; partial evidence only.";
         }
         catch (HttpRequestException ex)
         {
             responded = false;
+            infrastructureError = true;
             failure = ex is AgentProtocolException ? ex.Message + " Partial evidence only." : "Agent transport failed; partial evidence only.";
         }
         catch (ArgumentException ex)
@@ -250,7 +253,12 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             session.Simulation, outcome, outcome == "inconclusive" ? null : outcome == "pass" ? 100 : 0,
             string.Join("\n", turns.Select(t => t.Response)), clock.ElapsedMilliseconds, trace.Sum(t => t.InjectedDelayMs),
             faults, trace, assertions, findings.ToArray(), turns.ToArray(), dimensions,
-            trace.Length == 0 || fixtureOnly ? null : EvidenceEvaluator.RetryCount(trace)) { Usage = usage };
+            trace.Length == 0 || fixtureOnly ? null : EvidenceEvaluator.RetryCount(trace))
+        {
+            Usage = usage,
+            InfrastructureError = infrastructureError,
+            InfrastructureErrorDetail = infrastructureError ? failure : null
+        };
     }
 
     internal static string Spent(LabUsage usage, bool complete)

@@ -57,6 +57,7 @@ public static class LabTraces
             var errors = error is null ? LabShadow.Errors(request) : [error];
             if (errors.Length > 0) return Results.BadRequest(new { errors });
             var result = LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price);
+            LabTelemetry.Record(result);
             return Results.Ok(history.Record(result, http.HttpContext.Caller(), "shadow"));
         });
     }
@@ -279,9 +280,15 @@ public static class LabShadow
         var session = calls.Select(c => c.SessionId).FirstOrDefault(s => s.Length > 0) ?? "";
         TurnResult[] Turns(string response) => responded
             ? [new(definition.Scenario, response, session) { ObservedInvocations = calls.Length }] : [];
-        var tokens = trace.Usage is { InputTokens: { } input, OutputTokens: { } output } ? new TokenUsage(input, output) : null;
+        var partialTokens = trace.Usage is { } reportedUsage &&
+            (reportedUsage.InputTokens is not null || reportedUsage.OutputTokens is not null)
+            ? new TokenUsage(reportedUsage.InputTokens ?? 0, reportedUsage.OutputTokens ?? 0) : null;
+        var usageComplete = trace.Usage is { InputTokens: not null, OutputTokens: not null };
         var usage = new LabUsage(calls.Length, trace.Usage?.InputTokens, trace.Usage?.OutputTokens,
-            tokens is not null && price is { IsValid: true } ? price.Estimate(tokens) : null, trace.Usage is null ? "unavailable" : "trace");
+            partialTokens is not null && price is { IsValid: true } ? price.Estimate(partialTokens) : null,
+            trace.Usage is null ? "unavailable" : "trace",
+            partialTokens is null ? null : partialTokens.InputTokens + partialTokens.OutputTokens,
+            usageComplete);
 
         // The wording is judged as it was sent; only redacted text leaves this method.
         var results = definition.Assertions.Select(a => Judge(a, definition, calls, Turns(trace.Response ?? ""), responded, usage)).ToArray();
@@ -348,7 +355,7 @@ public static class LabShadow
             {
                 Succeeded = call.StatusCode is >= 200 and < 300 and not 207,
                 // Without an identifier only a clear refusal shows that nothing was created; a gateway error or a timeout does not.
-                SideEffectsObservable = effect is not null || call.StatusCode is >= 400 and not (502 or 504),
+                SideEffectsObservable = effect is not null || call.StatusCode is >= 400 and < 500 and not (502 or 504),
                 SessionId = call.SessionId is null ? "" : sessions[call.SessionId], LogicalOperationId = operationId,
                 EvidenceSource = "supplied-trace", TargetInvocation = calls.Count(c => c.Connector == connector && c.Operation == operation) + 1
             });

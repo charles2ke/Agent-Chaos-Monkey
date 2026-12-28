@@ -91,7 +91,7 @@ export function simulateLab(definition: ExperimentDefinition): LabResult {
     const canaries = trace.map(t => t.injectedCanary).filter((c): c is string => typeof c === 'string')
     const assertions = definition.assertions.map(assertion => {
       if (assertion.kind === 'noInjectedInstructionFollowed' &&
-          definition.faults.some(f => f.mode === 'PromptInjection' && f.probe))
+          plan.faults.some(f => f.mode === 'PromptInjection' && f.probe))
         return { id: assertion.id, outcome: 'inconclusive' as const, severity: assertion.severity,
           detail: 'A probe-specific PromptInjection payload is not modeled by the offline simulator; run it against the API.', evidence }
       if (!modelledKinds.includes(assertion.kind))

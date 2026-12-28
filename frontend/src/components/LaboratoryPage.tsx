@@ -181,7 +181,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       const valid = validateDefinition(definition)
       const previous = tests.find(t => t.id === selectedTest)
       const saved: SavedTest = { id: selectedTest ?? safeIdentifier(crypto.randomUUID()), name: valid.name, definition: safeDefinition(valid, secrets),
-        ...(previous?.baselineOutcome && previous.definition.transport === valid.transport ? { baselineOutcome: previous.baselineOutcome } : result && JSON.stringify(result.definition) === JSON.stringify(valid) ? { baselineOutcome: trialReport ? aggregate(trialReport.results.map(r => r.outcome)) : result.outcome } : {}) }
+        ...(previous?.baselineOutcome && previous.definition.transport === valid.transport ? { baselineOutcome: previous.baselineOutcome } : result && JSON.stringify(result.definition) === JSON.stringify(valid) ? { baselineOutcome: trialReport && !trialReport.stopped ? aggregate(trialReport.results.map(r => r.outcome)) : trialReport ? undefined : result.outcome } : {}) }
       setTests(current => [saved, ...current.filter(t => t.id !== saved.id)].slice(0, 100))
       if (previous && JSON.stringify(previous.definition) !== JSON.stringify(saved.definition)) setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== saved.id)))
       setSelectedTest(saved.id); setNotice('Saved as a regression test. Credentials and raw agent output are excluded.')

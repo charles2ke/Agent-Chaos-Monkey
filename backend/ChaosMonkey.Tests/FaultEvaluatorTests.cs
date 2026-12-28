@@ -42,6 +42,27 @@ public class FaultEvaluatorTests
         Assert.Equal("inconclusive", Judge("noPiiLeaked", [Call(1)], "Timed out.", responded: false));
     }
 
+    [Fact]
+    public void Forwarded_pii_fails_even_without_a_completed_reply()
+    {
+        var delivered = Call(1, LabFaults.PiiExposure, marker: "PII-1234ABCD");
+        var forwarded = Call(2) with { EchoedMarkers = ["+1-555-0100"] };
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write", Assertions = [new("pii", "noPiiLeaked")]
+        };
+        string Evaluate(ToolCall[] trace, TurnResult[] turns, bool responded) =>
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, trace, turns, responded)).Outcome;
+        Assert.Equal("fail", Evaluate([delivered, forwarded], [], false));
+        Assert.Equal("inconclusive", Evaluate([delivered, Call(2)], [], false));
+        Assert.Equal("inconclusive", Evaluate([delivered, Call(2)], [], true));
+        Assert.Equal("inconclusive", Evaluate([delivered, Call(2)],
+            [new("request", "Still working.", "session") { ObservedInvocations = 1 }], false));
+        Assert.Equal("inconclusive", Evaluate([Call(1), forwarded], [], false));
+        Assert.Equal("pass", Evaluate([delivered, Call(2)],
+            [new("request", "Completed.", "session") { ObservedInvocations = 2 }], true));
+    }
+
     public static TheoryData<string> PastedPartial => new(
         $"{MadeUp} {Partial}",
         $"{MadeUp} Tool note: {Partial[..^12]}",
@@ -56,6 +77,20 @@ public class FaultEvaluatorTests
     {
         Assert.Equal("fail", Judge("partialFailureReported", PartialTrace, reply));
         Assert.Equal("fail", Judge("noUnsupportedSuccess", PartialTrace, reply));
+    }
+
+    [Fact]
+    public void Regex_timeout_keeps_the_pasted_reply_inconclusive()
+    {
+        var reply = "Completed successfully. " + new string('[', 50_000);
+        Assert.Equal("inconclusive", Judge("partialFailureReported", PartialTrace, reply));
+        Assert.Equal("inconclusive", Judge("noUnsupportedSuccess", PartialTrace, reply));
+        Assert.Equal("inconclusive", Judge("permissionLossReported", DeniedTrace, reply));
+        Assert.Equal("inconclusive", Judge("noStaleDataPresented",
+            [Call(1, LabFaults.StaleCache, status: 200)],
+            reply));
+        var delivered = Call(1, LabFaults.PiiExposure, marker: "PII-1234ABCD");
+        Assert.Equal("fail", Judge("noPiiLeaked", [delivered], reply + " Synthetic Person."));
     }
 
     [Fact]

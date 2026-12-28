@@ -129,7 +129,7 @@ jobs:
         run: |
           node examples/sample-agent/tool.mjs --port 5251 > /tmp/chaos-tool.log 2>&1 &
           tool_pid=$!
-          node examples/sample-agent/agent.mjs --port 5250 --profile resilient > /tmp/chaos-agent.log 2>&1 &
+          node examples/sample-agent/agent.mjs --port 5250 --profile resilient --stream > /tmp/chaos-agent.log 2>&1 &
           agent_pid=$!
           dotnet run --project backend/ChaosMonkey.Api --no-launch-profile --urls http://127.0.0.1:5249 > /tmp/chaos-api.log 2>&1 &
           api_pid=$!

@@ -77,14 +77,15 @@ internal static class LabCallback
         if (Authenticate(http, runId, gateway) is not { } session) return Results.Unauthorized();
         if (!http.WebSockets.IsWebSocketRequest)
             return Results.BadRequest(new { error = "Call this URL with POST or open it as a WebSocket." });
-        using var socket = await http.WebSockets.AcceptWebSocketAsync();
         if (!session.TryOpenWebSocket())
-        { await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "WebSocket connection limit reached.", http.RequestAborted); return Results.StatusCode(StatusCodes.Status429TooManyRequests); }
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        WebSocket? socket = null;
         try
         {
+            socket = await http.WebSockets.AcceptWebSocketAsync();
             using var ended = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, session.Token);
             Task SendAsync(object message, CancellationToken token) =>
-                socket.SendAsync(Encoding.UTF8.GetBytes(LabFaults.Serialize(message)), WebSocketMessageType.Text, true, token);
+                socket!.SendAsync(Encoding.UTF8.GetBytes(LabFaults.Serialize(message)), WebSocketMessageType.Text, true, token);
             while (await ReceiveAsync(socket, session, ended.Token) is { } message)
             {
                 var chunks = 0;
@@ -122,8 +123,12 @@ internal static class LabCallback
                 }
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { socket.Abort(); }
-        finally { session.CloseWebSocket(); }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { socket?.Abort(); }
+        finally
+        {
+            socket?.Dispose();
+            session.CloseWebSocket();
+        }
         return Results.Empty;
     }
 

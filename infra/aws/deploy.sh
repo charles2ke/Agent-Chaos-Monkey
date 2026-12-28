@@ -101,7 +101,19 @@ if [[ -n "$origin_domain" || -n "$origin_certificate" ]]; then
     die "ORIGIN_DOMAIN_NAME and ORIGIN_CERTIFICATE_ARN must be set together for an HTTPS origin."
   fi
 elif [[ "${ALLOW_INSECURE_ORIGIN:-false}" != true ]]; then
-  die "Refusing insecure HTTP CloudFront origin. Set ORIGIN_DOMAIN_NAME and ORIGIN_CERTIFICATE_ARN for HTTPS, or set ALLOW_INSECURE_ORIGIN=true only for an explicit insecure deployment."
+  retained_domain=""
+  retained_certificate=""
+  if [[ "$first_run" != true ]]; then
+    retained_domain="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+      --query "Stacks[0].Parameters[?ParameterKey=='OriginDomainName'].ParameterValue | [0]" --output text)" ||
+      die "Could not read the stack's retained origin configuration."
+    retained_certificate="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+      --query "Stacks[0].Parameters[?ParameterKey=='OriginCertificateArn'].ParameterValue | [0]" --output text)" ||
+      die "Could not read the stack's retained origin configuration."
+  fi
+  if [[ -z "$retained_domain" || "$retained_domain" == None || -z "$retained_certificate" || "$retained_certificate" == None ]]; then
+    die "Refusing insecure HTTP CloudFront origin. Set ORIGIN_DOMAIN_NAME and ORIGIN_CERTIFICATE_ARN for HTTPS, or set ALLOW_INSECURE_ORIGIN=true only for an explicit insecure deployment."
+  fi
 fi
 
 add_parameter OriginDomainName "$origin_domain"

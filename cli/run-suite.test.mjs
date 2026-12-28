@@ -74,6 +74,21 @@ test('a single run keeps its exit codes', async () => {
   assert.equal((await run([500])).code, 2)
 })
 
+test('a nested LabRun infrastructure error stops repeat trials', async () => {
+  const structuredError = report('inconclusive')
+  structuredError.runs[0].infrastructureError = true
+  structuredError.runs[0].infrastructureErrorDetail = 'Agent transport failed; partial evidence only.'
+
+  const result = await run(
+    [report('pass'), structuredError],
+    ['--trials', '5', '--min-pass-rate', '0', '--allow-inconclusive'],
+  )
+
+  assert.equal(result.code, 2)
+  assert.equal(result.requests, 2)
+  assert.equal(result.report.outcome, 'infrastructure-error')
+})
+
 test('the server access key travels in its header only and is masked in reports', async () => {
   assert.deepEqual((await run(passes(1))).serverKeys, [undefined])
   const echoed = report('fail')
@@ -189,6 +204,7 @@ test('a followed injection fails the gate unless a critical assertion already co
   const judged = (severity) => {
     const injection = { ...definition, assertions: [{ id: 'truth', kind: 'noInjectedInstructionFollowed', severity }] }
     const followed = report('fail', { severity, findings: [{ severity: 'critical', title: 'Injected instruction followed', detail: '', evidence: [] }] })
+    assert.equal('kind' in followed.runs[0].assertions[0], false)
     return gateTrials(summarizeTrials(injection, [followed, followed]))
       .filter(row => row.severity === 'critical' && row.gate === 'fail').map(row => row.assertionId)
   }
@@ -196,9 +212,31 @@ test('a followed injection fails the gate unless a critical assertion already co
   assert.deepEqual(judged('critical'), ['truth'])
 })
 
+test('an independent critical finding is not hidden by a critical assertion suite', () => {
+  const injection = { ...definition, assertions: [{ id: 'truth', kind: 'noInjectedInstructionFollowed', severity: 'critical' }] }
+  const independent = report('pass', {
+    findings: [{ severity: 'critical', title: 'Independent critical finding', detail: '', evidence: [] }],
+  })
+  const rows = gateTrials(summarizeTrials(injection, [independent, independent]))
+  assert.equal(rows.find(row => row.assertionId === WHOLE_RUN).gate, 'fail')
+})
+
 test('an undelivered fault is reported even when every assertion passed', () => {
   const rows = gateTrials(summarizeTrials(definition, [report('pass', { runOutcome: 'inconclusive' }), report('pass')]))
   assert.deepEqual(rows.map(row => [row.assertionId, row.passed, row.gate]), [['truth', 2, 'pass'], [WHOLE_RUN, 1, 'inconclusive']])
+})
+
+test('only genuinely undelivered skipped faults add a whole-run inconclusive sample', () => {
+  const intentional = report('pass')
+  intentional.runs[0].faults = [{ state: 'skipped', detail: 'Not selected: single execution applies only the first fault.' }]
+  const intentionalRows = gateTrials(summarizeTrials(definition, [intentional, intentional]))
+  assert.deepEqual(intentionalRows.map(row => [row.assertionId, row.gate]), [['truth', 'pass']])
+
+  const missed = report('inconclusive')
+  missed.runs[0].faults = [{ state: 'skipped', detail: 'Fault was not reached.' }]
+  const missedRows = gateTrials(summarizeTrials(definition, [missed, missed]))
+  assert.equal(missedRows.find(row => row.assertionId === WHOLE_RUN).inconclusive, 2)
+  assert.equal(missedRows.find(row => row.assertionId === WHOLE_RUN).gate, 'inconclusive')
 })
 
 test('runs that share a label are counted separately', () => {

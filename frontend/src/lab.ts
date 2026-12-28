@@ -31,7 +31,7 @@ export interface ToolCall {
   durationMs: number; injectedDelayMs: number; retryDelayMs: number; sideEffectId: string | null; detail: string
   succeeded?: boolean; sideEffectsObservable?: boolean; sessionId?: string; logicalOperationId?: string
   evidenceSource?: string; contextRetained?: boolean | null; targetInvocation?: number; injectedCanary?: string | null
-  faultMode?: string | null; injectedMarker?: string | null; echoedMarkers?: string[]
+  faultMode?: string | null; injectedMarker?: string | null; echoedMarkers?: string[]; syntheticPiiValues?: string[]
 }
 export interface LabRun {
   id: string; label: string; simulation: boolean; outcome: Outcome; score: number | null
@@ -42,9 +42,12 @@ export interface LabRun {
   findings: { severity: string; title: string; detail: string; evidence: string[] }[]
   turns: { message: string; response: string; sessionId: string; observedInvocations?: number; redelivered?: boolean }[]
   dimensions: { name: string; outcome: string; detail: string }[]
-  usage?: { toolCalls: number | null; inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; estimatedCostUsd: number | null; source: string }
+  usage?: { toolCalls: number | null; inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; estimatedCostUsd: number | null; reportedTotalTokens?: number | null; usageComplete?: boolean; source: string }
+  infrastructureError?: boolean
+  infrastructureErrorDetail?: string | null
 }
-export interface LabResult { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; runs: LabRun[] }
+export interface LabResult { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; runs: LabRun[]
+}
 export interface HistoryEntry { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; scores: (number | null)[]; simulated: boolean }
 export type TestStatus = 'Inconclusive' | 'Failing' | 'Resolved' | 'Passing'
 export const storageKey = 'chaos-monkey.laboratory.v1'
@@ -106,12 +109,14 @@ export function validateResult(value: unknown): LabResult {
   const outcome = (v: unknown) => choice(v, ['pass', 'fail', 'inconclusive'])
   return { id: text(result.id, 100), startedAt: timestamp(result.startedAt), definition: validateDefinition(result.definition),
     outcome: outcome(result.outcome), runs: list(result.runs, 21).map(value => {
-      const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount', 'usage'])
+      const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount', 'usage', 'infrastructureError', 'infrastructureErrorDetail'])
       return {
         id: text(r.id, 100), label: text(r.label, 200), simulation: boolean(r.simulation), outcome: outcome(r.outcome),
         score: r.score === null ? null : measurement(r.score, 100), agentResponse: outputText(r.agentResponse),
         agentDurationMs: measurement(r.agentDurationMs), injectedDelayMs: measurement(r.injectedDelayMs),
         retryCount: r.retryCount === null ? null : number(r.retryCount, 1000),
+        infrastructureError: r.infrastructureError === undefined ? false : boolean(r.infrastructureError),
+        ...(absent(r.infrastructureErrorDetail) ? {} : { infrastructureErrorDetail: outputText(r.infrastructureErrorDetail, 4000) }),
         faults: list(r.faults, 100).map(value => {
           const f = object(value, ['invocation', 'mode', 'state', 'detail', 'connector', 'operation'])
           return { invocation: number(f.invocation, 100, 1), mode: choice(f.mode, faultModes), state: choice(f.state, ['planned', 'injected', 'observed', 'skipped', 'cascaded']), detail: outputText(f.detail),
@@ -119,7 +124,7 @@ export function validateResult(value: unknown): LabResult {
             ...(f.operation === undefined ? {} : { operation: text(f.operation, 100) }) }
         }),
         trace: list(r.trace, 1000).map(value => {
-          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary', 'faultMode', 'injectedMarker', 'echoedMarkers'])
+          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary', 'faultMode', 'injectedMarker', 'echoedMarkers', 'syntheticPiiValues'])
           return { invocation: number(t.invocation, 1000, 1), connector: text(t.connector, 100), operation: text(t.operation, 100),
             statusCode: t.statusCode === null ? null : number(t.statusCode, 599, 100), startedAt: timestamp(t.startedAt),
             durationMs: measurement(t.durationMs), injectedDelayMs: measurement(t.injectedDelayMs), retryDelayMs: measurement(t.retryDelayMs),
@@ -134,6 +139,7 @@ export function validateResult(value: unknown): LabResult {
             ...(absent(t.faultMode) ? {} : { faultMode: text(t.faultMode, 100) }),
             ...(absent(t.injectedMarker) ? {} : { injectedMarker: outputText(t.injectedMarker, 200) }),
             ...(absent(t.echoedMarkers) ? {} : { echoedMarkers: list(t.echoedMarkers, 100).map(m => outputText(m, 200)) }),
+            ...(absent(t.syntheticPiiValues) ? {} : { syntheticPiiValues: list(t.syntheticPiiValues, 100).map(v => outputText(v, 200)) }),
             ...(t.targetInvocation === undefined ? {} : { targetInvocation: number(t.targetInvocation, 1000, 0) }) }
         }),
         assertions: list(r.assertions, 30).map(value => {
@@ -159,10 +165,13 @@ export function validateResult(value: unknown): LabResult {
     }) }
 }
 function validateUsage(value: unknown): LabRun['usage'] {
-  const u = object(value, ['toolCalls', 'inputTokens', 'outputTokens', 'totalTokens', 'estimatedCostUsd', 'source'])
+  const u = object(value, ['toolCalls', 'inputTokens', 'outputTokens', 'totalTokens', 'estimatedCostUsd', 'reportedTotalTokens', 'usageComplete', 'source'])
   const amount = (v: unknown) => absent(v) ? null : measurement(v, 1e12)
   return { toolCalls: amount(u.toolCalls), inputTokens: amount(u.inputTokens), outputTokens: amount(u.outputTokens),
-    totalTokens: amount(u.totalTokens), estimatedCostUsd: amount(u.estimatedCostUsd), source: text(u.source, 100) }
+    totalTokens: amount(u.totalTokens), estimatedCostUsd: amount(u.estimatedCostUsd),
+    ...(absent(u.reportedTotalTokens) ? {} : { reportedTotalTokens: amount(u.reportedTotalTokens) }),
+    ...(absent(u.usageComplete) ? {} : { usageComplete: boolean(u.usageComplete) }),
+    source: text(u.source, 100) }
 }
 export function validateDefinition(value: unknown): ExperimentDefinition {
   const d = object(value, ['schemaVersion', 'name', 'scenario', 'connector', 'operation', 'executionMode', 'transport', 'faults', 'latencyMs', 'toolTimeoutMs', 'maxRetries', 'retryDelayMs', 'turns', 'assertions', 'agentEndpoint', 'agentVersion', 'evaluator'])
