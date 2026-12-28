@@ -63,6 +63,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   const [progress, setProgress] = useState<{ done: number; planned: number } | null>(null)
   const cancellation = useRef<AbortController | null>(null)
   const latestTeamKey = useRef('')
+  const deletingTeamKey = useRef(false)
   const teamKeyRevision = useRef(0)
   const runButton = useRef<HTMLButtonElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
@@ -130,8 +131,8 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       previous[previous.length - 1 - suffix] === normalized[normalized.length - 1 - suffix]) suffix++
     const removed = previous.length - prefix - suffix
     const inserted = normalized.length - prefix - suffix
-    // Keep overwritten or cleared values, but not prefixes from ordinary typing or backspacing.
-    if (previous.length >= 16 && removed > 0 && (inserted > 0 || removed > 1 || !normalized)) rememberTeamKey(previous)
+    if (removed > 0 && !deletingTeamKey.current) rememberTeamKey(previous)
+    deletingTeamKey.current = removed > 0 && inserted === 0
     latestTeamKey.current = normalized
     setAccessKey(normalized); setTeamKey(normalized); setAccess('unset'); setAccessError('')
   }

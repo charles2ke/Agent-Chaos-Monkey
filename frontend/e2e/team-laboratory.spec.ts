@@ -267,6 +267,26 @@ test('unapplied team keys overwritten or cleared in one edit remain redacted', a
     .toBe('A legitimate task with [REDACTED] and [REDACTED]')
 })
 
+test('an unapplied key remains redacted after backspacing without masking its prefixes', async ({ page }) => {
+  const prefix = teamKey.slice(0, -1)
+  await mockServer(page)
+  await openLaboratory(page)
+  const scenario = `A task with ${teamKey} and ${prefix}`
+  await page.getByRole('textbox', { name: 'Scenario', exact: true }).fill(scenario)
+  const key = page.getByLabel('Team access key (memory only)')
+  await key.fill(teamKey)
+  for (let i = 0; i < teamKey.length; i++) await key.press('Backspace')
+  const expected = `A task with [REDACTED] and ${prefix}`
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!).definition.scenario))
+    .toBe(expected)
+  await page.getByRole('button', { name: 'Save as test', exact: true }).click()
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export suite', exact: true }).click()
+  const chunks: Buffer[] = []
+  for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+  expect(JSON.parse(Buffer.concat(chunks).toString()).tests[0].definition.scenario).toBe(expected)
+})
+
 test('existing same-origin authentication can unlock shared history without a team key', async ({ page }) => {
   const server = await mockServer(page, { proxyAuthenticated: true })
   await openLaboratory(page)
