@@ -13,12 +13,13 @@ namespace ChaosMonkey.Api.Lab;
 
 public sealed class LabRedactor(IEnumerable<string?> secrets)
 {
-    private readonly string[] _secrets = secrets.Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
-        .OrderByDescending(s => s.Length).ToArray();
+    // Read again on every use, because an OAuth token can be issued while a run is in progress.
+    private IEnumerable<string> Secrets => secrets.Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
+        .OrderByDescending(s => s.Length);
     public string Clean(string? text)
     {
         var value = text ?? "";
-        foreach (var secret in _secrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        foreach (var secret in Secrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
         value = Regex.Replace(value, @"(?i)(bearer\s+)[^\s""\\,;]+", "$1[REDACTED]");
         return Regex.Replace(value, """(?i)("(?:apiKey|api_key|authorization|password|access_token|refresh_token|secret|capability|token)"\s*:\s*")[^"]*""",
             "$1[REDACTED]");
@@ -35,6 +36,7 @@ public sealed class LabGateway(IHttpClientFactory clients, IOptions<LabGatewayOp
     public string[] ConfigurationErrors(ExperimentDefinition definition)
     {
         if (Options.Price is { IsValid: false }) return ["LabGateway:Price values must be between 0 and 1000000 USD per million tokens."];
+        if (LabConnectors.Errors(Options) is { Length: > 0 } connectorErrors) return connectorErrors;
         if (string.IsNullOrEmpty(definition.AgentEndpoint)) return [];
         if (!AgentProtocols.AllowedEndpoints(Options).Contains(definition.AgentEndpoint, StringComparer.Ordinal) ||
             !LabValidation.SafeUrl(definition.AgentEndpoint))
@@ -387,8 +389,10 @@ public sealed class BoundarySession
         request.Headers.TryAddWithoutValidation("Idempotency-Key", logicalOperation);
         if (!string.IsNullOrEmpty(upstream.BearerToken))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstream.BearerToken);
+        await LabConnectors.AuthorizeAsync(request, upstream, _clients, token);
         using var client = _clients.CreateClient(LabGateway.HttpClientName);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if ((int)response.StatusCode == 401) upstream.OAuth?.Forget(request.Headers.Authorization?.Parameter);
         var body = await ReadBoundedAsync(response.Content, token);
         var success = response.IsSuccessStatusCode && ValidJson(body);
         return new((int)response.StatusCode, body, success);

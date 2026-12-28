@@ -274,6 +274,7 @@ Direct dependencies are kept on current stable releases within their declared ve
 | Backend | xunit / xunit.runner.visualstudio | `2.9.3` / `4.0.2` |
 | Backend | coverlet.collector | `10.1.1` |
 | Backend | Azure.Identity | `1.21.0` |
+| Backend | OpenTelemetry.Extensions.Hosting / OpenTelemetry.Exporter.OpenTelemetryProtocol | `1.22.0` |
 | Backend | AWSSDK.Core | `4.1.100.3` |
 | Frontend | react / react-dom | `19.3.1` |
 | Frontend | vite / @vitejs/plugin-react | `8.4.6` / `6.4.0` |

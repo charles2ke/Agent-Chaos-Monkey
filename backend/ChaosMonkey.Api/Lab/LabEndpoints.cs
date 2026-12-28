@@ -16,6 +16,7 @@ public static class LabEndpoints
                     AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false, UseProxy = false
                 });
         }
+        services.AddLabConnectors();
         services.AddSingleton<LabGateway>();
         services.AddSingleton<LabRunner>();
     }
@@ -90,6 +91,7 @@ public static class LabEndpoints
             return Results.Ok(new LabSuiteResult(results.ToArray(), EvidenceEvaluator.Aggregate(results.Select(r => r.Outcome))));
         }).WithMetadata(new RequestSizeLimitAttribute(1048576));
 
+        app.MapLabConnectors();
         app.MapLabCallback();
     }
 }

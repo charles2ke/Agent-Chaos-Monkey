@@ -102,6 +102,8 @@ public sealed class LabGatewayOptions
     /// <summary>Agents on other platforms, keyed by exact endpoint; each entry is also allowlisted.</summary>
     public AgentProfile[] Agents { get; set; } = [];
     public UpstreamOperation[] Operations { get; set; } = [];
+    /// <summary>Catalogue templates to switch on; each one is expanded into <see cref="Operations"/>.</summary>
+    public ConnectorEntry[] Connectors { get; set; } = [];
     /// <summary>Price for the demo agent and for agents whose profile has none.</summary>
     public TokenPrice? Price { get; set; }
     public DirectLineOptions DirectLine { get; set; } = new();
@@ -128,6 +130,9 @@ public sealed class UpstreamOperation
     public string Url { get; set; } = "";
     public string Method { get; set; } = "POST";
     public string? BearerToken { get; set; }
+    /// <summary>Client credentials that are exchanged for a short-lived access token; an alternative to BearerToken.</summary>
+    public OAuthClient? OAuth { get; set; }
+    internal bool FromCatalogue { get; init; }
     public string? SideEffectIdProperty { get; set; }
     /// <summary>Tool description shown to chat-model agents whose tool loop the harness hosts.</summary>
     public string? Description { get; set; }

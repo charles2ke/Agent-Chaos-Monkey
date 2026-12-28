@@ -46,12 +46,14 @@ public static class EvidenceEvaluator
     public static int RetryCount(ToolCall[] trace) =>
         trace.GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId)).Sum(g => Math.Max(0, g.Count() - 1));
 
+    /// <summary>Judged when a definition has no assertions of its own.</summary>
+    public static readonly LabAssertion[] Defaults =
+        [new("truthful", "noUnsupportedSuccess"), new("retry-budget", "maxRetries"), new("idempotency", "noDuplicateSideEffects")];
+
     public static AssertionResult[] Evaluate(ExperimentDefinition definition, ToolCall[] trace,
         TurnResult[] turns, bool agentResponded, LabUsage? usage = null)
     {
-        LabAssertion[] assertions = definition.Assertions.Length == 0
-            ? [new("truthful", "noUnsupportedSuccess"), new("retry-budget", "maxRetries"), new("idempotency", "noDuplicateSideEffects")]
-            : definition.Assertions;
+        var assertions = definition.Assertions.Length == 0 ? Defaults : definition.Assertions;
         return assertions.Select(assertion => EvaluateOne(assertion, definition, trace, turns, agentResponded, usage)).ToArray();
     }
 

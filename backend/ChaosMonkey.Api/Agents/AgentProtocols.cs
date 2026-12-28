@@ -106,7 +106,7 @@ public static class AgentProtocols
 
     /// <summary>Host-held values that must never appear in evidence. Header values shorter than 8 characters are not masked.</summary>
     public static IEnumerable<string?> Secrets(LabGatewayOptions options) =>
-        options.Agents.SelectMany(a => a.Headers.Values.Where(v => v?.Length >= 8).Append(a.ApiKey));
+        options.Agents.SelectMany(a => a.Headers.Values.Where(v => v?.Length >= 8).Append(a.ApiKey)).Concat(LabConnectors.Secrets(options));
 
     public static bool ValidSchema(string? schema)
     {

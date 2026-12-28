@@ -54,7 +54,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             }).ToArray(),
             Assertions = definition.Assertions.Select(a => a with { Id = redactor.Clean(a.Id) }).ToArray()
         };
-        return new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), runs.ToArray());
+        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), runs.ToArray()));
     }
 
     private static string Label(FaultStep fault) => fault.Probe is null ? fault.Mode : $"{fault.Mode} ({fault.Probe})";

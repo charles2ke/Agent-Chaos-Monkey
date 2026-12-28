@@ -41,6 +41,7 @@ builder.Services.AddHttpClient(AgentInvoker.HttpClientName,
 builder.Services.AddHttpClient(LlmEvaluator.HttpClientName)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddLab(builder.Configuration);
+builder.Services.AddLabTelemetry(builder.Configuration);
 builder.Services.AddEnterprise(builder.Configuration);
 
 builder.Services.AddSingleton<ChaosEngine>();
