@@ -12,6 +12,7 @@
 [![React 19 + Vite](https://img.shields.io/badge/React-19%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend)
 [![M8ven Score](https://m8ven.ai/badge/mcp/charles2ke/agent-chaos-monkey)](https://m8ven.ai/mcp/charles2ke/agent-chaos-monkey?s=readme)
 [![Agent-Chaos-Monkey MCP server](https://glama.ai/mcp/servers/charles2ke/Agent-Chaos-Monkey/badges/score.svg)](https://glama.ai/mcp/servers/charles2ke/Agent-Chaos-Monkey)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/charles2ke/agent-chaos-monkey)
 
 [Live demo](https://charles2ke.github.io/Agent-Chaos-Monkey/) · [Getting started](GETTING_STARTED.md) · [Evaluate in 3 minutes](docs/JUDGES.md) · [Quick start](#-quick-start) · [Leaderboard](docs/LEADERBOARD.md) · [Direct Line](docs/DIRECT_LINE.md) · [Any agent platform](docs/AGENT_PLATFORMS.md) · [GitHub Action](docs/ACTION.md) · [Deploy to Azure](docs/DEPLOY.md) · [Production readiness](docs/PRODUCTION_READINESS.md) · [Resilience laboratory](#-resilience-laboratory)
 
