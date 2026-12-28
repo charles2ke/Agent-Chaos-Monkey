@@ -48,25 +48,66 @@ function beyondAssertions(run, definition) {
   return 'pass'
 }
 
+function matrixCellIdentity(run, definition) {
+  if (definition.executionMode !== 'matrix') return undefined
+  const fault = (run.faults ?? []).find(item => item.state === 'planned')
+  if (!fault) return [definition.connector, definition.operation, null, null, null]
+
+  const connector = fault.connector || definition.connector
+  const operation = fault.operation || definition.operation
+  const candidates = definition.faults.filter(item => item.invocation === fault.invocation &&
+    item.mode === fault.mode && (!item.connector || item.connector === connector) &&
+    (!item.operation || item.operation === operation))
+  const configured = candidates.find(item =>
+    `${item.mode}${item.probe ? ` (${item.probe})` : ''} @ ${item.invocation}` === run.label) ??
+    (candidates.length === 1 ? candidates[0] : undefined)
+  if (!configured && new Set(candidates.map(item => item.probe ?? null)).size > 1) {
+    throw new Error('Matrix result does not identify which configured probe ran.')
+  }
+
+  return [connector, operation, fault.mode, fault.invocation, configured?.probe ?? null]
+}
+
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition, results) {
   const rows = new Map()
-  const add = (run, assertionId, severity, outcome) => {
-    const key = JSON.stringify([run, assertionId])
-    const row = rows.get(key) ?? { run, assertionId, severity, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
+  const add = (run, assertionId, severity, outcome, cellKey) => {
+    const key = JSON.stringify([cellKey ?? run, assertionId])
+    const row = rows.get(key) ?? { run, ...(cellKey === undefined ? {} : { cellKey }),
+      assertionId, severity, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
     row.samples++
     row[outcome === 'pass' ? 'passed' : outcome === 'fail' ? 'failed' : 'inconclusive']++
     rows.set(key, row)
   }
   for (const result of results) {
     const labels = new Map()
-    for (const run of result.runs) {
-      // Matrix faults on different connectors can share a label.
-      const repeat = (labels.get(run.label) ?? 0) + 1
-      labels.set(run.label, repeat)
+    const identities = result.runs.map(run => matrixCellIdentity(run, definition))
+    const identityCounts = new Map()
+    for (const identity of identities) {
+      if (identity) {
+        const key = JSON.stringify(identity)
+        identityCounts.set(key, (identityCounts.get(key) ?? 0) + 1)
+      }
+    }
+    const occurrences = new Map()
+    for (const [index, run] of result.runs.entries()) {
+      const identity = identities[index]
+      let cellKey
+      if (identity) {
+        const baseKey = JSON.stringify(identity)
+        const occurrence = (occurrences.get(baseKey) ?? 0) + 1
+        occurrences.set(baseKey, occurrence)
+        // Exact duplicate descriptors are indistinguishable except for their occurrence in the definition.
+        cellKey = identityCounts.get(baseKey) > 1
+          ? JSON.stringify([...identity, occurrence])
+          : baseKey
+      }
+      // Non-matrix runs can still share labels; preserve their separate occurrence rows.
+      const repeat = cellKey === undefined ? (labels.get(run.label) ?? 0) + 1 : 1
+      if (cellKey === undefined) labels.set(run.label, repeat)
       const label = repeat === 1 ? `${run.label}` : `${run.label} (${repeat})`
-      for (const assertion of run.assertions) add(label, assertion.id, assertion.severity, assertion.outcome)
-      add(label, WHOLE_RUN, 'critical', beyondAssertions(run, definition))
+      for (const assertion of run.assertions) add(label, assertion.id, assertion.severity, assertion.outcome, cellKey)
+      add(label, WHOLE_RUN, 'critical', beyondAssertions(run, definition), cellKey)
     }
   }
   return [...rows.values()]
@@ -85,7 +126,8 @@ export function summarizeTrials(definition, results) {
 export function gateTrials(rows, { minPassRate = null, maxRateDrop = null, baseline = [] } = {}) {
   return rows.map(row => {
     const previous = maxRateDrop === null ? undefined
-      : baseline.find(item => item.run === row.run && item.assertionId === row.assertionId)
+      : baseline.find(item => item.assertionId === row.assertionId &&
+        (row.cellKey === undefined ? item.cellKey === undefined && item.run === row.run : item.cellKey === row.cellKey))
     // Without a baseline row there is no drop to measure, so every sample has to pass unless a rate was set.
     const floor = minPassRate ?? (previous ? 0 : 1)
     const enough = (passes) => passes >= Math.max(2, Math.ceil(row.samples * floor - EPSILON)) &&

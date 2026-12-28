@@ -32,7 +32,7 @@ function hex(value: unknown): string {
 }
 function validateAnnotation(value: unknown): Annotation {
   const a = object(value, ['id', 'decision', 'note', 'author', 'createdAt'])
-  return { id: text(a.id, 100), decision: choice(a.decision, decisions), note: outputText(a.note, 4000), author: text(a.author, 200), createdAt: timestamp(a.createdAt) }
+  return { id: text(a.id, 100), decision: choice(a.decision, decisions), note: outputText(a.note), author: text(a.author, 200), createdAt: timestamp(a.createdAt) }
 }
 function validateRecord(value: unknown): TeamRecord {
   const r = object(value, ['key', 'experiment', 'entry', 'actor', 'recordedAt', 'source', 'review', 'baseline', 'annotations'])

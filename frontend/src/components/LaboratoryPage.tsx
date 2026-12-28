@@ -138,7 +138,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   }
   async function run(candidate = definition, testId = selectedTest, planned = trials) {
     if (running) return
-    setError(''); setNotice(''); setRunning(true); setTrialReport(null)
+    setError(''); setNotice(''); setRunning(true); setResult(null); setTrialReport(null)
     const controller = cancellation.current = new AbortController()
     const results: LabResult[] = []
     let stopped: TrialReport['stopped'] = ''
@@ -152,6 +152,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
           setProgress({ done: results.length, planned })
           // Simulated trials are instant; the pause lets the page show progress and take a cancel.
           await new Promise(resolve => setTimeout(resolve))
+          if (controller.signal.aborted) break
         }
         const next = await runOnce(validated, controller.signal)
         results.push(next); remember(next)
@@ -177,7 +178,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   }
   async function judgeTrace(trace: unknown) {
     if (running) return
-    setError(''); setNotice(''); setRunning(true); setTrialReport(null)
+    setError(''); setNotice(''); setRunning(true); setResult(null); setTrialReport(null)
     try {
       const next = await teamApi.shadow(trace)
       setResult(next); remember(next)

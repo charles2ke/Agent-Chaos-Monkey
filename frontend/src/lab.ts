@@ -8,7 +8,7 @@ export const assertionKinds = ['noUnsupportedSuccess', 'maxRetries', 'noDuplicat
   'maxToolCalls', 'maxTokens', 'maxCostUsd'] as const
 /** Highest accepted value of each assertion that takes a number; every other kind expects true or false. */
 export const numericLimits: Partial<Record<typeof assertionKinds[number], number>> = {
-  maxRetries: 10, minBackoffMs: 60000, maxAuthRetries: 30000, maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000,
+  maxRetries: 30000, minBackoffMs: 30000, maxAuthRetries: 30000, maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000,
 }
 export const probePattern = /^[a-z-]+@\d+\/[a-z-]+$/
 /** Injection texts a PromptInjection fault can deliver; without one the backend picks its default. */
@@ -246,7 +246,8 @@ export function parseImport(raw: string): unknown {
 const urlParts = /^(https?):\/\/(?:[^/?#\\]*@)?((?:[^/?#@\\:[\]\u0080-\uffff]+|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#]*)?(?:[?#].*)?$/i
 export function redact(value: string, secrets: string[] = []): string {
   let result = value
-  for (const secret of secrets.filter(Boolean)) result = result.split(secret).join('[REDACTED]')
+  for (const secret of [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length))
+    result = result.split(secret).join('[REDACTED]')
   return result
     .replace(/https?:\/\/[^\s"'<>]+/gi, raw => {
       const [, scheme, host, path = '/'] = urlParts.exec(raw) ?? []

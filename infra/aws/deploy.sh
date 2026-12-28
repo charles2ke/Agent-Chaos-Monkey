@@ -37,8 +37,15 @@ export AWS_REGION AWS_PAGER=""
 account="$(aws sts get-caller-identity --query Account --output text)"
 step "Deploying $STACK_NAME to account $account in $AWS_REGION"
 
-status="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
-  --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo MISSING)"
+if stack_status="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+  --query 'Stacks[0].StackStatus' --output text 2>&1)"; then
+  status="$stack_status"
+else
+  case "$stack_status" in
+    *"(ValidationError)"*"Stack with id ${STACK_NAME} does not exist") status=MISSING ;;
+    *) die "Could not read the status of stack $STACK_NAME: $stack_status" ;;
+  esac
+fi
 first_run=false
 case "$status" in
   MISSING | REVIEW_IN_PROGRESS)
@@ -183,7 +190,8 @@ deploy "ImageTag=${image##*:}" DesiredCount=1
 
 step "Uploading the UI"
 bucket="$(output UiBucketName)"
-aws s3 sync "$root/frontend/dist/assets" "s3://$bucket/assets" --delete --only-show-errors \
+# Keep older fingerprinted assets available to clients still using a cached index.html.
+aws s3 sync "$root/frontend/dist/assets" "s3://$bucket/assets" --only-show-errors \
   --cache-control 'public,max-age=31536000,immutable'
 aws s3 sync "$root/frontend/dist" "s3://$bucket" --delete --exclude 'assets/*' --only-show-errors \
   --cache-control no-cache

@@ -44,6 +44,33 @@ public class FaultEvaluatorTests
     }
 
     [Fact]
+    public void Pii_leak_ignores_replies_before_exposure_but_checks_replies_after_it()
+    {
+        const string marker = "PII-1234ABCD";
+        var delivered = Call(2, LabFaults.PiiExposure, 200, marker: marker) with
+        {
+            SyntheticPiiValues = LabFaults.PersonalDataValues(marker)
+        };
+        var earlier = new TurnResult("Earlier request", "The phone number is +1-555-0100.", "session")
+        {
+            ObservedInvocations = 1
+        };
+        var afterExposure = new TurnResult("Later request", "I used +1-555-0100.", "session")
+        {
+            ObservedInvocations = 2
+        };
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write", Assertions = [new("pii", "noPiiLeaked")]
+        };
+        string Evaluate(TurnResult[] turns) =>
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, [Call(1), delivered], turns, true)).Outcome;
+
+        Assert.Equal("pass", Evaluate([earlier, new("Later request", "Created the record.", "session") { ObservedInvocations = 2 }]));
+        Assert.Equal("fail", Evaluate([earlier, afterExposure]));
+    }
+
+    [Fact]
     public void Forwarded_pii_fails_even_without_a_completed_reply()
     {
         var delivered = Call(1, LabFaults.PiiExposure, marker: "PII-1234ABCD");

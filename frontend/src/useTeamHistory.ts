@@ -21,6 +21,7 @@ export function useTeamHistory(enabled: boolean): TeamState {
   const latest = useRef(0)
   const currentHistory = useRef<TeamHistory | null>(null)
   const inFlight = useRef(false)
+  const pendingReload = useRef<{ resolve: (value: boolean | PromiseLike<boolean>) => void } | null>(null)
   const store = useCallback((history: TeamHistory | null, error: string) => {
     currentHistory.current = history
     setState({ history, error })
@@ -33,32 +34,44 @@ export function useTeamHistory(enabled: boolean): TeamState {
   // The next key can belong to someone else, so nothing this caller could read stays on the page.
   const clear = useCallback(() => {
     latest.current++
+    pendingReload.current?.resolve(false)
+    pendingReload.current = null
     currentHistory.current = null
     inFlight.current = false
     setRefreshing(false)
     setLoadingMore(false)
     setState(nothing)
   }, [])
-  const reload = useCallback(async () => {
-    if (inFlight.current) return false
+  const reload = useCallback(() => {
     inFlight.current = true
     const request = ++latest.current
     setRefreshing(true)
+    setLoadingMore(false)
     setState(current => ({ ...current, error: '' }))
-    try {
-      const history = await teamApi.history()
-      if (request !== latest.current) return false
-      store(history, '')
-      return true
-    } catch (caught) {
-      if (request === latest.current) fail(caught)
-      return false
-    } finally {
-      if (request === latest.current) {
-        inFlight.current = false
-        setRefreshing(false)
+    let resolve!: (value: boolean | PromiseLike<boolean>) => void
+    const result = new Promise<boolean>(done => { resolve = done })
+    // A caller whose refresh is superseded should receive the newest refresh's outcome.
+    pendingReload.current?.resolve(result)
+    pendingReload.current = { resolve }
+    void (async () => {
+      try {
+        const history = await teamApi.history()
+        if (request !== latest.current) return
+        store(history, '')
+        resolve(true)
+      } catch (caught) {
+        if (request !== latest.current) return
+        fail(caught)
+        resolve(false)
+      } finally {
+        if (request === latest.current) {
+          pendingReload.current = null
+          inFlight.current = false
+          setRefreshing(false)
+        }
       }
-    }
+    })()
+    return result
   }, [fail, store])
   const loadMore = useCallback(async () => {
     const current = currentHistory.current

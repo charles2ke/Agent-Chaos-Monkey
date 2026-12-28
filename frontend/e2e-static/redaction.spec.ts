@@ -12,3 +12,8 @@ test('the browser redacts the shared cases exactly as the API does', () => {
   const { input, secrets, output } = cases.definition
   expect(JSON.parse(JSON.stringify(safeDefinition(input, secrets)))).toEqual(output)
 })
+
+test('browser redaction replaces the longest secret first', () => {
+  expect(redact('team-key-example and team-key-example-admin', ['team-key-example', 'team-key-example-admin']))
+    .toBe('[REDACTED] and [REDACTED]')
+})

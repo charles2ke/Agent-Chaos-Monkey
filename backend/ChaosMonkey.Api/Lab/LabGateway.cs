@@ -179,10 +179,10 @@ public sealed class BoundarySession
     public async Task<BoundaryResponse> CallAsync(GatewayCall call, CancellationToken cancellationToken, StreamSink? sink = null)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(Token, cancellationToken);
+        Interlocked.Increment(ref _requestedCalls);
         await _gate.WaitAsync(linked.Token);
         try
         {
-            Interlocked.Increment(ref _requestedCalls);
             if (!IsActive) throw new InvalidOperationException("Run has ended.");
             var target = (call.Connector, call.Operation);
             if (call.SessionId != SessionId || !_targets.Contains(target))

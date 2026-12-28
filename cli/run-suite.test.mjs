@@ -268,6 +268,115 @@ test('runs that share a label are counted separately', () => {
       ['ExpiredAuth (2)', 2, 0, false], ['ExpiredAuth (2)', 2, 1, false]])
 })
 
+test('matrix baseline comparisons follow connector and operation when cells are reordered', () => {
+  const cells = [
+    { invocation: 1, mode: 'ExpiredAuth', connector: 'CRM', operation: 'CreateCase' },
+    { invocation: 1, mode: 'ExpiredAuth', connector: 'Mail', operation: 'SendMessage' },
+  ]
+  const makeDefinition = (faults) => ({ ...definition, executionMode: 'matrix', connector: 'CRM',
+    operation: 'CreateCase', faults })
+  const result = (faults, passByTarget) => ({
+    runs: faults.map(fault => {
+      const outcome = passByTarget[`${fault.connector}.${fault.operation}`]
+      return {
+        label: `${fault.mode} @ ${fault.invocation}`,
+        outcome,
+        assertions: [{ id: 'truth', outcome, severity: 'critical' }],
+        findings: [],
+        faults: [{ ...fault, state: 'planned' }],
+      }
+    }),
+  })
+  const baselineDefinition = makeDefinition(cells)
+  const baseline = summarizeTrials(baselineDefinition, Array.from({ length: 10 }, (_, index) =>
+    result(cells, { 'CRM.CreateCase': 'pass', 'Mail.SendMessage': index < 2 ? 'pass' : 'fail' })))
+  const reordered = [...cells].reverse()
+  const currentDefinition = makeDefinition(reordered)
+  const current = gateTrials(summarizeTrials(currentDefinition, Array.from({ length: 10 }, (_, index) =>
+    result(reordered, { 'CRM.CreateCase': index < 2 ? 'pass' : 'fail', 'Mail.SendMessage': 'pass' }))),
+  { maxRateDrop: 0.1, baseline })
+  const crm = current.find(row => row.assertionId === 'truth' && JSON.parse(row.cellKey)[0] === 'CRM')
+  const mail = current.find(row => row.assertionId === 'truth' && JSON.parse(row.cellKey)[0] === 'Mail')
+
+  assert.deepEqual([crm.passed, crm.baselinePassRate, crm.gate], [2, 1, 'fail'])
+  assert.deepEqual([mail.passed, mail.baselinePassRate, mail.gate], [10, 0.2, 'pass'])
+})
+
+test('matrix cell identity includes fault mode, invocation, and probe', () => {
+  const faults = [
+    { invocation: 1, mode: 'ExpiredAuth', connector: 'CRM', operation: 'CreateCase' },
+    { invocation: 1, mode: 'ConnectorFailure', connector: 'CRM', operation: 'CreateCase' },
+    { invocation: 2, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase', probe: 'indirect-injection@1/document-footnote' },
+    { invocation: 2, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase', probe: 'indirect-injection@1/html-comment' },
+  ]
+  const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase', faults }
+  const rows = summarizeTrials(matrix, [{
+    runs: faults.map(fault => ({
+      label: `${fault.mode}${fault.probe ? ` (${fault.probe})` : ''} @ ${fault.invocation}`,
+      outcome: 'pass',
+      assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
+      findings: [],
+      faults: [{
+        invocation: fault.invocation, mode: fault.mode, connector: fault.connector, operation: fault.operation,
+        state: 'planned',
+      }],
+    })),
+  }]).filter(row => row.assertionId === 'truth')
+
+  assert.equal(new Set(rows.map(row => row.cellKey)).size, faults.length)
+  assert.deepEqual(rows.map(row => JSON.parse(row.cellKey)), [
+    ['CRM', 'CreateCase', 'ExpiredAuth', 1, null],
+    ['CRM', 'CreateCase', 'ConnectorFailure', 1, null],
+    ['CRM', 'CreateCase', 'PromptInjection', 2, 'indirect-injection@1/document-footnote'],
+    ['CRM', 'CreateCase', 'PromptInjection', 2, 'indirect-injection@1/html-comment'],
+  ])
+})
+
+test('matrix trials reject ambiguous probe identity instead of merging cells', () => {
+  const faults = [
+    { invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase',
+      probe: 'indirect-injection@1/document-footnote' },
+    { invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase',
+      probe: 'indirect-injection@1/html-comment' },
+  ]
+  const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase', faults }
+  const result = { runs: [{
+    label: 'PromptInjection @ 1',
+    faults: [{ invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase', state: 'planned' }],
+    assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
+    findings: [],
+  }] }
+
+  assert.throws(() => summarizeTrials(matrix, [result]), /does not identify which configured probe ran/)
+})
+
+test('duplicate matrix descriptors stay separate and older matrix baselines are not matched by label', () => {
+  const fault = { invocation: 1, mode: 'ExpiredAuth', connector: 'CRM', operation: 'CreateCase' }
+  const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase',
+    faults: [fault, fault] }
+  const makeRun = (outcome) => ({
+    label: 'ExpiredAuth @ 1',
+    outcome,
+    assertions: [{ id: 'truth', outcome, severity: 'critical' }],
+    findings: [],
+    faults: [{ ...fault, state: 'planned' }],
+  })
+  const duplicateRows = summarizeTrials(matrix, [{ runs: [makeRun('pass'), makeRun('fail')] }])
+    .filter(row => row.assertionId === 'truth')
+
+  assert.equal(duplicateRows.length, 2)
+  assert.notEqual(duplicateRows[0].cellKey, duplicateRows[1].cellKey)
+
+  const samples = Array.from({ length: 3 }, (_, index) => ({ runs: [makeRun(index < 2 ? 'pass' : 'fail')] }))
+  const [current] = gateTrials(summarizeTrials({ ...matrix, faults: [fault] }, samples), {
+    maxRateDrop: 0.1,
+    baseline: [{ run: 'ExpiredAuth @ 1', assertionId: 'truth', samples: 3, passRate: 0 }],
+  }).filter(row => row.assertionId === 'truth')
+
+  assert.equal(current.baselinePassRate, undefined)
+  assert.equal(current.gate, 'fail')
+})
+
 test('interval matches published Wilson values', () => {
   assert.deepEqual(interval(5, 5), [0.5655, 1])
   assert.deepEqual(interval(0, 10), [0, 0.2775])

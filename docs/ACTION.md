@@ -112,6 +112,14 @@ judges how often each assertion passed instead of one sample:
   percentage points less often than in `baseline`. The baseline has to be a report that was
   itself created with `--trials`; a single-run report is refused with exit code 2. Tests that
   the baseline does not cover still have to pass every trial, unless `min-pass-rate` is set.
+- Matrix cells are matched by connector, operation, fault mode, invocation and probe, not by
+  their position in the result. Distinct probes stay distinct; if the result cannot identify
+  which of multiple configured probes ran, the CLI rejects that trial instead of merging them.
+  Exact duplicate descriptors stay separate using an occurrence number among those duplicates.
+- Older trial baselines without `cellKey` still match non-matrix rows by label, but cannot
+  provide a baseline rate for matrix cells. Those cells are treated as uncovered: without
+  `min-pass-rate`, every sample must pass. Regenerate the trial baseline with this runner to
+  enable matrix rate-drop comparisons.
 - At least two passing samples are always required, whatever the thresholds.
 - An inconclusive sample does not count as a pass. When only missing evidence keeps a rate
   below the gate, the test is `inconclusive` (exit code 3) rather than failed.

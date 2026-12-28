@@ -220,6 +220,54 @@ public class LabStreamingTests
     }
 
     [Fact]
+    public async Task A_cancelled_callback_attempt_is_counted_as_requested()
+    {
+        await using var app = await StartHost();
+        var session = Open(app);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            session.CallAsync(Call(session), cancelled.Token));
+
+        Assert.Equal(1, session.RequestedCallCount);
+        await app.Services.GetRequiredService<LabGateway>().CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Closing_a_session_counts_a_callback_cancelled_while_queued()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app, definition: Definition with { ToolTimeoutMs = 30000 });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = session.CallAsync(Call(session), default, async (_, token) =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            token.ThrowIfCancellationRequested();
+        });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = session.CallAsync(Call(session), default);
+        Task? closing = null;
+        try
+        {
+            Assert.False(queued.IsCompleted);
+            closing = gateway.CloseAsync(session);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await closing!;
+        Assert.Equal(2, session.RequestedCallCount);
+        Assert.Single(session.Trace);
+    }
+
+    [Fact]
     public async Task Http_callback_returns_conflict_after_call_budget_and_websocket_upgrade_requires_upgrade()
     {
         await using var app = await StartHost();

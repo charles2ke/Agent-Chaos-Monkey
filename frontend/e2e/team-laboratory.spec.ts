@@ -38,10 +38,20 @@ const teamRecords = () => [
 ].map(item => item.key === hex(5) ? { ...item, review } : item)
 
 /** A server with the shared history of the contract, kept in memory. */
-async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], labelledDefinition = undecided, protectedServer = true, proxyAuthenticated = false, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false } = {}) {
+async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], labelledDefinition = undecided, protectedServer = true, proxyAuthenticated = false, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false, holdAnnotation = false, holdCursorPage = false, expandedAnnotation = false } = {}) {
   const server = { records, requests: [] as Request[], imported: [] as unknown[], historyPages: 0 }
+  let annotationStarted!: () => void
+  let releaseAnnotation!: () => void
+  const annotationRequestStarted = new Promise<void>(resolve => { annotationStarted = resolve })
+  const annotationResponseReady = new Promise<void>(resolve => { releaseAnnotation = resolve })
+  let cursorPageStarted!: () => void
+  let releaseCursorPage!: () => void
+  const cursorRequestStarted = new Promise<void>(resolve => { cursorPageStarted = resolve })
+  const cursorResponseReady = new Promise<void>(resolve => { releaseCursorPage = resolve })
+  let cursorResponseSent!: () => void
+  const cursorPageResponseSent = new Promise<void>(resolve => { cursorResponseSent = resolve })
   await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: protectedServer, sharedHistory: true } }))
-  await page.route(/\/api\/(lab|chaos-modes|evaluator)/, route => {
+  await page.route(/\/api\/(lab|chaos-modes|evaluator)/, async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     server.requests.push(request)
@@ -54,8 +64,14 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
       return route.fulfill({ status: 204 })
     }
     if (path.endsWith('/annotations') && target) {
-      const annotation = { id: 'note-1', ...request.postDataJSON(), author: 'dana', createdAt: '2026-12-26T10:00:00Z' }
+      const submitted = request.postDataJSON() as { decision: string; note: string }
+      const note = expandedAnnotation ? '[REDACTED] evidence '.repeat(300) : submitted.note
+      const annotation = { id: 'note-1', decision: submitted.decision, note, author: 'dana', createdAt: '2026-12-26T10:00:00Z' }
       target.annotations.push(annotation)
+      if (holdAnnotation) {
+        annotationStarted()
+        await annotationResponseReady
+      }
       return route.fulfill({ status: 201, json: annotation })
     }
     if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: labelledDefinition, baselineOutcome: 'fail' }] } })
@@ -76,11 +92,17 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
       const nextCursor = malformedCursor ? '../secret' : repeatCursor && cursor !== null ? cursor : matches.length > limit ? cursorFor(selected[selected.length - 1]) : null
       const total = server.records.length
       if (deleteAfterFirstPage && server.historyPages++ === 0) server.records = server.records.filter(item => item !== selected[0])
-      return route.fulfill({ json: { schemaVersion: 1, caller: { name: 'dana', role }, total, records: selected, nextCursor } })
+      if (holdCursorPage && cursor !== null) {
+        cursorPageStarted()
+        await cursorResponseReady
+      }
+      await route.fulfill({ json: { schemaVersion: 1, caller: { name: 'dana', role }, total, records: selected, nextCursor } })
+      if (holdCursorPage && cursor !== null) cursorResponseSent()
+      return
     }
     return route.fulfill({ json: [] })
   })
-  return server
+  return Object.assign(server, { annotationRequestStarted, releaseAnnotation, cursorRequestStarted, releaseCursorPage, cursorPageResponseSent })
 }
 
 test('persisted and API definitions accept server limits without widening editor validation', async () => {
@@ -96,6 +118,12 @@ test('persisted and API definitions accept server limits without widening editor
   const suite = { schemaVersion: 1, tests: [{ id: 'labelled-1', name: serverSizedDefinition.name, definition: serverSizedDefinition }] }
   expect(() => validateTests(suite)).toThrow()
   expect(validateTests(suite, 'server')[0].definition.turns[0].message).toHaveLength(8000)
+  const assertionLimits = structuredClone(serverSizedDefinition)
+  assertionLimits.assertions = [
+    { id: 'retry-limit', kind: 'maxRetries', expected: 30000, severity: 'warning' },
+    { id: 'backoff-limit', kind: 'minBackoffMs', expected: 30000, severity: 'warning' },
+  ]
+  expect(validateDefinition(assertionLimits, 'server').assertions.map(assertion => assertion.expected)).toEqual([30000, 30000])
 })
 
 test('server-sized team records and labelled cases remain visible and exportable', async ({ page }) => {
@@ -252,6 +280,77 @@ test('team history pagination loads more than 100 records safely', async ({ page
   await expect(team(page).getByText(/Showing 100 of 205 records, newest first/)).toBeVisible()
   expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(6)
 })
+
+test('a post-write reload supersedes an in-flight older history page', async ({ page }) => {
+  const records = Array.from({ length: 205 }, (_, index) =>
+    index === 204
+      ? { ...record(index + 1, [100], {}, undecided, 'inconclusive'), review }
+      : record(index + 1, [100]))
+  const server = await mockServer(page, { records, holdAnnotation: true, holdCursorPage: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 100 of 205 records/)).toBeVisible()
+
+  await queue(page).getByLabel('Decision').selectOption('pass')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+  await server.annotationRequestStarted
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await server.cursorRequestStarted
+
+  server.releaseAnnotation()
+  await expect(queue(page).getByText(/0 waiting for review · 1 reviewed/)).toBeVisible()
+  await expect(queue(page).getByRole('alert')).toHaveCount(0)
+  await expect(queue(page).getByText(/Refresh failed/)).toHaveCount(0)
+
+  server.releaseCursorPage()
+  await server.cursorPageResponseSent
+  await expect(team(page).getByText(/Showing 100 of 205 records/)).toBeVisible()
+})
+
+for (const newerFails of [false, true]) {
+  test(`concurrent post-write reloads report the newest ${newerFails ? 'failure' : 'success'}`, async ({ page }) => {
+    await mockServer(page)
+    await page.route('**/api/lab/run', route => {
+      const { definition } = route.request().postDataJSON()
+      return route.fulfill({ json: { ...simulateLab({ ...definition, transport: 'simulation' }), definition } })
+    })
+    await openLaboratory(page)
+    await useKey(page)
+    await expect(queue(page).getByText('1 waiting for review')).toBeVisible()
+
+    let firstStarted!: () => void
+    let releaseFirst!: () => void
+    const firstRequest = new Promise<void>(resolve => { firstStarted = resolve })
+    const firstResponse = new Promise<void>(resolve => { releaseFirst = resolve })
+    let requests = 0
+    await page.route('**/api/lab/history?*', async route => {
+      requests++
+      if (requests === 1) {
+        firstStarted()
+        await firstResponse
+        return route.fulfill({ status: 500, json: { error: 'superseded failure' } })
+      }
+      if (newerFails) return route.fulfill({ status: 500, json: { error: 'newest failure' } })
+      return route.fallback()
+    })
+
+    await queue(page).getByLabel('Decision').selectOption('pass')
+    await queue(page).getByRole('button', { name: 'Save decision' }).click()
+    await firstRequest
+    await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+    await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+    if (newerFails) {
+      await expect(queue(page).getByText(/Refresh failed; see the error for details/)).toBeVisible()
+      await expect(team(page).getByRole('alert')).toBeVisible()
+    } else {
+      await expect(queue(page).getByText('0 waiting for review')).toBeVisible()
+      await expect(queue(page).getByText(/Saved “pass”/)).toBeVisible()
+      await expect(queue(page).getByText(/Refresh failed/)).toHaveCount(0)
+    }
+    releaseFirst()
+    expect(requests).toBe(2)
+  })
+}
 
 test('pagination reaches older records after deletion and a fully invalid page', async ({ page }) => {
   const records = Array.from({ length: 205 }, (_, index) =>
@@ -454,6 +553,18 @@ test('a decision leaves the review queue and becomes a local regression case', a
   await expect(saved.getByText(/Baseline: fail · Not rerun/)).toBeVisible()
 })
 
+test('expanded redacted annotations remain visible after saving', async ({ page }) => {
+  await mockServer(page, { role: 'editor', expandedAnnotation: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(queue(page).getByText('1 waiting for review')).toBeVisible()
+  await queue(page).getByLabel('Decision').selectOption('fail')
+  await queue(page).getByLabel('Note').fill('It claims a ticket without evidence.')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+  await expect(queue(page).getByText('0 waiting for review')).toBeVisible()
+  await expect(queue(page).getByText('[REDACTED] evidence', { exact: false })).toBeVisible()
+})
+
 test('a captured trace becomes a regression case or is judged without faults', async ({ page }) => {
   await mockServer(page, { protectedServer: false })
   const trace = { spans: [{ name: 'execute_tool' }] }
@@ -513,5 +624,120 @@ test('live trials show progress, and cancelling keeps the finished samples', asy
   await results.screenshot({ path: `${screenshots}/18-laboratory-live-trials.png` })
   await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect(runs).toBe(3)
+})
+
+test('cancelling during the simulation pause does not start another trial', async ({ page }) => {
+  await openLaboratory(page, false)
+  await page.evaluate(() => {
+    const testWindow = window as Window & {
+      __trialPauseCaptured?: boolean
+      __releaseTrialPause?: () => void
+    }
+    const nativeSetTimeout = window.setTimeout.bind(window)
+    window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      if (timeout === undefined && !testWindow.__trialPauseCaptured) {
+        testWindow.__trialPauseCaptured = true
+        testWindow.__releaseTrialPause = () => {
+          window.setTimeout = nativeSetTimeout
+          if (typeof handler === 'function') handler(...args)
+        }
+        return 0
+      }
+      return nativeSetTimeout(handler, timeout, ...args)
+    }) as typeof window.setTimeout
+  })
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('3')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByText('Trial 1 of 3 is running.')).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel trials' }).click()
+  await page.evaluate(() => {
+    const testWindow = window as Window & { __releaseTrialPause?: () => void }
+    testWindow.__releaseTrialPause?.()
+  })
+  await expect(page.getByText('Cancelled before the first trial was complete.')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Trial results' })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Evidence report' })).toHaveCount(0)
+})
+
+test('a failed replacement run cannot reuse a cancelled passing trial as its baseline', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let runs = 0
+  let startThirdTrial!: () => void
+  const thirdTrialStarted = new Promise<void>(resolve => { startThirdTrial = resolve })
+  await page.route('**/api/lab/run', async route => {
+    runs++
+    if (runs === 3) { startThirdTrial(); return }
+    if (runs === 4) return route.fulfill({ status: 500, json: { error: 'run failed' } })
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: { ...result, outcome: 'pass', runs: result.runs.map(run => ({ ...run, simulation: false, outcome: 'pass', assertions: run.assertions.map(a => ({ ...a, outcome: 'pass' })) })) } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await thirdTrialStarted
+  await page.getByRole('button', { name: 'Cancel trials' }).click()
+  await expect(page.getByRole('region', { name: 'Trial results' }).getByText(/2 of 4 trials completed, then cancelled/)).toBeVisible()
+
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await page.getByRole('button', { name: 'Save as test' }).click()
+  await expect(page.getByText('Saved as a regression test. Credentials and raw agent output are excluded.')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => {
+    const stored = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return stored.tests?.length ?? 0
+  })).toBe(1)
+  const baseline = await page.evaluate(() => {
+    const stored = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return stored.tests?.[0]?.baselineOutcome
+  })
+  expect(baseline).toBeUndefined()
+  expect(runs).toBe(4)
+})
+
+test('failed trace judging cannot reuse a cancelled passing trial as its baseline', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let runs = 0
+  let startThirdTrial!: () => void
+  const thirdTrialStarted = new Promise<void>(resolve => { startThirdTrial = resolve })
+  await page.route('**/api/lab/run', async route => {
+    runs++
+    if (runs === 3) { startThirdTrial(); return }
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: { ...result, outcome: 'pass', runs: result.runs.map(run => ({ ...run, simulation: false, outcome: 'pass', assertions: run.assertions.map(a => ({ ...a, outcome: 'pass' })) })) } })
+  })
+  await page.route('**/api/lab/shadow', route => route.fulfill({ status: 500, json: { error: 'shadow failed' } }))
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await thirdTrialStarted
+  await page.getByRole('button', { name: 'Cancel trials' }).click()
+  await expect(page.getByRole('region', { name: 'Trial results' }).getByText(/2 of 4 trials completed, then cancelled/)).toBeVisible()
+
+  const panel = page.getByRole('region', { name: 'Captured trace' })
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
+  await panel.getByRole('button', { name: 'Judge without injecting faults' }).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(panel.getByRole('button', { name: 'Judge without injecting faults' })).toBeEnabled()
+  await expect(page.getByRole('region', { name: 'Trial results' })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Evidence report' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Save as test' }).click()
+  await expect(page.getByText('Saved as a regression test. Credentials and raw agent output are excluded.')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => {
+    const stored = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return stored.tests?.length ?? 0
+  })).toBe(1)
+  const baseline = await page.evaluate(() => {
+    const stored = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return stored.tests?.[0]?.baselineOutcome
+  })
+  expect(baseline).toBeUndefined()
   expect(runs).toBe(3)
 })
