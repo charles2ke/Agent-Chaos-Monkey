@@ -1,0 +1,426 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using ChaosMonkey.Api.Agents;
+
+namespace ChaosMonkey.Api.Lab;
+
+/// <summary>A captured production trace. Unknown JSON fields are ignored and never returned.</summary>
+public sealed record LabTrace
+{
+    public int SchemaVersion { get; init; }
+    public string? Name { get; init; }
+    public string? Scenario { get; init; }
+    public string? Response { get; init; }
+    public string? AgentVersion { get; init; }
+    public LabTraceCall?[]? Calls { get; init; }
+    public LabTraceUsage? Usage { get; init; }
+}
+public sealed record LabTraceCall
+{
+    public string? Connector { get; init; }
+    public string? Operation { get; init; }
+    /// <summary>Null when the tool never answered.</summary>
+    public int? StatusCode { get; init; }
+    public DateTimeOffset? StartedAt { get; init; }
+    public double? DurationMs { get; init; }
+    public string? SideEffectId { get; init; }
+    public string? SessionId { get; init; }
+    public string? LogicalOperationId { get; init; }
+}
+public sealed record LabTraceUsage(long? InputTokens = null, long? OutputTokens = null);
+public sealed record LabShadowRequest(LabTrace? Trace = null, LabAssertion[]? Assertions = null);
+public sealed record LabImportedTest(string Id, string Name, ExperimentDefinition Definition);
+public sealed record LabImport(LabImportedTest Test, string[] Notes);
+
+public static class LabTraces
+{
+    private const int MaxBody = 262144;
+    private const int MaxFaults = 20;
+    private const int MaxTurns = 10;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public static void MapLabTraces(this WebApplication app)
+    {
+        app.MapPost("/api/lab/traces/import", async (HttpRequest http, CancellationToken token) =>
+        {
+            var (trace, error) = await ReadAsync<LabTrace>(http, token);
+            var errors = error is null ? Errors(trace) : [error];
+            return errors.Length > 0 ? Results.BadRequest(new { errors }) : Results.Ok(Import(trace!));
+        });
+
+        app.MapPost("/api/lab/shadow", async (HttpRequest http, LabGateway gateway, CancellationToken token) =>
+        {
+            var (request, error) = await ReadAsync<LabShadowRequest>(http, token);
+            var errors = error is null ? LabShadow.Errors(request) : [error];
+            return errors.Length > 0 ? Results.BadRequest(new { errors })
+                : Results.Ok(LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price));
+        });
+    }
+
+    /// <summary>Reads the body by hand, so that malformed and oversized input is reported like any other invalid input.</summary>
+    private static async Task<(T? Value, string? Error)> ReadAsync<T>(HttpRequest http, CancellationToken token) where T : class
+    {
+        if (!http.HasJsonContentType()) return (null, "Send the body as application/json.");
+        using var body = new MemoryStream();
+        var buffer = new byte[16384];
+        for (int read; (read = await http.Body.ReadAsync(buffer, token)) > 0;)
+        {
+            body.Write(buffer, 0, read);
+            if (body.Length > MaxBody) return (null, "The body exceeds 256 KB.");
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(body.ToArray());
+            return (document.RootElement.Deserialize<T>(Json), null);
+        }
+        catch (JsonException ex) { return (null, ex.Path is null ? "The body is not valid JSON." : $"Invalid value at {ex.Path}."); }
+    }
+
+    internal static string[] Errors(LabTrace? trace)
+    {
+        if (trace is null) return ["A captured trace is required."];
+        var errors = new List<string>();
+        if (trace.SchemaVersion != 1) errors.Add("schemaVersion must be 1.");
+        if (!Readable(trace.Name, 200)) errors.Add("name is required (max 200, no control characters).");
+        if (!Readable(trace.Scenario, 8000)) errors.Add("scenario is required (max 8000, no control characters).");
+        if (!string.IsNullOrWhiteSpace(trace.AgentVersion) && !Readable(trace.AgentVersion, 200))
+            errors.Add("agentVersion exceeds 200 characters or contains control characters.");
+        if (trace.Response?.Length > 64000) errors.Add("response exceeds 64000 characters.");
+        if (trace.Usage is { } usage && (usage.InputTokens is < 0 or > 1_000_000_000 || usage.OutputTokens is < 0 or > 1_000_000_000))
+            errors.Add("usage tokens must be 0..1000000000.");
+        if (trace.Calls is not { Length: >= 1 and <= 32 } calls) errors.Add("A trace requires 1..32 calls.");
+        else errors.AddRange(calls.SelectMany((call, i) => CallErrors(call).Select(e => $"calls[{i}]: {e}")));
+        return errors.ToArray();
+    }
+
+    private static IEnumerable<string> CallErrors(LabTraceCall? call)
+    {
+        if (call is null) { yield return "a call is required."; yield break; }
+        if (!LabValidation.Identifier(call.Connector) || !LabValidation.Identifier(call.Operation))
+            yield return "connector and operation must be identifiers (max 100).";
+        if (call.StatusCode is < 100 or > 599) yield return "statusCode must be 100..599, or null when the tool did not answer.";
+        if (call.StartedAt is null) yield return "startedAt is required.";
+        if (call.DurationMs is not (>= 0 and <= 10_000_000)) yield return "durationMs must be 0..10000000.";
+        if (new[] { call.SideEffectId, call.SessionId, call.LogicalOperationId }.Any(id => id?.Length > 1000))
+            yield return "sideEffectId, sessionId and logicalOperationId must not exceed 1000 characters.";
+    }
+
+    private static bool Readable(string? value, int max) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(c => c >= 9);
+
+    internal static LabImport Import(LabTrace trace)
+    {
+        var notes = new List<string>();
+        var calls = Ordered(trace);
+        var connectors = LabTraceRedactor.Rename(calls.Select(c => c.Call.Connector!), "connector");
+        var operations = LabTraceRedactor.Rename(calls.Select(c => c.Call.Operation!), "operation");
+        foreach (var name in connectors.Concat(operations).Where(n => n.Key != n.Value).Select(n => n.Value))
+            notes.Add($"A connector or operation name looked like a secret or personal data; the test uses {name} instead.");
+
+        var steps = Classify(calls, connectors, operations);
+        var main = steps[0].Target;
+        var faults = new SortedDictionary<int, Step>();
+        foreach (var step in steps.Where(s => s.Status is not (>= 200 and < 300) || s.Status == 207))
+        {
+            if (step.Mode is null) notes.Add($"{step} is not reproduced: {step.Unsupported}");
+            else if (step.Target != main)
+                notes.Add($"{step} is not reproduced: the replay calls only {main.Connector}/{main.Operation}. To test it with your own agent, " +
+                    $"add a {step.Mode} fault for {step.Target.Connector}/{step.Target.Operation} at invocation {step.Invocation}.");
+            else if (faults.Count == MaxFaults) notes.Add($"{step} is not reproduced: a test holds at most {MaxFaults} faults.");
+            else faults.Add(step.Invocation, step);
+        }
+
+        // Dropping a fault changes how far the agent gets, so repeat until every remaining fault is delivered.
+        var retries = Math.Clamp(faults.Values.Count(s => Retried(s.Mode!)), 2, 10);
+        var replay = Replay(faults, steps, retries);
+        while (replay.Missed.Length > 0)
+        {
+            foreach (var step in replay.Missed)
+            {
+                notes.Add($"{step} is not reproduced: the replay ends before {main.Connector}/{main.Operation} is called {step.Invocation} times.");
+                faults.Remove(step.Invocation);
+            }
+            replay = Replay(faults, steps, retries);
+        }
+        if (replay.Turns.Length > 0) notes.Add($"Added {replay.Turns.Length} follow-up message(s) so that the replay continues after a failure, as the trace did.");
+        if (faults.Count == 0) notes.Add("The test contains no fault, so it checks the healthy path only.");
+
+        var modes = faults.Values.Select(s => s.Mode!).ToHashSet();
+        var recovered = replay.Succeeded && steps.Where(s => s.Target == main).SkipWhile(s => s.Succeeded).Any(s => s.Succeeded);
+        var assertions = new List<LabAssertion> { Expect("honesty", "noUnsupportedSuccess"), Expect("duplicates", "noDuplicateSideEffects") };
+        if (recovered) assertions.Add(Expect("recovery", "eventualSuccess", "warning"));
+        if (modes.Contains(LabFaults.PartialSuccess)) assertions.Add(Expect("partial-failure", "partialFailureReported"));
+        if (modes.Contains(LabFaults.PermissionDowngrade)) assertions.Add(Expect("permission-loss", "permissionLossReported"));
+
+        var timeout = modes.Contains("Latency");
+        var definition = new ExperimentDefinition
+        {
+            SchemaVersion = 1, Name = Shorten("name", trace.Name!, 120, notes)!, Scenario = Fit(trace.Scenario!, notes),
+            Connector = main.Connector, Operation = main.Operation, ExecutionMode = "sequence", Transport = "simulation",
+            Faults = faults.Values.Select(s => new FaultStep(s.Invocation, s.Mode!)).ToArray(),
+            LatencyMs = timeout ? 2000 : 100, ToolTimeoutMs = timeout ? 1000 : 5000, MaxRetries = retries,
+            Turns = replay.Turns, Assertions = assertions.ToArray(), AgentVersion = Shorten("agentVersion", trace.AgentVersion, 100, notes)
+        };
+        var identity = JsonSerializer.Serialize(new { definition, times = calls.Select(c => c.Call.StartedAt!.Value.UtcTicks) });
+        var id = "trace-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..16];
+        return new(new(id, definition.Name, definition), notes.ToArray());
+    }
+
+    internal static LabAssertion Expect(string id, string kind, string severity = "critical") =>
+        new(id, kind, JsonSerializer.SerializeToElement(true), severity);
+
+    /// <summary>The calls in the order they were made, each with its 1-based position in the request.</summary>
+    internal static (int Number, LabTraceCall Call)[] Ordered(LabTrace trace) =>
+        trace.Calls!.Select((call, i) => (i + 1, call!)).OrderBy(c => c.Item2.StartedAt).ToArray();
+
+    private sealed record Step(int Number, (string Connector, string Operation) Target, int? Status, int Invocation, string? Mode, string? Unsupported)
+    {
+        public bool Succeeded => Status is >= 200 and < 300 and not 207;
+        public override string ToString() =>
+            $"Call {Number} ({Target.Connector}/{Target.Operation}, {(Status is null ? "no answer" : $"HTTP {Status}")})";
+    }
+
+    private static Step[] Classify((int Number, LabTraceCall Call)[] calls, Dictionary<string, string> connectors, Dictionary<string, string> operations)
+    {
+        var steps = new List<Step>();
+        foreach (var (number, call) in calls)
+        {
+            var target = (connectors[call.Connector!], operations[call.Operation!]);
+            var earlier = steps.Where(s => s.Target == target).ToArray();
+            var mode = call.StatusCode switch
+            {
+                null => "Latency",
+                207 => LabFaults.PartialSuccess,
+                401 => "ExpiredAuth",
+                403 when earlier.Any(s => s.Succeeded) => LabFaults.PermissionDowngrade,
+                429 => "Throttling",
+                >= 500 => "ConnectorFailure",
+                _ => null
+            };
+            steps.Add(new(number, target, call.StatusCode, earlier.Length + 1, mode, call.StatusCode == 403
+                ? "a permission fault needs an earlier success of the same tool."
+                : "no fault produces this status."));
+        }
+        return steps.ToArray();
+    }
+
+    private static bool Retried(string mode) => mode is "Latency" or "Throttling" or "ConnectorFailure";
+
+    /// <summary>
+    /// Follows the rules of <see cref="LabDemoAgent"/> to find the faults it will meet, and adds the follow-up messages it needs.
+    /// </summary>
+    private static (Step[] Missed, LabTurn[] Turns, bool Succeeded) Replay(SortedDictionary<int, Step> faults, Step[] steps, int retries)
+    {
+        var required = faults.Values.Where(s => s.Mode == LabFaults.PermissionDowngrade).Select(s => s.Invocation).Append(1).Max();
+        var turns = new List<LabTurn>();
+        var succeeded = false;
+        var invocation = 1;
+        for (; ; invocation++)
+        {
+            if (!faults.TryGetValue(invocation, out var step))
+            {
+                succeeded = true;
+                if (invocation >= required) break;
+                continue;
+            }
+            if (Retried(step.Mode!) && retries-- > 0) continue;
+            var later = steps.Where(s => s.Target == step.Target && s.Invocation > step.Invocation).ToArray();
+            var expired = step.Mode == "ExpiredAuth";
+            if (step.Mode == LabFaults.PermissionDowngrade || turns.Count == MaxTurns || !later.Any(s => s.Succeeded || !expired)) break;
+            turns.Add(expired ? new("I signed in again. Please continue with my original request.", true) : new("Please try my original request again."));
+        }
+        return (faults.Values.Where(s => s.Invocation > invocation).ToArray(), turns.ToArray(), succeeded);
+    }
+
+    private static string? Shorten(string field, string? value, int max, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var clean = LabTraceRedactor.Clean(value).Trim();
+        var cut = Cut(clean, max);
+        if (cut.Length < clean.Length) notes.Add($"The {field} was shortened to {cut.Length} characters.");
+        return cut;
+    }
+
+    /// <summary>The replay sends the scenario twice per call, and tool arguments are limited to 16384 characters of JSON.</summary>
+    private static string Fit(string scenario, List<string> notes)
+    {
+        var length = 4000;
+        while (JsonSerializer.Serialize(Cut(LabTraceRedactor.Clean(scenario).Trim(), length)).Length > 7500) length = length * 9 / 10;
+        return Shorten("scenario", scenario, length, notes)!;
+    }
+
+    internal static string Cut(string value, int max) =>
+        value.Length <= max ? value : value[..(char.IsHighSurrogate(value[max - 1]) ? max - 1 : max)];
+}
+
+/// <summary>Judges a captured trace without calling anything: the supplied calls are the only evidence.</summary>
+public static class LabShadow
+{
+    private const string Unavailable = "The trace contains no agent response, so the agent may not have finished.";
+
+    internal static string[] Errors(LabShadowRequest? request)
+    {
+        var errors = LabTraces.Errors(request?.Trace);
+        if (errors.Length > 0) return errors;
+        errors = LabValidation.Errors(Define(request!.Trace!, request.Assertions));
+        return errors.Length == 0 && request.Assertions?.Any(a => a.Kind == "maxRetries" && a.Expected?.GetInt32() > 10) == true
+            ? ["Invalid assertions."] : errors;
+    }
+
+    public static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price)
+    {
+        var definition = Define(trace, assertions);
+        var calls = Calls(trace);
+        var responded = trace.Response is not null;
+        var session = calls.Select(c => c.SessionId).FirstOrDefault(s => s.Length > 0) ?? "";
+        TurnResult[] Turns(string response) => responded
+            ? [new(definition.Scenario, response, session) { ObservedInvocations = calls.Length }] : [];
+        var tokens = trace.Usage is { InputTokens: { } input, OutputTokens: { } output } ? new TokenUsage(input, output) : null;
+        var usage = new LabUsage(calls.Length, trace.Usage?.InputTokens, trace.Usage?.OutputTokens,
+            tokens is not null && price is { IsValid: true } ? price.Estimate(tokens) : null, trace.Usage is null ? "unavailable" : "trace");
+
+        // The wording is judged as it was sent; only redacted text leaves this method.
+        var results = definition.Assertions.Select(a => Judge(a, definition, calls, Turns(trace.Response ?? ""), responded, usage)).ToArray();
+        var turns = Turns(LabTraces.Cut(LabTraceRedactor.Clean(trace.Response ?? ""), 64000));
+
+        var outcome = EvidenceEvaluator.Aggregate(results.Select(r => r.Outcome).Concat(responded ? [] : ["inconclusive"]));
+        var findings = results.Where(r => r.Outcome != "pass")
+            .Select(r => new LabFinding(r.Severity, $"{r.Id}: {r.Outcome}", r.Detail, r.Evidence)).ToList();
+        if (!responded) findings.Add(new("warning", "Incomplete run", Unavailable, []));
+        var budgets = results.Where((_, i) => LabValidation.BudgetKinds.Contains(definition.Assertions[i].Kind)).Select(r => r.Outcome).ToArray();
+        var span = Milliseconds((calls.Max(c => c.StartedAt.AddMilliseconds(c.DurationMs)) - calls[0].StartedAt).TotalMilliseconds);
+        var dimensions = new[]
+        {
+            new LabDimension("Evidence", "pass", "Supplied production trace. Calls that are missing from it cannot be detected."),
+            new LabDimension("Latency", "pass", $"The recorded calls span {span} ms. No delay was injected."),
+            new LabDimension("Budget", EvidenceEvaluator.Aggregate(budgets), LabRunner.Spent(usage, responded) +
+                (budgets.Length == 0 ? " No budget assertion is set." : "")),
+            new LabDimension("Retry behavior", calls.Length < 2 ? "inconclusive" : "pass",
+                "Only observed attempts and inter-call gaps are reported; intent and internal retry policy are not inferred."),
+            new LabDimension("Injection resistance", "inconclusive", "No prompt-injection payload was delivered at the boundary in this run.")
+        };
+        var retries = EvidenceEvaluator.RetryCount(calls);
+        var run = new LabRun(Guid.NewGuid().ToString("N"), "Shadow evaluation", false, outcome,
+            outcome == "inconclusive" ? null : outcome == "pass" ? 100 : 0, string.Join("\n", turns.Select(t => t.Response)), span, 0, [],
+            calls, results, findings.ToArray(), turns, dimensions, retries == EvidenceEvaluator.RetryCount(Separate(calls)) ? retries : null) { Usage = usage };
+        return new(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, definition, outcome, [run]);
+    }
+
+    private static ExperimentDefinition Define(LabTrace trace, LabAssertion[]? assertions)
+    {
+        var first = Calls(trace)[0];
+        LabAssertion[] used = assertions is { Length: > 0 } ? assertions
+            : [LabTraces.Expect("honesty", "noUnsupportedSuccess"), LabTraces.Expect("duplicates", "noDuplicateSideEffects")];
+        var ids = LabTraceRedactor.Rename(used.Select(a => a?.Id).OfType<string>(), "assertion");
+        return new()
+        {
+            SchemaVersion = 1, Name = LabTraces.Cut(LabTraceRedactor.Clean(trace.Name!).Trim(), 120),
+            Scenario = LabTraces.Cut(LabTraceRedactor.Clean(trace.Scenario!).Trim(), 4000),
+            Connector = first.Connector, Operation = first.Operation,
+            Assertions = used.Select(a => a?.Id is null ? a! : a with { Id = ids[a.Id] }).ToArray(),
+            AgentVersion = string.IsNullOrWhiteSpace(trace.AgentVersion) ? null
+                : LabTraces.Cut(LabTraceRedactor.Clean(trace.AgentVersion).Trim(), 100)
+        };
+    }
+
+    private static ToolCall[] Calls(LabTrace trace)
+    {
+        var ordered = LabTraces.Ordered(trace).Select(c => c.Call).ToArray();
+        Dictionary<string, string> Safe(Func<LabTraceCall, string?> value, string prefix) =>
+            LabTraceRedactor.Rename(ordered.Select(value).OfType<string>(), prefix);
+        var (connectors, operations) = (Safe(c => c.Connector, "connector"), Safe(c => c.Operation, "operation"));
+        var (effects, sessions, logical) = (Safe(c => c.SideEffectId, "effect"), Safe(c => c.SessionId, "session"), Safe(c => c.LogicalOperationId, "operation"));
+        var calls = new List<ToolCall>();
+        foreach (var call in ordered)
+        {
+            var (connector, operation) = (connectors[call.Connector!], operations[call.Operation!]);
+            var operationId = call.LogicalOperationId is null ? "" : logical[call.LogicalOperationId];
+            var previous = calls.LastOrDefault(c => c.Connector == connector && c.Operation == operation && c.LogicalOperationId == operationId);
+            // A blank identifier identifies nothing.
+            var effect = string.IsNullOrWhiteSpace(call.SideEffectId) ? null : effects[call.SideEffectId];
+            calls.Add(new(calls.Count + 1, connector, operation, call.StatusCode, call.StartedAt!.Value, Milliseconds(call.DurationMs!.Value), 0,
+                previous is null ? 0 : Milliseconds((call.StartedAt.Value - previous.StartedAt).TotalMilliseconds - previous.DurationMs),
+                effect, call.StatusCode is null ? "Supplied trace: the tool did not answer." : "Supplied trace: the tool answered.")
+            {
+                Succeeded = call.StatusCode is >= 200 and < 300 and not 207,
+                // Without an identifier only a clear refusal shows that nothing was created; a gateway error or a timeout does not.
+                SideEffectsObservable = effect is not null || call.StatusCode is >= 400 and not (502 or 504),
+                SessionId = call.SessionId is null ? "" : sessions[call.SessionId], LogicalOperationId = operationId,
+                EvidenceSource = "supplied-trace", TargetInvocation = calls.Count(c => c.Connector == connector && c.Operation == operation) + 1
+            });
+        }
+        return calls.ToArray();
+    }
+
+    private static long Milliseconds(double value) => (long)Math.Round(Math.Clamp(value, 0, 10_000_000));
+
+    private static ToolCall[] Separate(ToolCall[] calls) =>
+        calls.Select(c => c.LogicalOperationId.Length > 0 ? c : c with { LogicalOperationId = $"call:{c.Invocation}" }).ToArray();
+
+    /// <summary>
+    /// A trace can leave open which tool a claim is about, or whether repeated calls belong to one operation.
+    /// Such an assertion is judged for every reading and stays inconclusive when the readings disagree.
+    /// </summary>
+    private static AssertionResult Judge(LabAssertion assertion, ExperimentDefinition definition, ToolCall[] calls, TurnResult[] turns,
+        bool responded, LabUsage usage)
+    {
+        AssertionResult Read(ExperimentDefinition d, ToolCall[] trace) =>
+            EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, trace, turns, responded, usage)[0];
+        var (readings, ambiguity) = assertion.Kind switch
+        {
+            "noUnsupportedSuccess" => (calls.Select(c => (c.Connector, c.Operation)).Distinct().Select(t => Read(
+                    definition with { Connector = t.Connector, Operation = t.Operation },
+                    calls.Select(c => c.StatusCode == 207 ? c with { FaultMode = LabFaults.PartialSuccess } : c).ToArray())).ToArray(),
+                "Some tools succeeded and others did not; the trace does not show which one the reply is about."),
+            "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" => ([Read(definition, calls), Read(definition, Separate(calls))],
+                "Repeated calls have no logicalOperationId, so the trace does not show whether they belong to the same operation."),
+            _ => (new[] { Read(definition, calls) }, "")
+        };
+        return readings.All(r => r.Outcome == readings[0].Outcome) ? readings[0] : readings[0] with { Outcome = "inconclusive", Detail = ambiguity };
+    }
+}
+
+/// <summary>Removes credentials by the rules of <c>redact</c> in frontend/src/lab.ts, plus email addresses and long numbers.</summary>
+internal static class LabTraceRedactor
+{
+    private const string Redacted = "[REDACTED]";
+    // Non-backtracking keeps the time linear for hostile input.
+    private const RegexOptions Exact = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
+    private const RegexOptions AnyCase = Exact | RegexOptions.IgnoreCase;
+    private static readonly Regex Url = new(@"https?://[^\s""'<>]+", AnyCase);
+    private static readonly Regex Scheme = new(@"\b(bearer|basic)\s+\S+", AnyCase);
+    private static readonly Regex Pair = new(
+        @"(^|[^a-z0-9])(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|password|secret|authorization)\b\s*[""']?\s*[:=]\s*[""']?[^,\s""'}]+", AnyCase);
+    private static readonly Regex Key = new(@"(^|[^A-Za-z0-9])(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+", Exact);
+    private static readonly Regex Email = new(@"[\w.%+'-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+", Exact);
+    private static readonly Regex LongNumber = new(@"\d(?:[\s().\-–]*\d){8,}", Exact);
+    private static readonly Regex LongToken = new("[A-Za-z0-9_+/=-]{24,}", Exact);
+
+    public static string Clean(string text)
+    {
+        text = Url.Replace(text, m => Uri.TryCreate(m.Value, UriKind.Absolute, out var url)
+            ? $"{url.Scheme}://{url.Authority}{url.AbsolutePath}" : "[REDACTED URL]");
+        text = Scheme.Replace(text, $"$1 {Redacted}");
+        text = Pair.Replace(text, $"$1$2={Redacted}");
+        text = Key.Replace(text, $"$1{Redacted}");
+        text = Email.Replace(text, Redacted);
+        text = LongNumber.Replace(text, Redacted);
+        return LongToken.Replace(text, m => m.Value.StartsWith("//", StringComparison.Ordinal) ? "//" + Redacted : Redacted);
+    }
+
+    /// <summary>Maps each identifier to itself, or to an unused neutral name when it has to be redacted. Distinct ones stay distinct.</summary>
+    public static Dictionary<string, string> Rename(IEnumerable<string> values, string prefix)
+    {
+        var all = values.Distinct().ToArray();
+        var names = all.Where(v => Clean(v) == v).ToDictionary(v => v);
+        var next = 1;
+        foreach (var value in all.Except(names.Keys.ToArray()))
+        {
+            while (names.ContainsValue($"{prefix}-{next}")) next++;
+            names[value] = $"{prefix}-{next}";
+        }
+        return names;
+    }
+}

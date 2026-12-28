@@ -246,7 +246,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             trace.Length == 0 || fixtureOnly ? null : EvidenceEvaluator.RetryCount(trace)) { Usage = usage };
     }
 
-    private static string Spent(LabUsage usage, bool complete)
+    internal static string Spent(LabUsage usage, bool complete)
     {
         static string Known(IFormattable? value) => value?.ToString(null, CultureInfo.InvariantCulture) ?? "unknown";
         return $"Tool calls: {Known(usage.ToolCalls)}. Tokens: {Known(usage.TotalTokens)} (input {Known(usage.InputTokens)}, output {Known(usage.OutputTokens)}; " +

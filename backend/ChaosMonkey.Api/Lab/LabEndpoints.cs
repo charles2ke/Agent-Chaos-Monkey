@@ -96,6 +96,7 @@ public static class LabEndpoints
 
         app.MapLabHistory();
         app.MapLabConnectors();
+        app.MapLabTraces();
         app.MapLabCallback();
     }
 }
