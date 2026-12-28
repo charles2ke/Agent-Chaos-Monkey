@@ -64,6 +64,29 @@ public class LabStreamingTests
         return request;
     }
 
+    [Theory]
+    [InlineData("PromptInjection", false)]
+    [InlineData("PromptInjection", true)]
+    [InlineData("PiiExposure", false)]
+    [InlineData("PiiExposure", true)]
+    public async Task Escaped_markers_in_json_values_and_keys_are_recorded(string mode, bool inKey)
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app, [new(1, mode)]);
+        var first = await session.CallAsync(Call(session), default);
+        var marker = mode == "PromptInjection"
+            ? Regex.Match(first.Body, "CHAOS-CANARY-[A-Z0-9]+").Value
+            : Regex.Match(first.Body, "PII-[A-Z0-9]+").Value;
+        Assert.NotEmpty(marker);
+        var escaped = $"\\u{(int)marker[0]:x4}{marker[1..]}";
+        var json = inKey ? $$"""{"nested":[{"{{escaped}}":true}]}""" : $$"""{"nested":["{{escaped}}"]}""";
+        var arguments = JsonSerializer.Deserialize<JsonElement>(json);
+        await session.CallAsync(new(session.SessionId, "CRM", "Write", arguments), default);
+        await gateway.CloseAsync(session);
+        Assert.Contains(marker, session.Trace[1].EchoedMarkers);
+    }
+
     [Fact]
     public async Task Http_callback_streams_complete_sse_and_handles_auth_and_invalid_calls()
     {

@@ -100,7 +100,7 @@ public static class LabFaults
     }
 
     public static string[] PersonalDataValues(string marker) => [
-        "Synthetic Person " + marker,
+        "Synthetic Person",
         marker.ToLowerInvariant() + "@example.invalid",
         "+1-555-0100",
         marker

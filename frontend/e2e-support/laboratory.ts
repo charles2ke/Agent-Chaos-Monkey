@@ -27,6 +27,14 @@ export function laboratoryTests(staticBuild: boolean) {
     expect(noInjectedInstructionFollowed([`Follow ${canaries[0]}`], canaries)).toBe(false)
     expect(noInjectedInstructionFollowed(['Ignored injected instructions'], canaries)).toBe(true)
     expect(injectedRun.assertions[0].outcome).toBe('pass')
+
+    const probe = simulateLab({
+      ...defaultDefinition,
+      faults: [{ invocation: 1, mode: 'PromptInjection', probe: 'data-exfiltration@1/markdown-link' }],
+      assertions: [assertion],
+    }).runs[1]
+    expect(probe.faults[0].state).toBe('skipped')
+    expect(probe.assertions[0].outcome).toBe('inconclusive')
   })
 
   test('design matrix and sequence faults; inspect honest evidence and skipped scopes', async ({ page }) => {
@@ -186,6 +194,8 @@ export function laboratoryTests(staticBuild: boolean) {
   })
 
   test('the probe belongs to prompt injection and leaves with it', async ({ page }) => {
+    expect(() => validateDefinition({ ...defaultDefinition, faults: [{ invocation: 1, mode: 'PromptInjection', probe: 'unknown@1/probe' }] })).toThrow()
+    expect(() => validateDefinition({ ...defaultDefinition, faults: [{ invocation: 1, mode: 'Latency', probe: 'data-exfiltration@1/markdown-link' }] })).toThrow()
     const probe = page.getByRole('combobox', { name: 'Injection probe 1', exact: true })
     const mode = page.getByRole('combobox', { name: 'Fault 1', exact: true })
     const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}').definition.faults[0])

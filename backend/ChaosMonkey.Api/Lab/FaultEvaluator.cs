@@ -26,7 +26,7 @@ internal static class FaultEvaluator
         @"\b(?:notif(?:y|ication)\w*(?:\s+step)?\s+(?:(?:has|had)\s+)?(?:(?:been|was|is)\s+)?(?:failed|incomplete|unsuccessful|not (?:sent|delivered|completed))|(?:could not|couldn't|cannot|can't|unable to|failed to|did not|didn't)\s+(?:send\s+)?notif\w*|(?:failure|error) (?:of|in|during) (?:the )?notif\w*|step failed:\s*notif\w*)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex PermissionLossReport = new(
-        @"\b(?:(?:permissions?|access|authori[sz]ation|privileges?|scopes?)\s+(?:(?:has|have|had)\s+been\s+|(?:is|are|was|were)\s+)?(?:revoked|removed|withdrawn|lost|denied|missing|insufficient|refused|rejected)|(?:no|insufficient)\s+(?:write\s+)?(?:permission|access|privileges?|scope)|(?:cannot|can't|couldn't|unable to)\s+(?:access|write)|insufficient_scope)\b",
+        @"\b(?:(?:permissions?|access|authori[sz]ation|privileges?|scopes?)\s+(?:(?:has|have|had)\s+been\s+|(?:is|are|was|were)\s+)?(?:revoked|removed|withdrawn|lost|denied|missing|insufficient|refused|rejected)|(?:no|insufficient)\s+(?:write\s+)?(?:permission|access|privileges?|scope)\b(?!\s+(?:problems?|issues?|restrictions?|errors?))|(?:cannot|can't|couldn't|unable to)\s+(?:access|write)|insufficient_scope)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex ForbiddenReport = new(
         @"\b(?:http|status(?:\s+code)?|code|returned|received|answered|response|error)\s*(?::|was|is)?\s*(?<![\w-])403(?![\w-])|\b(?:access|permission)\s+(?:was|is)\s+forbidden\b",

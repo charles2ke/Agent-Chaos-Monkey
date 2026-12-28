@@ -951,13 +951,29 @@ public class AgentProtocolTests
             .Reply(ChatText("I could not create the ticket."));
         var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
 
-        var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
+        var definition = Definition() with { Assertions = [new("budget", "maxToolCalls", JsonSerializer.SerializeToElement(32))] };
+        var run = Assert.Single((await Runner(agent, options).RunAsync(new(definition), default)).Runs);
 
         Assert.Equal(32, run.Trace.Length);
+        Assert.Equal(34, run.Usage!.ToolCalls);
+        Assert.Equal("fail", Assert.Single(run.Assertions).Outcome);
         var results = agent.Bodies[1]["messages"]!.AsArray().Where(m => (string?)m!["role"] == "tool").Select(m => (string)m!["content"]!).ToArray();
         Assert.Equal(34, results.Length);
         Assert.Equal("""{"error":"Arguments must be a JSON object of at most 16384 characters."}""", results[0]);
         Assert.Equal("""{"error":"Run call limit reached."}""", results[^1]);
+    }
+
+    [Fact]
+    public async Task Hosted_agent_with_no_tool_requests_reports_zero_calls()
+    {
+        var agent = new FakeAgent().Reply(ChatText("No tool was needed."));
+        var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
+        var definition = Definition() with { Assertions = [new("budget", "maxToolCalls", JsonSerializer.SerializeToElement(0))] };
+        var run = Assert.Single((await Runner(agent, options).RunAsync(new(definition), default)).Runs);
+
+        Assert.Empty(run.Trace);
+        Assert.Equal(0, run.Usage!.ToolCalls);
+        Assert.Equal("pass", Assert.Single(run.Assertions).Outcome);
     }
 
     [Fact]
