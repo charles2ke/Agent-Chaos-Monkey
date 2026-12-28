@@ -21,3 +21,43 @@ The project is a resilience-testing harness, not a production agent service.
 Multi-user identity, tenant isolation, public-facing authorization and vendor-tied
 telemetry are not provided because they require deployment/product choices; the
 API must be placed behind an operator-configured access boundary when shared.
+
+## Live smoke suites
+
+The Amazon Bedrock, Amazon Ergo and AWS AI Factory paths are tested against local fakes only. Opt-in suites in
+[`LiveSmokeTests.cs`](../backend/ChaosMonkey.Tests/LiveSmokeTests.cs) can call the real providers, so that provider
+drift is caught. No live run has been recorded yet, and **a skipped suite verifies nothing**.
+
+Each suite boots the real API host, sends one experiment to `/api/experiments`, and checks that the live provider
+(not the heuristic judge or the demo agent) answered, that the verdict, score or reply was parsed, and that no
+credential value appears in the response, the logs or an exception. A suite runs only when all of its variables are
+set; an empty value counts as missing. Ordinary variables such as `OPENAI_API_KEY` or `AWS_PROFILE` never start one.
+
+| Provider | Route | Variables |
+| --- | --- | --- |
+| Amazon Bedrock | `bedrock` judge | `LIVE_BEDROCK_MODEL`, `LIVE_BEDROCK_REGION`, plus AWS credentials from the default chain |
+| Amazon Ergo | `openai` judge, and `openai-chat` agent under test | `LIVE_ERGO_URL`, `LIVE_ERGO_MODEL`, `LIVE_ERGO_API_KEY` |
+| AWS AI Factory | `bedrock` judge | `LIVE_AIFACTORY_URL`, `LIVE_AIFACTORY_REGION`, `LIVE_AIFACTORY_MODEL`, plus AWS credentials from the default chain |
+| AWS AI Factory | `openai` judge | `LIVE_AIFACTORY_OPENAI_URL`, `LIVE_AIFACTORY_OPENAI_MODEL`, `LIVE_AIFACTORY_OPENAI_API_KEY` |
+| AWS AI Factory | `anthropic` judge | `LIVE_AIFACTORY_ANTHROPIC_URL`, `LIVE_AIFACTORY_ANTHROPIC_MODEL`, `LIVE_AIFACTORY_ANTHROPIC_API_KEY` |
+
+Each `LIVE_*_URL` is the `Llm__BaseUrl` value that the [README](../README.md) shows for that route.
+
+To run the configured suites locally (these are paid calls):
+
+```bash
+export LIVE_BEDROCK_REGION=us-west-2
+export LIVE_BEDROCK_MODEL=<Bedrock model or inference profile ID>
+dotnet test backend/ChaosMonkey.slnx --filter "Category=Live" --logger "console;verbosity=normal"
+```
+
+The variables also apply to a plain `dotnet test`, so unset them afterwards. An IAM Identity Center profile can't be
+used directly; run `eval "$(aws configure export-credentials --format env)"` first.
+
+The [`Live provider smoke`](../.github/workflows/live-smoke.yml) workflow runs the same suites weekly and on demand,
+never on pull requests. Store the `*_API_KEY` values as repository secrets and everything else as repository
+variables, whose values appear in the workflow log. For the two AWS IAM routes, set the variable `LIVE_AWS_ROLE_ARN`
+to a role that trusts GitHub's OIDC provider for this repository and allows `bedrock:InvokeModel`. The job summary
+lists each route as passed, failed or skipped. The workflow is green when nothing is configured, so read the summary,
+not the badge. A GitHub-hosted runner can't reach a private AI Factory endpoint; run those suites from inside your
+network.

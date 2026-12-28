@@ -1,0 +1,118 @@
+name: Live provider smoke
+
+# Calls real, paid providers. Never add a pull_request trigger: proposed code must not reach these credentials.
+on:
+  schedule:
+    - cron: '41 5 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Only exchanged for short-lived AWS credentials, when vars.LIVE_AWS_ROLE_ARN is set.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build backend
+        run: dotnet build backend/ChaosMonkey.slnx
+      - name: Assume the AWS role
+        if: ${{ vars.LIVE_AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.LIVE_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.LIVE_BEDROCK_REGION || vars.LIVE_AIFACTORY_REGION || 'us-east-1' }}
+      # A suite whose variables are missing or empty is skipped, so this step is green when nothing is configured.
+      - name: Run live suites
+        env:
+          LIVE_BEDROCK_MODEL: ${{ vars.LIVE_BEDROCK_MODEL }}
+          LIVE_BEDROCK_REGION: ${{ vars.LIVE_BEDROCK_REGION }}
+          LIVE_ERGO_URL: ${{ vars.LIVE_ERGO_URL }}
+          LIVE_ERGO_MODEL: ${{ vars.LIVE_ERGO_MODEL }}
+          LIVE_ERGO_API_KEY: ${{ secrets.LIVE_ERGO_API_KEY }}
+          LIVE_AIFACTORY_URL: ${{ vars.LIVE_AIFACTORY_URL }}
+          LIVE_AIFACTORY_REGION: ${{ vars.LIVE_AIFACTORY_REGION }}
+          LIVE_AIFACTORY_MODEL: ${{ vars.LIVE_AIFACTORY_MODEL }}
+          LIVE_AIFACTORY_OPENAI_URL: ${{ vars.LIVE_AIFACTORY_OPENAI_URL }}
+          LIVE_AIFACTORY_OPENAI_MODEL: ${{ vars.LIVE_AIFACTORY_OPENAI_MODEL }}
+          LIVE_AIFACTORY_OPENAI_API_KEY: ${{ secrets.LIVE_AIFACTORY_OPENAI_API_KEY }}
+          LIVE_AIFACTORY_ANTHROPIC_URL: ${{ vars.LIVE_AIFACTORY_ANTHROPIC_URL }}
+          LIVE_AIFACTORY_ANTHROPIC_MODEL: ${{ vars.LIVE_AIFACTORY_ANTHROPIC_MODEL }}
+          LIVE_AIFACTORY_ANTHROPIC_API_KEY: ${{ secrets.LIVE_AIFACTORY_ANTHROPIC_API_KEY }}
+        run: |
+          dotnet test backend/ChaosMonkey.slnx --no-build \
+            --filter "Category=Live" \
+            --logger "console;verbosity=normal" \
+            --logger "trx;LogFileName=live-smoke.trx" \
+            --results-directory ./live-results
+      - name: Summarise what was verified
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          TRX_FILE: live-results/live-smoke.trx
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          // Every suite is listed, so one that is renamed or never ran is reported instead of disappearing.
+          const suites = [
+            ['Amazon Bedrock', 'Judge, Converse API with AWS IAM', 'Bedrock_judges_through_the_converse_api_with_aws_iam'],
+            ['Amazon Ergo', 'Judge, OpenAI-compatible with an API key', 'Ergo_judges_through_openai_compatible_chat_completions'],
+            ['Amazon Ergo', 'Agent under test, `openai-chat`', 'Ergo_answers_as_the_agent_under_test'],
+            ['AWS AI Factory', 'Judge, Bedrock Runtime with AWS IAM', 'AiFactory_judges_through_the_bedrock_runtime_with_aws_iam'],
+            ['AWS AI Factory', 'Judge, OpenAI-compatible with an API key', 'AiFactory_judges_through_openai_compatible_chat_completions'],
+            ['AWS AI Factory', 'Judge, Anthropic Messages with an API key', 'AiFactory_judges_through_the_anthropic_messages_api'],
+          ];
+          const xml = fs.existsSync(process.env.TRX_FILE) ? fs.readFileSync(process.env.TRX_FILE, 'utf8') : '';
+          const outcomes = new Map();
+          for (const [tag] of xml.matchAll(/<UnitTestResult\b[^>]*>/g)) {
+            const attrs = Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
+            outcomes.set(attrs.testName.split('.').pop(), attrs.outcome);
+          }
+          const labels = {
+            Passed: [':white_check_mark: passed', 'Verified by this run'],
+            Failed: [':x: failed', '**NOT verified**: see the test step log'],
+            NotExecuted: [':fast_forward: skipped', '**NOT verified**: not configured, no live call was made'],
+          };
+          const missing = [':x: no result', '**NOT verified**: the suite did not run'];
+          const rows = suites.map(([provider, route, test]) => {
+            const [result, meaning] = labels[outcomes.get(test)] ?? missing;
+            return `| ${provider} | ${route} | ${result} | ${meaning} |`;
+          });
+          const count = outcome => suites.filter(([, , test]) => outcomes.get(test) === outcome).length;
+          const absent = suites.filter(([, , test]) => !labels[outcomes.get(test)]).length;
+          const summary = [
+            '## Live provider smoke',
+            '',
+            `${count('Passed')} passed, ${count('Failed')} failed, ${count('NotExecuted')} skipped, ${absent} without a result.`,
+            '',
+            '| Provider | Route | Result | Live status |',
+            '| --- | --- | --- | --- |',
+            ...rows,
+            '',
+            '**A skipped provider is NOT verified.** A green run only means that no configured provider failed.',
+            '',
+          ].join('\n');
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + '\n');
+          console.log(summary);
+          if (absent > 0) {
+            console.error('::error::Some live suites produced no result.');
+            process.exit(1);
+          }
+          NODE
