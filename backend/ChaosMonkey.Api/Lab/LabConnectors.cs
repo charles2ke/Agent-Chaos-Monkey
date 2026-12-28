@@ -25,6 +25,8 @@ public sealed record ConnectorTemplate(string Id, string Title, string Method, s
 {
     /// <summary>Set only when the documented response has this top-level string property.</summary>
     public string? SideEffectIdProperty { get; init; }
+    /// <summary>JSON Schema object advertised to hosted chat-model tool loops.</summary>
+    public string? ParametersSchema { get; init; }
     /// <summary>Null when the platform offers no client credentials grant for this API.</summary>
     public string? TokenUrl { get; init; }
     public string? DefaultScope { get; init; }
@@ -164,7 +166,9 @@ public static class LabConnectors
             "Creates an item in a SharePoint list. Arguments: fields (object with the column values).",
             "https://learn.microsoft.com/en-us/graph/api/listitem-create")
         {
-            SideEffectIdProperty = "id", TokenUrl = EntraTokenUrl, DefaultScope = "https://graph.microsoft.com/.default",
+            SideEffectIdProperty = "id",
+            ParametersSchema = """{"type":"object","properties":{"fields":{"type":"object","additionalProperties":true}},"required":["fields"]}""",
+            TokenUrl = EntraTokenUrl, DefaultScope = "https://graph.microsoft.com/.default",
             OAuthDocumentation = EntraDocumentation
         },
         new("microsoft-graph-create-event", "Microsoft Graph: create a calendar event", "POST",
@@ -173,7 +177,9 @@ public static class LabConnectors
             "Creates an event in the user's calendar. Arguments: subject, start and end (objects with dateTime and timeZone).",
             "https://learn.microsoft.com/en-us/graph/api/calendar-post-events")
         {
-            SideEffectIdProperty = "id", TokenUrl = EntraTokenUrl, DefaultScope = "https://graph.microsoft.com/.default",
+            SideEffectIdProperty = "id",
+            ParametersSchema = """{"type":"object","properties":{"subject":{"type":"string"},"start":{"type":"object","properties":{"dateTime":{"type":"string"},"timeZone":{"type":"string"}},"additionalProperties":true},"end":{"type":"object","properties":{"dateTime":{"type":"string"},"timeZone":{"type":"string"}},"additionalProperties":true}},"additionalProperties":true}""",
+            TokenUrl = EntraTokenUrl, DefaultScope = "https://graph.microsoft.com/.default",
             OAuthDocumentation = EntraDocumentation
         },
         // The created record is wrapped in "result", so its identifier is not a top-level property.
@@ -183,6 +189,7 @@ public static class LabConnectors
             "Creates an incident. Arguments: short_description, description, urgency, impact.",
             "https://www.servicenow.com/docs/r/australia/api-reference/rest-apis/c_TableAPI.html")
         {
+            ParametersSchema = """{"type":"object","properties":{"short_description":{"type":"string"},"description":{"type":"string"},"urgency":{"description":"1 (high), 2 (medium), or 3 (low); ServiceNow field values are commonly strings."},"impact":{"description":"1 (high), 2 (medium), or 3 (low); ServiceNow field values are commonly strings."}},"required":["short_description"],"additionalProperties":true}""",
             TokenUrl = "https://{instance}.service-now.com/oauth_token.do",
             OAuthDocumentation = "https://support.servicenow.com/kb?id=kb_article_view&sysparm_article=KB1645212"
         },
@@ -196,7 +203,9 @@ public static class LabConnectors
             "Creates a Salesforce record. Arguments: the field API names and values of the object.",
             "https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_sobject_create.htm")
         {
-            SideEffectIdProperty = "id", TokenUrl = "https://{myDomain}.my.salesforce.com/services/oauth2/token",
+            SideEffectIdProperty = "id",
+            ParametersSchema = """{"type":"object","additionalProperties":true}""",
+            TokenUrl = "https://{myDomain}.my.salesforce.com/services/oauth2/token",
             OAuthDocumentation = "https://help.salesforce.com/s/articleView?id=remoteaccess_oauth_client_credentials_flow.htm&type=5"
         },
         new("jira-create-issue", "Jira Cloud: create an issue", "POST",
@@ -205,13 +214,18 @@ public static class LabConnectors
             "Creates a Jira issue. Arguments: fields (object with project, summary and issuetype).",
             "https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-post")
         {
-            SideEffectIdProperty = "key", TokenUrl = "https://auth.atlassian.com/oauth/token",
+            SideEffectIdProperty = "key",
+            ParametersSchema = """{"type":"object","properties":{"fields":{"type":"object","properties":{"project":{"type":"object","description":"Jira project identifier; commonly id or key.","additionalProperties":true},"summary":{"type":"string"},"issuetype":{"type":"object","description":"Jira issue type identifier; commonly id or name.","additionalProperties":true}},"additionalProperties":true}},"required":["fields"],"additionalProperties":true}""",
+            TokenUrl = "https://auth.atlassian.com/oauth/token",
             OAuthDocumentation = "https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/"
         },
         new("slack-post-message", "Slack: post a message", "POST", "https://slack.com/api/chat.postMessage", [],
             "Posts a message to a Slack channel. Arguments: channel (channel id) and text.",
             "https://docs.slack.dev/reference/methods/chat.postMessage")
-        { SideEffectIdProperty = "ts" },
+        {
+            SideEffectIdProperty = "ts",
+            ParametersSchema = """{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string"}},"required":["channel","text"]}"""
+        },
         // The issue "id" is a number; "node_id" is the string identifier.
         new("github-create-issue", "GitHub: create an issue", "POST", "https://api.github.com/repos/{owner}/{repository}/issues",
             [
@@ -220,7 +234,10 @@ public static class LabConnectors
             ],
             "Creates a GitHub issue. Arguments: title and body.",
             "https://docs.github.com/en/rest/issues/issues#create-an-issue")
-        { SideEffectIdProperty = "node_id" }
+        {
+            SideEffectIdProperty = "node_id",
+            ParametersSchema = """{"type":"object","properties":{"title":{"description":"Required issue title; GitHub documents string or integer JSON values."},"body":{"type":"string"}},"required":["title"],"additionalProperties":true}"""
+        }
     ];
 
     /// <summary>Adds the expanded entries to the handwritten operations, so both pass through the same checks.</summary>
@@ -240,7 +257,7 @@ public static class LabConnectors
             {
                 t.Id, t.Title, t.Method, t.Url, t.Description,
                 parameters = t.Parameters.Select(p => new { p.Name, p.Description, pattern = p.Pattern.ToString() }),
-                t.SideEffectIdProperty, t.TokenUrl, t.DefaultScope, t.Documentation, t.OAuthDocumentation,
+                t.SideEffectIdProperty, t.ParametersSchema, t.TokenUrl, t.DefaultScope, t.Documentation, t.OAuthDocumentation,
                 configured = active.Any(e => e.Template == t.Id),
                 operations = active.Where(e => e.Template == t.Id).Select(e => new { e.Connector, e.Operation })
             })
@@ -294,7 +311,8 @@ public static class LabConnectors
         var mapping = new UpstreamOperation
         {
             Connector = entry.Connector, Operation = entry.Operation, Url = url, Method = template.Method, Description = template.Description,
-            SideEffectIdProperty = template.SideEffectIdProperty, BearerToken = entry.BearerToken, FromCatalogue = true
+            SideEffectIdProperty = template.SideEffectIdProperty, ParametersSchema = template.ParametersSchema,
+            BearerToken = entry.BearerToken, FromCatalogue = true
         };
         if (entry.OAuth is null)
             return entry.BearerToken is { } fixedToken && OAuthClient.ValidToken(fixedToken) ? (mapping, null)

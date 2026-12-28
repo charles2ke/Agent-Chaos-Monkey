@@ -64,6 +64,8 @@ A failure that the test cannot reproduce is listed in `notes` with the reason:
 
 The replay reproduces the type of failure, not the exact status code, payload or timing. Text over the limits of the web app (name 120, scenario 4000, version 100 characters) is shortened, also with a note.
 
+The Laboratory loads imported definitions in the offline simulator by default. To run the unchanged definition through the backend, explicitly select **Run simulations on backend** before running it. This sends the run to `/api/lab/run`; if the definition names an allowlisted agent endpoint, the backend contacts that agent and supplies simulated connector responses. It does not call the configured connector operations. This is not an offline fallback: a backend error is reported rather than silently switching execution modes. On GitHub Pages, only the offline simulator is available.
+
 ## Judge a trace in shadow mode
 
 `POST /api/lab/shadow` returns the same result shape as `/api/lab/run`, with one run called "Shadow evaluation". Nothing is called and nothing is injected.
@@ -95,6 +97,7 @@ With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is r
 
 Both endpoints redact all text they return:
 
+- Configured enterprise keys and gateway credentials are also removed. Shadow evaluation judges the captured evidence before that configured-secret scrubbing is applied to its response.
 - URLs are reduced to scheme, host and path.
 - Credentials after the words `Bearer` and `Basic`, values after names such as `api_key`, `token`, `password` or `secret`, keys starting with `sk-`, `ghp_` or `github_pat_`, and any run of 24 or more characters that could be a key.
 - Email addresses, and numbers of 9 or more digits, including those written with spaces, dashes, dots or brackets.

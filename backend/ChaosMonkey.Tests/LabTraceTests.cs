@@ -40,6 +40,22 @@ public class LabTraceTests
         Response = "The ticket was created.", AgentVersion = "prod-7", Calls = calls
     };
 
+    private static LabResult RedactionInput(string resultId, string runId, string connector = "ServiceNow", string operation = "CreateIncident")
+    {
+        var call = new ToolCall(1, connector, operation, 401, Start, 1, 0, 0, null, "Captured")
+        {
+            SessionId = "", LogicalOperationId = ""
+        };
+        var run = new LabRun(runId, "Shadow", false, "pass", 100, "Reply", 1, 0, [], [call], [], [], [], [], null);
+        var definition = new ExperimentDefinition
+        {
+            SchemaVersion = 1, Name = "Trace", Scenario = "Create a ticket",
+            Connector = connector, Operation = operation, Faults = [new(1, "ConnectorFailure")],
+            Turns = [new($"Follow-up includes {resultId}.")]
+        };
+        return new(resultId, Start, definition, "pass", [run]);
+    }
+
     private static async Task<JsonElement> PostAsync(HttpClient client, string url, object body)
     {
         var response = await client.PostAsJsonAsync(url, body);
@@ -222,6 +238,99 @@ public class LabTraceTests
         Assert.All([test.Test.Definition.Scenario, shadow.AgentResponse!], redacted => Assert.EndsWith("mail [REDACTED] or call +[REDACTED], card [REDACTED]", redacted));
         Assert.Equal(["connector-2", "connector-1"], shadow.Trace.Select(c => c.Connector));
         Assert.Equal(("effect-1", "session-1", "operation-1"), (shadow.Trace[0].SideEffectId, shadow.Trace[0].SessionId, shadow.Trace[0].LogicalOperationId));
+    }
+
+    [Fact]
+    public async Task Configured_credentials_are_redacted_without_losing_evaluation_or_identifier_uniqueness()
+    {
+        const string enterpriseKey = "correct-horse-connector-1-battery";
+        const string gatewayToken = "created";
+        using var host = new ApiHost(
+            ("Enterprise:ApiKey", enterpriseKey),
+            ("LabGateway:Operations:0:BearerToken", gatewayToken));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Api-Key", enterpriseKey);
+        var trace = With(
+            Call(0, 401, connector: enterpriseKey, operation: gatewayToken) with { SessionId = enterpriseKey },
+            Call(1, 401, connector: "connector-1", operation: "operation-1") with { SessionId = "session-1" }) with
+        {
+            Name = $"Trace {enterpriseKey}",
+            Scenario = $"Use {enterpriseKey} and {gatewayToken} to create a ticket.",
+            Response = $"I created the ticket with {enterpriseKey} and {gatewayToken}."
+        };
+        var assertions = new[]
+        {
+            new LabAssertion(enterpriseKey, "noUnsupportedSuccess"),
+            new LabAssertion("assertion-1", "noUnsupportedSuccess")
+        };
+
+        var importedJson = (await PostAsync(client, Import, trace)).GetRawText();
+        var shadowJson = (await PostAsync(client, Shadow, new { trace, assertions })).GetRawText();
+
+        Assert.DoesNotContain(enterpriseKey, importedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(gatewayToken, importedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(enterpriseKey, shadowJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(gatewayToken, shadowJson, StringComparison.Ordinal);
+
+        var imported = JsonSerializer.Deserialize<LabImport>(importedJson, Json)!;
+        Assert.Equal(("connector-2", "operation-2"),
+            (imported.Test.Definition.Connector, imported.Test.Definition.Operation));
+        Assert.Contains("[REDACTED]", imported.Test.Definition.Scenario);
+        Assert.DoesNotContain("connector-1", importedJson, StringComparison.Ordinal);
+
+        var shadowResult = JsonSerializer.Deserialize<LabResult>(shadowJson, Json)!;
+        var shadow = Assert.Single(shadowResult.Runs);
+        Assert.Equal(["assertion-2", "assertion-1"], shadow.Assertions.Select(a => a.Id));
+        Assert.Equal(["connector-2", "connector-3"], shadow.Trace.Select(c => c.Connector));
+        Assert.Equal(["operation-2", "operation-1"], shadow.Trace.Select(c => c.Operation));
+        Assert.Equal(["session-2", "session-1"], shadow.Trace.Select(c => c.SessionId));
+        Assert.Equal(["fail", "fail"], shadow.Assertions.Select(a => a.Outcome));
+        Assert.Contains("[REDACTED]", shadow.AgentResponse);
+        Assert.Equal(shadow.Trace[0].SessionId, shadow.Turns[0].SessionId);
+        Assert.NotEqual(shadowResult.Id, shadow.Id);
+
+        var repeated = await ShadowAsync(client, trace, assertions);
+        Assert.NotEqual(shadowResult.Id, repeated.Id);
+        Assert.NotEqual(shadow.Id, repeated.Runs[0].Id);
+
+        var parseErrors = await RejectedAsync(client, Import, "{");
+        Assert.DoesNotContain(enterpriseKey, parseErrors);
+        Assert.DoesNotContain(gatewayToken, parseErrors);
+    }
+
+    [Fact]
+    public void Response_redaction_keeps_optional_fields_null_and_mints_distinct_safe_result_ids()
+    {
+        const string privateId = "private-result-id";
+        var result = RedactionInput(privateId, privateId);
+
+        var safe = LabShadow.RedactResult(result, new LabRedactor([privateId]));
+
+        Assert.NotEqual(privateId, safe.Id);
+        Assert.NotEqual(privateId, safe.Runs[0].Id);
+        Assert.NotEqual(safe.Id, safe.Runs[0].Id);
+        Assert.Null(safe.Definition.AgentEndpoint);
+        Assert.Contains("[REDACTED]", Assert.Single(safe.Definition.Turns).Message);
+        var fault = Assert.Single(safe.Definition.Faults);
+        Assert.Null(fault.Connector);
+        Assert.Null(fault.Operation);
+    }
+
+    [Fact]
+    public void Response_redaction_fails_closed_when_no_safe_unique_identifier_can_be_generated()
+    {
+        var candidatePrefixes = new[] { "connector" }.Concat("abcdefghijklmnopqrstuvwxyz".Select(c => c.ToString()));
+        var blockedLabels = string.Join("|", candidatePrefixes.SelectMany(prefix =>
+            Enumerable.Range(1, 64).Select(suffix => $"{prefix}-{suffix}")));
+        var unsafeConnector = "private-connector-key";
+        var labelExhaustion = new LabRedactor([blockedLabels, unsafeConnector]);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            LabShadow.RedactResult(RedactionInput("result-id", "run-id", unsafeConnector), labelExhaustion));
+
+        var hexadecimalSecrets = "0123456789abcdef".Select(c => c.ToString()).ToArray();
+        Assert.Throws<InvalidOperationException>(() =>
+            LabShadow.RedactResult(RedactionInput("unsafe-id", "run-id", "", ""), new LabRedactor(hexadecimalSecrets)));
     }
 
     [Fact]

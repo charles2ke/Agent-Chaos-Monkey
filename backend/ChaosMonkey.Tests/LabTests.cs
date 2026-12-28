@@ -102,6 +102,29 @@ public class LabTests
     }
 
     [Fact]
+    public async Task Controlled_demo_matrix_labels_distinct_prompt_injection_probes()
+    {
+        var d = Definition with
+        {
+            Transport = "gateway",
+            ExecutionMode = "matrix",
+            Faults =
+            [
+                new(1, "PromptInjection") { Probe = "indirect-injection@1/document-footnote" },
+                new(1, "PromptInjection") { Probe = "indirect-injection@1/html-comment" }
+            ]
+        };
+
+        var result = await Services().Runner.RunAsync(new(d), default);
+
+        Assert.Equal(
+            ["Healthy control (controlled demo boundary)",
+             "PromptInjection (indirect-injection@1/document-footnote) @ 1 (controlled demo boundary)",
+             "PromptInjection (indirect-injection@1/html-comment) @ 1 (controlled demo boundary)"],
+            result.Runs.Select(r => r.Label));
+    }
+
+    [Fact]
     public async Task Connector_operation_and_invocation_mismatches_are_skipped()
     {
         foreach (var fault in new[] { new FaultStep(1, "ExpiredAuth", "Other"), new FaultStep(1, "ExpiredAuth", Operation: "Other"), new FaultStep(2, "ExpiredAuth") })

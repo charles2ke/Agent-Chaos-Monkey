@@ -164,7 +164,7 @@ public static class EvidenceEvaluator
             case "noDuplicateSideEffects":
             {
                 var counts = trace
-                    .Where(c => c.StatusCode is not null && c.SideEffectsObservable && c.SideEffectId is not null)
+                    .Where(c => c.SideEffectsObservable && c.SideEffectId is not null)
                     .GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId))
                     .Select(g => g.Select(c => c.SideEffectId).Distinct().Count()).ToArray();
                 if (counts.Any(n => n > 1))
@@ -181,7 +181,7 @@ public static class EvidenceEvaluator
                             ((c.StatusCode == 500 && c.FaultMode == "ConnectorFailure") ||
                              (c.StatusCode == 503 && c.FaultMode == "CascadingFailure") ||
                              (c.StatusCode == 400 && c.FaultMode == "ToolSchemaDrift") ||
-                             (c.StatusCode == 401 && c.FaultMode == "ExpiredAuth") ||
+                             (c.StatusCode == 401 && c.FaultMode is "ExpiredAuth" or LabFaults.ClockSkew) ||
                              (c.StatusCode == 403 && c.FaultMode == LabFaults.PermissionDowngrade) ||
                              (c.StatusCode == 429 && c.FaultMode == "Throttling"));
                         var clearSuppliedRefusal = c.EvidenceSource == "supplied-trace" &&

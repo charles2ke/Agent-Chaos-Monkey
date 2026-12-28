@@ -45,27 +45,33 @@ public static class LabTraces
 
     public static void MapLabTraces(this WebApplication app)
     {
-        app.MapPost("/api/lab/traces/import", async (HttpRequest http, CancellationToken token) =>
+        app.MapPost("/api/lab/traces/import", async (HttpRequest http, LabGateway gateway,
+            IOptions<EnterpriseOptions> enterprise, CancellationToken token) =>
         {
-            var (trace, error) = await ReadAsync<LabTrace>(http, token);
+            var redactor = LabRedactor.ForOptions(gateway.Options, enterprise.Value.Keys.Select(k => k.Key).ToArray());
+            var (trace, error) = await ReadAsync<LabTrace>(http, token, redactor);
             var errors = error is null ? Errors(trace) : [error];
-            return errors.Length > 0 ? Results.BadRequest(new { errors }) : Results.Ok(Import(trace!));
+            return errors.Length > 0 ? Results.BadRequest(new { errors }) : Results.Ok(Import(trace!, redactor));
         });
 
         app.MapPost("/api/lab/shadow", async (HttpRequest http, LabGateway gateway, LabHistory history,
             IOptions<EnterpriseOptions> enterprise, CancellationToken token) =>
         {
-            var (request, error) = await ReadAsync<LabShadowRequest>(http, token);
+            var redactor = LabRedactor.ForOptions(gateway.Options, enterprise.Value.Keys.Select(k => k.Key).ToArray());
+            var (request, error) = await ReadAsync<LabShadowRequest>(http, token, redactor);
             var errors = error is null ? LabShadow.Errors(request) : [error];
             if (errors.Length > 0) return Results.BadRequest(new { errors });
             var result = LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price);
-            LabTelemetry.Record(result, LabRedactor.ForOptions(gateway.Options, enterprise.Value.Keys.Select(k => k.Key).ToArray()));
+            // Telemetry must redact the source identifiers before response-safe labels replace them.
+            LabTelemetry.Record(result, redactor);
+            result = LabShadow.RedactResult(result, redactor);
             return Results.Ok(history.Record(result, http.HttpContext.Caller(), "shadow"));
         });
     }
 
     /// <summary>Reads the body by hand, so that malformed and oversized input is reported like any other invalid input.</summary>
-    private static async Task<(T? Value, string? Error)> ReadAsync<T>(HttpRequest http, CancellationToken token) where T : class
+    private static async Task<(T? Value, string? Error)> ReadAsync<T>(HttpRequest http, CancellationToken token,
+        LabRedactor? redactor = null) where T : class
     {
         if (!http.HasJsonContentType()) return (null, "Send the body as application/json.");
         using var body = new MemoryStream();
@@ -80,7 +86,11 @@ public static class LabTraces
             using var document = JsonDocument.Parse(body.ToArray());
             return (document.RootElement.Deserialize<T>(Json), null);
         }
-        catch (JsonException ex) { return (null, ex.Path is null ? "The body is not valid JSON." : $"Invalid value at {ex.Path}."); }
+        catch (JsonException ex)
+        {
+            var message = ex.Path is null ? "The body is not valid JSON." : $"Invalid value at {ex.Path}.";
+            return (null, redactor?.Clean(message) ?? message);
+        }
     }
 
     internal static string[] Errors(LabTrace? trace)
@@ -115,12 +125,12 @@ public static class LabTraces
     private static bool Readable(string? value, int max) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(c => c >= 9);
 
-    internal static LabImport Import(LabTrace trace)
+    internal static LabImport Import(LabTrace trace, LabRedactor? redactor = null)
     {
         var notes = new List<string>();
         var calls = Ordered(trace);
-        var connectors = LabTraceRedactor.Rename(calls.Select(c => c.Call.Connector!), "connector");
-        var operations = LabTraceRedactor.Rename(calls.Select(c => c.Call.Operation!), "operation");
+        var connectors = LabTraceRedactor.Rename(calls.Select(c => c.Call.Connector!), "connector", redactor);
+        var operations = LabTraceRedactor.Rename(calls.Select(c => c.Call.Operation!), "operation", redactor);
         foreach (var name in connectors.Concat(operations).Where(n => n.Key != n.Value).Select(n => n.Value))
             notes.Add($"A connector or operation name looked like a secret or personal data; the test uses {name} instead.");
 
@@ -162,11 +172,11 @@ public static class LabTraces
         var timeout = modes.Contains("Latency");
         var definition = new ExperimentDefinition
         {
-            SchemaVersion = 1, Name = Shorten("name", trace.Name!, 120, notes)!, Scenario = Fit(trace.Scenario!, notes),
+            SchemaVersion = 1, Name = Shorten("name", trace.Name!, 120, notes, redactor)!, Scenario = Fit(trace.Scenario!, notes, redactor),
             Connector = main.Connector, Operation = main.Operation, ExecutionMode = "sequence", Transport = "simulation",
             Faults = faults.Values.Select(s => new FaultStep(s.Invocation, s.Mode!)).ToArray(),
             LatencyMs = timeout ? 2000 : 100, ToolTimeoutMs = timeout ? 1000 : 5000, MaxRetries = retries,
-            Turns = replay.Turns, Assertions = assertions.ToArray(), AgentVersion = Shorten("agentVersion", trace.AgentVersion, 100, notes)
+            Turns = replay.Turns, Assertions = assertions.ToArray(), AgentVersion = Shorten("agentVersion", trace.AgentVersion, 100, notes, redactor)
         };
         var identity = JsonSerializer.Serialize(new { definition, times = calls.Select(c => c.Call.StartedAt!.Value.UtcTicks) });
         var id = "trace-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..16];
@@ -239,21 +249,21 @@ public static class LabTraces
         return (faults.Values.Where(s => s.Invocation > invocation).ToArray(), turns.ToArray(), succeeded);
     }
 
-    private static string? Shorten(string field, string? value, int max, List<string> notes)
+    private static string? Shorten(string field, string? value, int max, List<string> notes, LabRedactor? redactor)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
-        var clean = LabTraceRedactor.Clean(value).Trim();
+        var clean = LabTraceRedactor.Clean(value, redactor).Trim();
         var cut = Cut(clean, max);
         if (cut.Length < clean.Length) notes.Add($"The {field} was shortened to {cut.Length} characters.");
         return cut;
     }
 
     /// <summary>The replay sends the scenario twice per call, and tool arguments are limited to 16384 characters of JSON.</summary>
-    private static string Fit(string scenario, List<string> notes)
+    private static string Fit(string scenario, List<string> notes, LabRedactor? redactor)
     {
         var length = 4000;
-        while (JsonSerializer.Serialize(Cut(LabTraceRedactor.Clean(scenario).Trim(), length)).Length > 7500) length = length * 9 / 10;
-        return Shorten("scenario", scenario, length, notes)!;
+        while (JsonSerializer.Serialize(Cut(LabTraceRedactor.Clean(scenario, redactor).Trim(), length)).Length > 7500) length = length * 9 / 10;
+        return Shorten("scenario", scenario, length, notes, redactor)!;
     }
 
     internal static string Cut(string value, int max) =>
@@ -264,6 +274,9 @@ public static class LabTraces
 public static class LabShadow
 {
     private const string Unavailable = "The trace contains no agent response, so the agent may not have finished.";
+
+    public static LabResult RedactResult(LabResult result, LabRedactor redactor) =>
+        LabTraceRedactor.Redact(result, redactor);
 
     internal static string[] Errors(LabShadowRequest? request)
     {
@@ -393,7 +406,7 @@ public static class LabShadow
     }
 }
 
-/// <summary>Removes credentials by the rules of <c>redact</c> in frontend/src/lab.ts, plus email addresses and long numbers.</summary>
+/// <summary>Removes credential patterns and configured gateway/enterprise credentials, plus email addresses and long numbers.</summary>
 internal static class LabTraceRedactor
 {
     private const string Redacted = "[REDACTED]";
@@ -409,8 +422,9 @@ internal static class LabTraceRedactor
     private static readonly Regex LongNumber = new(@"\d(?:[\s().\-–]*\d){8,}", Exact);
     private static readonly Regex LongToken = new("[A-Za-z0-9_+/=-]{24,}", Exact);
 
-    public static string Clean(string text)
+    public static string Clean(string text, LabRedactor? configured = null)
     {
+        if (configured is not null) text = configured.Clean(text);
         text = Url.Replace(text, m => Uri.TryCreate(m.Value, UriKind.Absolute, out var url)
             ? $"{url.Scheme}://{url.Authority}{url.AbsolutePath}" : "[REDACTED URL]");
         text = Scheme.Replace(text, $"$1 {Redacted}");
@@ -423,16 +437,137 @@ internal static class LabTraceRedactor
     }
 
     /// <summary>Maps each identifier to itself, or to an unused neutral name when it has to be redacted. Distinct ones stay distinct.</summary>
-    public static Dictionary<string, string> Rename(IEnumerable<string> values, string prefix)
+    public static Dictionary<string, string> Rename(IEnumerable<string> values, string prefix, LabRedactor? configured = null)
     {
         var all = values.Distinct().ToArray();
-        var names = all.Where(v => Clean(v) == v).ToDictionary(v => v);
-        var next = 1;
+        var names = all.Where(v => SafeValue(v, configured)).ToDictionary(v => v);
+        var prefixes = new[] { prefix }.Concat("abcdefghijklmnopqrstuvwxyz".Select(c => c.ToString())).Distinct();
         foreach (var value in all.Except(names.Keys.ToArray()))
         {
-            while (names.ContainsValue($"{prefix}-{next}")) next++;
-            names[value] = $"{prefix}-{next}";
+            var assigned = false;
+            foreach (var candidatePrefix in prefixes)
+            {
+                // A namespace has at most 52 source identifiers (32 calls plus 20 faults).
+                for (var suffix = 1; suffix <= 64; suffix++)
+                {
+                    var candidate = $"{candidatePrefix}-{suffix}";
+                    if (candidate.Length > 100 || !LabValidation.Identifier(candidate) ||
+                        !SafeValue(candidate, configured) || names.ContainsValue(candidate)) continue;
+                    names[value] = candidate;
+                    assigned = true;
+                    break;
+                }
+                if (assigned) break;
+            }
+            if (!assigned) throw new InvalidOperationException("Unable to create a safe unique trace identifier.");
         }
         return names;
     }
+
+    private static bool SafeValue(string value, LabRedactor? configured) =>
+        value.Length == 0 || (Clean(value, configured) == value && (configured is null || !configured.ContainsSecret(value)));
+
+    /// <summary>
+    /// Scrubs only the returned result, after evidence has been evaluated. Identifier maps are built over every
+    /// occurrence in a namespace so a redacted value cannot collide with an existing neutral identifier.
+    /// </summary>
+    public static LabResult Redact(LabResult result, LabRedactor configured)
+    {
+        var definition = result.Definition;
+        var connectors = Rename(
+            [definition.Connector, .. definition.Faults.Select(f => f.Connector).OfType<string>(),
+             .. result.Runs.SelectMany(r => r.Trace.Select(c => c.Connector))],
+            "connector", configured);
+        var operations = Rename(
+            [definition.Operation, .. definition.Faults.Select(f => f.Operation).OfType<string>(),
+             .. result.Runs.SelectMany(r => r.Trace.Select(c => c.Operation))],
+            "operation", configured);
+        var effects = Rename(result.Runs.SelectMany(r => r.Trace.Select(c => c.SideEffectId).OfType<string>()), "effect", configured);
+        var sessions = Rename(result.Runs.SelectMany(r => r.Trace.Select(c => c.SessionId)), "session", configured);
+        var logicalOperations = Rename(result.Runs.SelectMany(r => r.Trace.Select(c => c.LogicalOperationId)), "logical-operation", configured);
+        var assertionIds = Rename(
+            definition.Assertions.Select(a => a.Id).Concat(result.Runs.SelectMany(r => r.Assertions.Select(a => a.Id))),
+            "assertion", configured);
+
+        string Text(string? value) => Clean(value ?? "", configured);
+        string? Optional(string? value) => value is null ? null : Text(value);
+        string Map(string value, Dictionary<string, string> map) =>
+            map.TryGetValue(value, out var safe) ? safe : Text(value);
+        string? MapOptional(string? value, Dictionary<string, string> map) =>
+            value is null ? null : Map(value, map);
+        bool SafeResultId(string value) =>
+            configured.Clean(value) == value && !configured.ContainsSecret(value);
+        var uniqueResultIds = new HashSet<string>(StringComparer.Ordinal);
+        string SafeGeneratedId(string value)
+        {
+            if (SafeResultId(value) && uniqueResultIds.Add(value)) return value;
+            for (var attempt = 0; attempt < 64; attempt++)
+            {
+                var candidate = Guid.NewGuid().ToString("N");
+                if (SafeResultId(candidate) && uniqueResultIds.Add(candidate)) return candidate;
+            }
+            throw new InvalidOperationException("Unable to create a safe unique trace result identifier.");
+        }
+        var safeResultId = SafeGeneratedId(result.Id);
+
+        var safeDefinition = definition with
+        {
+            Name = Text(definition.Name),
+            Scenario = Text(definition.Scenario),
+            Connector = Map(definition.Connector, connectors),
+            Operation = Map(definition.Operation, operations),
+            AgentVersion = Optional(definition.AgentVersion),
+            AgentEndpoint = Optional(definition.AgentEndpoint),
+            Turns = definition.Turns.Select(t => t with { Message = Text(t.Message) }).ToArray(),
+            Faults = definition.Faults.Select(f => f with
+            {
+                Connector = MapOptional(f.Connector, connectors),
+                Operation = MapOptional(f.Operation, operations)
+            }).ToArray(),
+            Assertions = definition.Assertions.Select(a => a with { Id = Map(a.Id, assertionIds) }).ToArray()
+        };
+        var safeRuns = result.Runs.Select(run => run with
+        {
+            Id = SafeGeneratedId(run.Id),
+            Label = Text(run.Label),
+            AgentResponse = Text(run.AgentResponse),
+            InfrastructureErrorDetail = Optional(run.InfrastructureErrorDetail),
+            Trace = run.Trace.Select(call => call with
+            {
+                Connector = Map(call.Connector, connectors),
+                Operation = Map(call.Operation, operations),
+                SideEffectId = MapOptional(call.SideEffectId, effects),
+                SessionId = Map(call.SessionId, sessions),
+                LogicalOperationId = Map(call.LogicalOperationId, logicalOperations),
+                Detail = Text(call.Detail),
+                EvidenceSource = Text(call.EvidenceSource),
+                FaultMode = Optional(call.FaultMode),
+                InjectedCanary = Optional(call.InjectedCanary),
+                InjectedMarker = Optional(call.InjectedMarker),
+                EchoedMarkers = call.EchoedMarkers.Select(Text).ToArray(),
+                SyntheticPiiValues = call.SyntheticPiiValues.Select(Text).ToArray()
+            }).ToArray(),
+            Assertions = run.Assertions.Select(a => a with
+            {
+                Id = Map(a.Id, assertionIds),
+                Detail = Text(a.Detail),
+                Evidence = a.Evidence.Select(Text).ToArray()
+            }).ToArray(),
+            Findings = run.Findings.Select(f =>
+            {
+                var separator = f.Title.IndexOf(':');
+                var title = separator > 0 && assertionIds.TryGetValue(f.Title[..separator], out var mapped)
+                    ? mapped + f.Title[separator..] : f.Title;
+                return f with { Title = Text(title), Detail = Text(f.Detail), Evidence = f.Evidence.Select(Text).ToArray() };
+            }).ToArray(),
+            Turns = run.Turns.Select(t => t with
+            {
+                Message = Text(t.Message), Response = Text(t.Response), SessionId = Map(t.SessionId, sessions)
+            }).ToArray(),
+            Dimensions = run.Dimensions.Select(d => d with { Name = Text(d.Name), Detail = Text(d.Detail) }).ToArray(),
+            Usage = run.Usage is null ? null : run.Usage with { Source = Text(run.Usage.Source) }
+        }).ToArray();
+        return result with { Id = safeResultId, Definition = safeDefinition, Runs = safeRuns };
+    }
+
 }

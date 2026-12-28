@@ -16,8 +16,8 @@ builds those URLs for common SaaS connectors, so you enter names and IDs instead
 | `github-create-issue` | Issue | `owner`, `repository` | Static token |
 
 `tenantId` is needed only with OAuth. `GET /api/lab/connectors` lists every template with its URL, parameter patterns,
-default scope and documentation links. It also shows which connector and operation names use a template, but never
-parameter values, client IDs or secrets.
+default scope, hosted-tool JSON input schema and documentation links. It also shows which connector and operation names
+use a template, but never parameter values, client IDs or secrets.
 
 ## Enable a template
 
@@ -52,6 +52,29 @@ definition.
 - An invalid entry blocks every Laboratory run. The error names the entry and the setting, but not the value.
 - An entry must not map the same connector and operation as another entry or a `LabGateway:Operations` item.
 - An agent cannot choose or change a URL. Its arguments are sent unchanged as the JSON body.
+
+## Hosted-tool input contracts
+
+Catalogue templates supply operation-specific JSON Schemas to chat-model hosted tool loops. URL/host parameters
+(`tenantId`, `instance`, `cloudId`, and similar) remain host-only; they are never tool arguments.
+
+The contracts intentionally describe portable provider shapes rather than guessing tenant-specific field rules:
+
+- Microsoft Graph SharePoint fields are an object; individual field values may be strings, numbers, or other JSON values.
+- Microsoft Graph event start/end are objects containing `dateTime` and `timeZone`; the schema does not synthesize
+  provider-only defaults.
+- ServiceNow `urgency` and `impact` accept field values commonly encoded as strings in JSON (`"1"` through `"3"`).
+- Salesforce accepts arbitrary sObject field names; field values may be scalar, object, or array JSON values.
+- Jira `fields.project` and `fields.issuetype` are nested objects whose tenant-specific identifiers may use `id`, `key`,
+  or `name`; required custom fields and issue-type rules are discovered by the Jira tenant and cannot be established
+  statically by this catalogue.
+- Slack requires the template's `channel` and `text` arguments.
+- GitHub requires `title`; `body` is optional.
+
+OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages receive these JSON-object schemas through their
+normal tool definitions (with provider-specific names: `parameters` or `input_schema`). The harness sends arguments
+unchanged and does not claim that a provider will validate every provider-specific rule; provider/tenant validation
+can still reject a call. These contracts are not a replacement for the vendors' field-specific documentation.
 
 ## OAuth
 

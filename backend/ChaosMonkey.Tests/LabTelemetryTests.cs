@@ -320,6 +320,8 @@ public class LabTelemetryTests
         Assert.True(root.StartTimeUtc + root.Duration >= tool.StartTimeUtc + tool.Duration);
         Assert.True(run.StartTimeUtc <= tool.StartTimeUtc);
         Assert.True(run.StartTimeUtc + run.Duration >= tool.StartTimeUtc + tool.Duration);
+        Assert.Equal(start.AddMilliseconds(180).UtcDateTime, root.StartTimeUtc.Add(root.Duration));
+        Assert.Equal(start.AddMilliseconds(180).UtcDateTime, run.StartTimeUtc.Add(run.Duration));
     }
 
     [Fact]

@@ -86,7 +86,9 @@ Two more `LabGateway:Operations` keys shape the tools that chat models see: `Des
 description) and `ParametersSchema` (a JSON Schema object for the arguments). Without them, each
 tool takes a single `request` string. A `ParametersSchema` that is not a JSON object fails Laboratory
 validation for chat-model profiles (Settings still shows the profile as ready, because the Run tab
-does not use these schemas); other agents never see the schemas and ignore it.
+does not use these schemas); other agents never see the schemas and ignore it. Catalogue templates
+provide their own operation-specific `ParametersSchema` values; they never expose host-held URL parameters
+as tool arguments.
 
 A misconfigured profile is never called. Its endpoint is rejected with a validation message that
 never echoes configured values, and Settings shows it as **Needs configuration**.

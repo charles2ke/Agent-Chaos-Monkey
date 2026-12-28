@@ -34,6 +34,7 @@ function beyondAssertions(run: LabRun, definition: ExperimentDefinition): Outcom
         run.assertions.some(result => result.id === a.id && result.severity === 'critical' && result.outcome === 'fail'))
     if (!coveredInjection) return 'fail'
   }
+  if (run.infrastructureError) return 'inconclusive'
   if ((run.faults ?? []).some(fault => fault.state === 'skipped' &&
       fault.detail !== 'Not selected: single execution applies only the first fault.')) return 'inconclusive'
   if (run.outcome === 'pass') return 'pass'

@@ -29,6 +29,9 @@ public sealed class LabRedactor(IEnumerable<string?> secrets)
         return Regex.Replace(value, """(?i)("(?:apiKey|api_key|authorization|password|access_token|refresh_token|secret|capability|token)"\s*:\s*")[^"]*""",
             "$1[REDACTED]");
     }
+
+    public bool ContainsSecret(string value) =>
+        value.Length > 0 && Secrets.Any(secret => secret.Contains(value, StringComparison.Ordinal));
 }
 
 public sealed class LabGateway(IHttpClientFactory clients, IOptions<LabGatewayOptions> options)
@@ -360,10 +363,11 @@ public sealed class BoundarySession
             {
                 // A caller that gave up on a slow stream did experience the slowness.
                 var reached = delivered || (streamed && fault?.Mode == LabFaults.SlowDrip);
-                if (alters && !applied)
+                if (alters && (!applied || (fault?.Mode == LabFaults.SlowDrip && !reached)))
                 {
                     _unapplied.Add(fault!);
-                    _faults.Add(Evidence(fault!, "skipped", skipReason));
+                    _faults.Add(Evidence(fault!, "skipped", applied
+                        ? "Slow stream ended before any response chunk reached the caller." : skipReason));
                 }
                 // A duplicate delivery is observed only once the agent has answered the second message.
                 else if (fault is not null && reached && fault.Mode != LabFaults.DuplicateWebhook)
@@ -376,7 +380,7 @@ public sealed class BoundarySession
                 _trace.Add(new(invocation, call.Connector, call.Operation, status, start, clock.ElapsedMilliseconds,
                     delay, retryDelay, effect, detail)
                 {
-                    Succeeded = succeeded, SideEffectsObservable = succeeded && observable && delivered && effect is not null,
+                    Succeeded = succeeded, SideEffectsObservable = observable && effect is not null,
                     SessionId = SessionId, LogicalOperationId = logicalOperation, TargetInvocation = targetInvocation,
                     EvidenceSource = Simulation ? "controlled-simulation" : "gateway",
                     InjectedCanary = delivered ? canary : null,

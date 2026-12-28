@@ -125,7 +125,7 @@ public static class LabFaults
         for (var cut = (tail + id.Length) / 2; cut > tail; cut--)
         {
             var wrong = id[..tail] + id[cut..] + id[tail..cut];
-            if (wrong == id) continue;
+            if (wrong.Equals(id, StringComparison.OrdinalIgnoreCase)) continue;
             var parts = Split(body, [start + tail, start + cut, start + id.Length]);
             return ([parts[0], parts[2], parts[1], parts[3]], wrong);
         }

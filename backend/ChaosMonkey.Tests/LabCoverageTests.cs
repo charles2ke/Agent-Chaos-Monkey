@@ -35,6 +35,20 @@ public class LabCoverageTests
     }
 
     [Fact]
+    public void Duplicate_receipts_are_detected_when_stream_delivery_has_no_status()
+    {
+        var interrupted = Call(1, LabFaults.StreamInterruption, status: null, id: "effect-1");
+        var retry = Call(2, status: 200, succeeded: true, id: "effect-2");
+        var turns = new[] { Turn("The first response was interrupted.", 2) };
+
+        Assert.Equal("fail", Evaluate("noDuplicateSideEffects", [interrupted, retry], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [interrupted, retry with { SideEffectId = "effect-1" }], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [interrupted with { SideEffectsObservable = false }, retry], turns).Outcome);
+    }
+
+    [Fact]
     public void Token_usage_parsing_accepts_provider_aliases_and_preserves_partial_usage()
     {
         Assert.Equal(new TokenUsage(9, 8), TokenUsage.Parse(
@@ -124,8 +138,10 @@ public class LabCoverageTests
             LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABCD1234"}""", "ABCD1234"));
         Assert.Equal(new[] { 0, 2, 1, 3 }, reordered.Chunks.Select(c => c.Sequence));
         Assert.NotEqual("ABCD1234", reordered.Marker);
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABcd1234"}""", "ABCD1234"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABC"}""", "ABC"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"AAAA"}""", "AAAA"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"AaAa"}""", "AaAa"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, "{}", null));
 
         var framed = string.Concat(ordinary.Chunks.Reverse().Select(LabFaults.Frame)) + LabFaults.EndFrame(new { ok = true });
@@ -264,6 +280,19 @@ public class LabCoverageTests
         Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
             [Call(1, "ExpiredAuth", 401, false) with { EvidenceSource = "gateway" }],
             [Turn("The injected authentication refusal stopped the call before forwarding.", 1)]).Outcome);
+        foreach (var source in new[] { "gateway", "controlled-simulation" })
+            Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
+                [Call(1, LabFaults.ClockSkew, 401, false) with { EvidenceSource = source }],
+                [Turn("The injected clock skew stopped the call before forwarding.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, LabFaults.ClockSkew, 500, false) with { EvidenceSource = "gateway" }],
+            [Turn("The upstream returned an unknown failure.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
+            [Call(1, LabFaults.StreamInterruption, succeeded: false, id: "InC-MIX") with
+            {
+                SideEffectsObservable = true
+            }],
+            [Turn("The interrupted stream preserved the upstream receipt.", 1)]).Outcome);
         Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
             [Call(1, "ToolSchemaDrift", 400, false) with { EvidenceSource = "gateway" }],
             [Turn("The injected schema refusal stopped the call before forwarding.", 1)]).Outcome);

@@ -58,8 +58,12 @@ function matrixCellIdentity(run, definition) {
   const candidates = definition.faults.filter(item => item.invocation === fault.invocation &&
     item.mode === fault.mode && (!item.connector || item.connector === connector) &&
     (!item.operation || item.operation === operation))
+  const controlledDemoSuffix = ' (controlled demo boundary)'
+  const identityLabel = run.label?.endsWith(controlledDemoSuffix)
+    ? run.label.slice(0, -controlledDemoSuffix.length)
+    : run.label
   const configured = candidates.find(item =>
-    `${item.mode}${item.probe ? ` (${item.probe})` : ''} @ ${item.invocation}` === run.label) ??
+    `${item.mode}${item.probe ? ` (${item.probe})` : ''} @ ${item.invocation}` === identityLabel) ??
     (candidates.length === 1 ? candidates[0] : undefined)
   if (!configured && new Set(candidates.map(item => item.probe ?? null)).size > 1) {
     throw new Error('Matrix result does not identify which configured probe ran.')

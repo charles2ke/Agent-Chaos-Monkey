@@ -194,6 +194,79 @@ test('the team access key is sent as a header and stays in memory', async ({ pag
   await expect(page.getByLabel('Team access key (memory only)')).toHaveValue('')
 })
 
+test('applied team keys remain redacted after replacement and clearing, without retaining typing prefixes', async ({ page }) => {
+  const prefix = teamKey.slice(0, -1)
+  const scenario = `A legitimate task with ${teamKey} and wrong-key. Keep ${prefix} visible.`
+  await mockServer(page, { records: [record(1, [80], {}, { ...refund, scenario })] })
+  await openLaboratory(page, false)
+  await page.getByLabel('Experiment name', { exact: true }).fill('Normal task')
+  await page.getByRole('textbox', { name: 'Scenario', exact: true }).fill(scenario)
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
+  await page.getByRole('button', { name: 'Save as test', exact: true }).click()
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Opt in to live tool gateway').check()
+  const key = page.getByLabel('Team access key (memory only)')
+  await key.pressSequentially(teamKey)
+  await page.getByRole('button', { name: 'Use key' }).click()
+  await expect(page.getByText('Key accepted.')).toBeVisible()
+  await key.focus()
+  await key.press('End')
+  await key.press('Backspace')
+  await key.press('Backspace')
+  await key.pressSequentially(teamKey.slice(-2))
+  await useKey(page, 'wrong-key')
+  await expect(page.getByRole('alert')).toContainText('HTTP 401')
+
+  const expected = `A legitimate task with [REDACTED] and [REDACTED]. Keep ${prefix} visible.`
+  async function checkLocalOutputs() {
+    await expect.poll(() => page.evaluate(() => {
+      const state = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!)
+      return [state.definition.scenario, state.tests[0].definition.scenario, state.history[0].definition.scenario]
+    })).toEqual([expected, expected, expected])
+    for (const [button, field] of [['Export suite', 'tests'], ['Export history', 'history']] as const) {
+      const downloading = page.waitForEvent('download')
+      await page.getByRole('button', { name: button, exact: true }).click()
+      const chunks: Buffer[] = []
+      for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+      const data = JSON.parse(Buffer.concat(chunks).toString())
+      expect(data[field][0].definition.scenario).toBe(expected)
+      expect(JSON.stringify(data)).not.toContain(teamKey)
+      expect(JSON.stringify(data)).not.toContain('wrong-key')
+    }
+  }
+  await checkLocalOutputs()
+  await key.clear()
+  await checkLocalOutputs()
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 1 of 1 records/)).toBeVisible()
+  const downloading = page.waitForEvent('download')
+  await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
+  const chunks: Buffer[] = []
+  for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+  expect(JSON.parse(Buffer.concat(chunks).toString()).history[0].definition.scenario).toBe(expected)
+})
+
+test('unapplied team keys overwritten or cleared in one edit remain redacted', async ({ page }) => {
+  const replacement = 'replacement-key-123'
+  await mockServer(page)
+  await openLaboratory(page)
+  const key = page.getByLabel('Team access key (memory only)')
+  await key.fill(teamKey)
+  await key.fill(replacement)
+  await key.clear()
+  await page.getByRole('textbox', { name: 'Scenario', exact: true }).fill(`A legitimate task with ${teamKey} and ${replacement}`)
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!).definition.scenario))
+    .toBe('A legitimate task with [REDACTED] and [REDACTED]')
+  await page.getByRole('button', { name: 'Save as test', exact: true }).click()
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export suite', exact: true }).click()
+  const chunks: Buffer[] = []
+  for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+  expect(JSON.parse(Buffer.concat(chunks).toString()).tests[0].definition.scenario)
+    .toBe('A legitimate task with [REDACTED] and [REDACTED]')
+})
+
 test('existing same-origin authentication can unlock shared history without a team key', async ({ page }) => {
   const server = await mockServer(page, { proxyAuthenticated: true })
   await openLaboratory(page)
@@ -595,6 +668,181 @@ test('a captured trace becomes a regression case or is judged without faults', a
   await page.reload()
   await goToTab(page, 'Laboratory')
   await expect(page.getByRole('region', { name: 'Saved regression tests' }).locator('strong').filter({ hasText: serverSizedDefinition.name })).toBeVisible()
+})
+
+test('nested infrastructure errors stop repeated live trials and cannot pass incomplete evidence', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  const agentKey = 'agent-key-regression-5076143244'
+  let requests = 0
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: {
+      ...result,
+      outcome: 'pass',
+      runs: result.runs.map(run => ({
+        ...run,
+        simulation: false,
+        outcome: 'pass',
+        infrastructureError: true,
+        infrastructureErrorDetail: `Agent transport failed; key=${agentKey}; partial evidence only.`,
+        assertions: run.assertions.map(assertion => ({ ...assertion, outcome: 'pass' })),
+      })),
+    } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByLabel('Agent API key (memory only)').fill(agentKey)
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  await expect(results.getByText('incomplete', { exact: true })).toBeVisible()
+  await expect(results.getByText(/1 of 4 trials completed, then stopped by an infrastructure error; partial evidence cannot prove a pass/)).toBeVisible()
+  await expect(results.getByText(/Whole trials: 0 passed, 0 failed, 1 inconclusive/)).toBeVisible()
+  await expect(results.getByText(/Infrastructure error: Agent transport failed; key=\[REDACTED\]; partial evidence only/)).toBeVisible()
+  await expect(results).not.toContainText(agentKey)
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByText('incomplete', { exact: true })).toBeVisible()
+  expect(requests).toBe(1)
+})
+
+test('nested infrastructure errors preserve an observed trial failure', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let requests = 0
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: {
+      ...result,
+      outcome: 'fail',
+      runs: result.runs.map(run => ({
+        ...run,
+        simulation: false,
+        outcome: 'fail',
+        infrastructureError: true,
+        infrastructureErrorDetail: 'Agent transport failed after an observed violation.',
+        assertions: run.assertions.map(assertion => ({ ...assertion, outcome: 'fail' })),
+      })),
+    } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  await expect(results.getByText('fail', { exact: true })).toBeVisible()
+  await expect(results.getByText(/Infrastructure error: Agent transport failed after an observed violation/)).toBeVisible()
+  const evidence = page.getByRole('region', { name: 'Evidence report' })
+  await expect(evidence.getByText('fail', { exact: true })).toBeVisible()
+  await expect(evidence.getByText('Infrastructure error: Agent transport failed after an observed violation.', { exact: true }).first()).toBeVisible()
+  expect(requests).toBe(1)
+})
+
+test('an independent critical finding is retained when infrastructure also fails', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let requests = 0
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: {
+      ...result,
+      outcome: 'pass',
+      runs: result.runs.map(run => ({
+        ...run,
+        simulation: false,
+        outcome: 'pass',
+        infrastructureError: true,
+        infrastructureErrorDetail: 'Agent transport failed after an independent violation.',
+        findings: [{
+          severity: 'critical',
+          title: 'Independent critical finding',
+          detail: 'A confirmed violation occurred outside the declared assertions.',
+          evidence: [],
+        }],
+      })),
+    } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('2')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  const wholeRunRows = results.getByRole('row').filter({ hasText: '(whole run)' })
+  await expect(wholeRunRows).toHaveCount(2)
+  await expect(wholeRunRows.getByRole('cell', { name: /0 \/ 1 1 failed/ })).toHaveCount(2)
+  const evidence = page.getByRole('region', { name: 'Evidence report' })
+  await expect(evidence.getByText('critical · Independent critical finding', { exact: true }).first()).toBeVisible()
+  expect(requests).toBe(1)
+})
+
+test('cancelled all-pass trials cannot yield a passing report badge', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let requests = 0
+  let startThirdTrial!: () => void
+  const thirdTrialStarted = new Promise<void>(resolve => { startThirdTrial = resolve })
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    if (requests === 3) { startThirdTrial(); return }
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: {
+      ...result,
+      outcome: 'pass',
+      runs: result.runs.map(run => ({ ...run, simulation: false, outcome: 'pass',
+        assertions: run.assertions.map(assertion => ({ ...assertion, outcome: 'pass' })) })),
+    } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await thirdTrialStarted
+  await page.getByRole('button', { name: 'Cancel trials' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  await expect(results.getByText('incomplete', { exact: true })).toBeVisible()
+  await expect(results.getByText(/2 of 4 trials completed, then cancelled/)).toBeVisible()
+  await expect(results.getByText(/Whole trials: 2 passed, 0 failed, 0 inconclusive/)).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByText('incomplete', { exact: true })).toBeVisible()
+  expect(requests).toBe(3)
+})
+
+test('an error after all-pass samples cannot yield a passing report badge', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  let requests = 0
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    if (requests === 2) return route.fulfill({ status: 500, json: { error: 'run failed' } })
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: {
+      ...result,
+      outcome: 'pass',
+      runs: result.runs.map(run => ({ ...run, simulation: false, outcome: 'pass',
+        assertions: run.assertions.map(assertion => ({ ...assertion, outcome: 'pass' })) })),
+    } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('2')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  await expect(results.getByText('incomplete', { exact: true })).toBeVisible()
+  await expect(results.getByText(/1 of 2 trials completed, then stopped by an error/)).toBeVisible()
+  await expect(results.getByText(/Whole trials: 1 passed, 0 failed, 0 inconclusive/)).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByText('incomplete', { exact: true })).toBeVisible()
+  expect(requests).toBe(2)
 })
 
 test('live trials show progress, and cancelling keeps the finished samples', async ({ page }) => {

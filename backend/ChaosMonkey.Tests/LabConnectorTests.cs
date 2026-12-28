@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Hosting;
@@ -134,6 +135,13 @@ public class LabConnectorTests
         Assert.Equal((url, "POST", "ServiceNow", "CreateIncident"), (mapping.Url, mapping.Method, mapping.Connector, mapping.Operation));
         Assert.Equal((tokenUrl, source.DefaultScope), (mapping.OAuth?.TokenUrl, mapping.OAuth?.Scope));
         Assert.Equal((source.SideEffectIdProperty, source.Description), (mapping.SideEffectIdProperty, mapping.Description));
+        Assert.Equal(source.ParametersSchema, mapping.ParametersSchema);
+        Assert.NotNull(mapping.ParametersSchema);
+        using (var schema = JsonDocument.Parse(mapping.ParametersSchema!))
+            Assert.Equal(JsonValueKind.Object, schema.RootElement.ValueKind);
+        var tool = Assert.Single(AgentConversation.CreateTools([(mapping.Connector, mapping.Operation)], [mapping]));
+        Assert.Equal(mapping.Description, tool.Description);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(mapping.ParametersSchema), tool.Parameters));
         Assert.Empty(Errors(options));
         Assert.Equal(Valid.Keys.Order(), LabConnectors.Templates.Select(t => t.Id).Order());
     }
@@ -165,6 +173,29 @@ public class LabConnectorTests
             Assert.Empty(options.Operations);
             Assert.Equal([$"LabGateway:Connectors:0:Parameters:{name} is missing or invalid; expected {parameter.Description}."], Errors(options));
         }
+    }
+
+    [Fact]
+    public void Catalogue_schemas_preserve_provider_payload_shapes()
+    {
+        var salesforce = LabConnectors.Templates.Single(t => t.Id == "salesforce-create-record");
+        using var salesforceSchema = JsonDocument.Parse(salesforce.ParametersSchema!);
+        Assert.True(salesforceSchema.RootElement.GetProperty("additionalProperties").GetBoolean());
+
+        var jira = LabConnectors.Templates.Single(t => t.Id == "jira-create-issue");
+        using var jiraSchema = JsonDocument.Parse(jira.ParametersSchema!);
+        var jiraFields = jiraSchema.RootElement.GetProperty("properties").GetProperty("fields");
+        Assert.True(jiraFields.TryGetProperty("properties", out var jiraFieldProperties));
+        Assert.True(jiraFieldProperties.GetProperty("project").GetProperty("additionalProperties").GetBoolean());
+        Assert.True(jiraFieldProperties.GetProperty("issuetype").GetProperty("additionalProperties").GetBoolean());
+        Assert.False(jiraFields.TryGetProperty("required", out _));
+
+        var serviceNow = LabConnectors.Templates.Single(t => t.Id == ServiceNow);
+        using var serviceNowSchema = JsonDocument.Parse(serviceNow.ParametersSchema!);
+        var properties = serviceNowSchema.RootElement.GetProperty("properties");
+        Assert.False(properties.GetProperty("urgency").TryGetProperty("type", out _));
+        Assert.False(properties.GetProperty("impact").TryGetProperty("type", out _));
+        Assert.Equal("short_description", Assert.Single(serviceNowSchema.RootElement.GetProperty("required").EnumerateArray()).GetString());
     }
 
     [Theory]
@@ -355,6 +386,11 @@ public class LabConnectorTests
         Assert.Equal("""{"connector":"Code","operation":"CreateIssue"}""", operation.GetRawText());
         Assert.Equal("https://{instance}.service-now.com/api/now/table/incident", templates[ServiceNow].GetProperty("url").GetString());
         Assert.Equal("instance", Assert.Single(templates[ServiceNow].GetProperty("parameters").EnumerateArray()).GetProperty("name").GetString());
+        Assert.All(templates.Values, t =>
+        {
+            using var schema = JsonDocument.Parse(t.GetProperty("parametersSchema").GetString()!);
+            Assert.Equal(JsonValueKind.Object, schema.RootElement.ValueKind);
+        });
         Assert.All(templates.Values, t => Assert.StartsWith("https://", t.GetProperty("documentation").GetString()));
     }
 }

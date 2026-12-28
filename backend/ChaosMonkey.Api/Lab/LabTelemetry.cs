@@ -39,8 +39,10 @@ public static class LabTelemetry
         {
             var definition = result.Definition;
             var runs = Schedule(result);
-            Emit("chaos.experiment", default, runs.Select(r => r.Start).Append(result.StartedAt).Min(),
-                runs.Select(r => r.End).Append(result.StartedAt).Max(), result.Outcome,
+            var start = runs.Length > 0 ? runs.Select(r => r.Start).Min() : result.StartedAt;
+            var end = runs.Length > 0 ? runs.Select(r => r.End).Max() : result.StartedAt;
+            Emit("chaos.experiment", default, start,
+                end, result.Outcome,
             redactor,
             [
                 ("chaos.result.id", result.Id),
@@ -122,7 +124,7 @@ public static class LabTelemetry
         return result.Runs.Select(run =>
         {
             var start = run.Trace.Select(c => c.StartedAt).Append(end).Min();
-            end = run.Trace.Select(End).Append(start.AddMilliseconds(run.AgentDurationMs)).Append(end).Max();
+            end = run.Trace.Select(End).Append(start.AddMilliseconds(run.AgentDurationMs)).Max();
             return (run, start, end);
         }).ToArray();
     }

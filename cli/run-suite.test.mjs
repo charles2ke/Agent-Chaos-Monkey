@@ -312,7 +312,7 @@ test('matrix cell identity includes fault mode, invocation, and probe', () => {
   const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase', faults }
   const rows = summarizeTrials(matrix, [{
     runs: faults.map(fault => ({
-      label: `${fault.mode}${fault.probe ? ` (${fault.probe})` : ''} @ ${fault.invocation}`,
+      label: `${fault.mode}${fault.probe ? ` (${fault.probe})` : ''} @ ${fault.invocation}${fault.probe ? ' (controlled demo boundary)' : ''}`,
       outcome: 'pass',
       assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
       findings: [],
@@ -341,7 +341,7 @@ test('matrix trials reject ambiguous probe identity instead of merging cells', (
   ]
   const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase', faults }
   const result = { runs: [{
-    label: 'PromptInjection @ 1',
+    label: 'PromptInjection @ 1 (controlled demo boundary)',
     faults: [{ invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase', state: 'planned' }],
     assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
     findings: [],

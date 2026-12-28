@@ -194,8 +194,10 @@ public class LabStreamingTests
         await gateway.CloseAsync(binarySession);
     }
 
-    [Fact]
-    public async Task External_stream_fault_is_skipped_without_a_stream_sink()
+    [Theory]
+    [InlineData(LabFaults.StreamInterruption)]
+    [InlineData(LabFaults.SlowDrip)]
+    public async Task External_stream_fault_is_skipped_without_a_stream_sink(string mode)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -212,11 +214,87 @@ public class LabStreamingTests
         var session = gateway.Open(Definition with
         {
             AgentEndpoint = "https://agent.example", Transport = "gateway"
-        }, [new(1, LabFaults.StreamInterruption)], [], null, default);
+        }, [new(1, mode)], [], null, default);
         await session.CallAsync(Call(session), default);
         await gateway.CloseAsync(session);
         Assert.Contains(session.Faults, f => f.State == "skipped" &&
             f.Detail.Contains("Streaming delivery", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Slow_drip_timeout_before_first_chunk_is_skipped()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app, [new(1, LabFaults.SlowDrip)],
+            Definition with { LatencyMs = 2000, ToolTimeoutMs = 50 });
+        var chunks = 0;
+
+        var response = await session.CallAsync(Call(session), default, (_, _) =>
+        {
+            chunks++;
+            return Task.CompletedTask;
+        });
+        await gateway.CloseAsync(session);
+
+        Assert.Equal(504, response.StatusCode);
+        Assert.Equal(0, chunks);
+        Assert.Contains(session.Faults, f => f.Mode == LabFaults.SlowDrip && f.State == "injected");
+        Assert.Contains(session.Faults, f => f.Mode == LabFaults.SlowDrip && f.State == "skipped");
+        Assert.DoesNotContain(session.Faults, f => f.Mode == LabFaults.SlowDrip && f.State == "observed");
+        Assert.Null(Assert.Single(session.Trace).FaultMode);
+    }
+
+    [Fact]
+    public async Task Slow_drip_disconnect_after_a_chunk_is_observed()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app, [new(1, LabFaults.SlowDrip)]);
+        var chunks = 0;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => session.CallAsync(Call(session), default,
+            (_, _) => ++chunks == 1 ? Task.CompletedTask : throw new IOException("The caller disconnected.")));
+        await gateway.CloseAsync(session);
+
+        Assert.Contains(session.Faults, f => f.Mode == LabFaults.SlowDrip && f.State == "observed");
+        Assert.DoesNotContain(session.Faults, f => f.Mode == LabFaults.SlowDrip && f.State == "skipped");
+        Assert.Equal(LabFaults.SlowDrip, Assert.Single(session.Trace).FaultMode);
+    }
+
+    [Fact]
+    public async Task Stream_interruption_preserves_a_mixed_case_receipt_before_delivery()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLab(builder.Configuration);
+        builder.Services.AddSingleton<IHttpClientFactory>(new FixedClientFactory(
+            """{"status":"ok","id":"InC-MIX"}"""));
+        await using var app = builder.Build();
+        app.MapLab();
+        await app.StartAsync();
+        var options = app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value;
+        options.Enabled = true;
+        options.PublicBaseUrl = "https://lab.example";
+        options.Operations = [new()
+        {
+            Connector = "CRM", Operation = "Write", Url = "https://upstream.example/write",
+            SideEffectIdProperty = "id"
+        }];
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = gateway.Open(Definition with
+        {
+            AgentEndpoint = "https://agent.example", Transport = "gateway"
+        },
+            [new(1, LabFaults.StreamInterruption)], [], null, default);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            session.CallAsync(Call(session), default, (_, _) => throw new IOException("The caller disconnected.")));
+        await gateway.CloseAsync(session);
+
+        var trace = Assert.Single(session.Trace);
+        Assert.Equal("InC-MIX", trace.SideEffectId);
+        Assert.True(trace.SideEffectsObservable);
     }
 
     [Fact]
