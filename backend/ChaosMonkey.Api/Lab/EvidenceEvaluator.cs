@@ -111,7 +111,7 @@ public static class EvidenceEvaluator
             var verdict = FaultEvaluator.Judge(a.Kind, trace, turns);
             return verdict is null ? Result("inconclusive", "Unknown assertion.")
                 : verdict.Outcome == "inconclusive" ? Result(verdict.Outcome, verdict.Detail)
-                : Boolean(verdict.Outcome == "pass", verdict.Detail);
+                : Result((verdict.Outcome == "pass") == (a.Expected?.GetBoolean() ?? true) ? "pass" : "fail", verdict.Detail);
         }
         if (!agentResponded) return Result("inconclusive", "Agent did not complete a response; incomplete evidence.");
         if (trace.Length == 0) return Result("inconclusive", "No tool boundary calls observed. Agent prose is not tool evidence.");
