@@ -24,10 +24,12 @@ function report(outcome, { severity = 'critical', findings = [], runOutcome = ou
 }
 
 /** Runs the CLI against a loopback API that answers with each scripted report in turn. */
-async function run(script_, args = [], { tests = 1, baseline } = {}) {
+async function run(script_, args = [], { tests = 1, baseline, env } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'chaos-suite-'))
   let requests = 0
+  const serverKeys = []
   const server = createServer((request, response) => {
+    serverKeys.push(request.headers['x-api-key'])
     request.resume()
     request.on('end', () => {
       const next = script_[Math.min(requests++, script_.length - 1)]
@@ -45,14 +47,14 @@ async function run(script_, args = [], { tests = 1, baseline } = {}) {
       args = [...args, '--baseline', join(dir, 'baseline.json')]
     }
     const child = spawn(process.execPath, [script, suite, '--url', `http://127.0.0.1:${server.address().port}`,
-      '--output', join(dir, 'out'), ...args], { env: { ...process.env, CHAOS_AGENT_API_KEY: 'agent-secret' } })
+      '--output', join(dir, 'out'), ...args], { env: { ...process.env, CHAOS_AGENT_API_KEY: 'agent-secret', ...env } })
     let output = ''
     child.stdout.on('data', data => { output += data })
     child.stderr.on('data', data => { output += data })
     const code = await new Promise(resolve => child.on('close', resolve))
     const read = async (name) => { try { return await readFile(join(dir, 'out', name), 'utf8') } catch { return '' } }
     const json = await read('chaos-results.json')
-    return { code, output, requests, report: json ? JSON.parse(json) : null, xml: await read('chaos-results.xml') }
+    return { code, output, requests, serverKeys, report: json ? JSON.parse(json) : null, xml: await read('chaos-results.xml') }
   } finally {
     server.close()
     await rm(dir, { recursive: true, force: true })
@@ -70,6 +72,16 @@ test('a single run keeps its exit codes', async () => {
   assert.equal((await run(fails(1))).code, 1)
   assert.equal((await run([report('fail', { severity: 'warning' })])).code, 0)
   assert.equal((await run([500])).code, 2)
+})
+
+test('the server access key travels in its header only and is masked in reports', async () => {
+  assert.deepEqual((await run(passes(1))).serverKeys, [undefined])
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = 'Seen server-secret and agent-secret.'
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'server-secret' } })
+  assert.deepEqual(result.serverKeys, ['server-secret'])
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED] and [REDACTED].')
+  assert.doesNotMatch(result.xml + result.output, /-secret/)
 })
 
 test('an inconclusive critical assertion is missing evidence, not a violation', async () => {

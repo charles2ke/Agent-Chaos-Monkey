@@ -28,6 +28,7 @@ arguments, so a model cannot exfiltrate or forge them.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CHAOS_API_URL` | `http://localhost:5249` | Base URL of the Chaos API. Must be HTTPS, or HTTP on loopback, with no credentials, query or fragment. |
+| `CHAOS_API_KEY` | _(unset)_ | Access key of the Chaos API. Needed when the server sets `Enterprise:ApiKey`; running experiments takes an `editor` or `admin` key. |
 | `CHAOS_AGENT_API_KEY` | _(unset)_ | Credential forwarded to the agent under test. |
 | `CHAOS_TIMEOUT_MS` | `120000` | Per-request timeout in ms (1–600000). `run_lab_suite` applies it per test, not to the whole suite. |
 
@@ -67,7 +68,7 @@ version 1 schema as [`examples/demo-suite.json`](../examples/demo-suite.json).
 
 ## Safety
 
-- Tool arguments are rejected when they carry credentials; use `CHAOS_AGENT_API_KEY`.
+- Tool arguments are rejected when they carry credentials; use `CHAOS_API_KEY` for the server and `CHAOS_AGENT_API_KEY` for the agent.
 - An `agentEndpoint` must be HTTPS, or HTTP on loopback, without credentials,
   query or fragment — the same rule the headless runner applies.
 - Responses are redacted before they reach the model: credential-shaped keys,

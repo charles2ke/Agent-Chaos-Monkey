@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ChaosMonkey.Api.Agents;
+using ChaosMonkey.Api.Enterprise;
 
 namespace ChaosMonkey.Api.Lab;
 
@@ -50,12 +51,13 @@ public static class LabTraces
             return errors.Length > 0 ? Results.BadRequest(new { errors }) : Results.Ok(Import(trace!));
         });
 
-        app.MapPost("/api/lab/shadow", async (HttpRequest http, LabGateway gateway, CancellationToken token) =>
+        app.MapPost("/api/lab/shadow", async (HttpRequest http, LabGateway gateway, LabHistory history, CancellationToken token) =>
         {
             var (request, error) = await ReadAsync<LabShadowRequest>(http, token);
             var errors = error is null ? LabShadow.Errors(request) : [error];
             return errors.Length > 0 ? Results.BadRequest(new { errors })
-                : Results.Ok(LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price));
+                : Results.Ok(history.Record(LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price),
+                    http.HttpContext.Caller(), "shadow"));
         });
     }
 

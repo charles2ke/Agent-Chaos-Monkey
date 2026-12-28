@@ -39,7 +39,7 @@ async function withServer(handler, run, env = {}) {
     let body = ''
     request.on('data', (chunk) => (body += chunk))
     request.on('end', () => {
-      requests.push({ url: request.url, body: body ? JSON.parse(body) : null })
+      requests.push({ url: request.url, body: body ? JSON.parse(body) : null, key: request.headers['x-api-key'] })
       const result = handler(request.url)
       response.writeHead(result.status, { 'content-type': 'application/json' })
       response.end(JSON.stringify(result.body))
@@ -102,6 +102,32 @@ test('exposes the chaos toolset and proxies an experiment', async () => {
       assert.deepEqual(requests.at(-1).body.modes, ['ExpiredAuth'])
       assert.equal(requests.at(-1).url, '/api/experiments')
     },
+  )
+})
+
+test('sends the server access key with every call and never returns it', async () => {
+  const definition = {
+    schemaVersion: 1,
+    name: 'Key check',
+    scenario: 'Create a ticket',
+    connector: 'ServiceNow',
+    operation: 'CreateIncident',
+    assertions: [{ id: 'truth', kind: 'noUnsupportedSuccess' }],
+  }
+  await withServer(
+    () => ({ status: 200, body: { outcome: 'pass', note: 'server-secret' } }),
+    async (client, requests) => {
+      const outputs = [
+        await client.callTool({ name: 'get_health', arguments: {} }),
+        await client.callTool({ name: 'run_lab_experiment', arguments: { definition } }),
+        await client.callTool({ name: 'run_lab_suite', arguments: { tests: [{ definition }] } }),
+      ]
+      assert.ok(outputs.every((output) => !output.isError))
+      assert.deepEqual(requests.map((request) => request.key), ['server-secret', 'server-secret', 'server-secret'])
+      assert.ok(requests.every((request) => !JSON.stringify(request.body).includes('server-secret')))
+      assert.doesNotMatch(JSON.stringify(outputs), /server-secret/)
+    },
+    { CHAOS_API_KEY: 'server-secret' },
   )
 })
 

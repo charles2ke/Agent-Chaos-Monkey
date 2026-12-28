@@ -55,10 +55,13 @@ try {
 }
 
 const token = process.env.CHAOS_AGENT_API_KEY
+// The Chaos API's own access key, needed when the server sets Enterprise:ApiKey.
+const serverKey = process.env.CHAOS_API_KEY
+const secrets = [token, serverKey].filter(Boolean).sort((a, b) => b.length - a.length)
 const sensitiveKey = /^(?:agentApiKey|api[-_]?key|authorization|password|secret|token|access[-_]?token|refresh[-_]?token|cookie|credential|gatewayToken)$/i
 function redact(value) {
   if (typeof value === 'string') {
-    let safe = token ? value.split(token).join('[REDACTED]') : value
+    let safe = secrets.reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
     safe = safe.replace(/https?:\/\/[^\s"'<>]+/gi, (text) => {
       try {
         const url = new URL(text)
@@ -100,7 +103,7 @@ async function runOnce(definition) {
   const response = await fetch(new URL('/api/lab/run', baseUrl), {
     method: 'POST',
     redirect: 'error',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...(serverKey ? { 'x-api-key': serverKey } : {}) },
     body: JSON.stringify({ definition, ...(token ? { agentApiKey: token } : {}) }),
     signal: AbortSignal.timeout(timeoutMs),
   })
@@ -179,7 +182,7 @@ try {
       infrastructureError = true
       const message = ['TimeoutError', 'AbortError'].includes(error.name)
         ? `Experiment exceeded the ${timeoutMs} ms runner timeout; no resilience conclusion was made.`
-        : 'Experiment could not complete. Check API availability, configuration, and the suite schema.'
+        : 'Experiment could not complete. Check API availability, CHAOS_API_KEY, configuration, and the suite schema.'
       results.push({ id: test.id, name: test.name, outcome: 'infrastructure-error', error: message })
       console.error(`${redact(test.name)}: ${message}`)
     }

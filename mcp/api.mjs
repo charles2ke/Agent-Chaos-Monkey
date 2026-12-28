@@ -21,9 +21,12 @@ export function parseApiUrl(value) {
 }
 
 /** Strips credentials, bearer tokens and URL secrets from anything returned to the model. */
-export function redact(value, token) {
+export function redact(value, ...secrets) {
   if (typeof value === 'string') {
-    let safe = token ? value.split(token).join('[REDACTED]') : value
+    let safe = secrets
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length)
+      .reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
     safe = safe.replace(/https?:\/\/[^\s"'<>]+/gi, (text) => {
       try {
         const url = new URL(text)
@@ -43,10 +46,10 @@ export function redact(value, token) {
         '$1[REDACTED]',
       )
   }
-  if (Array.isArray(value)) return value.map((item) => redact(item, token))
+  if (Array.isArray(value)) return value.map((item) => redact(item, ...secrets))
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, SENSITIVE_KEY.test(key) ? '[REDACTED]' : redact(item, token)]),
+      Object.entries(value).map(([key, item]) => [key, SENSITIVE_KEY.test(key) ? '[REDACTED]' : redact(item, ...secrets)]),
     )
   }
   return value
@@ -59,13 +62,16 @@ export function containsCredentials(value) {
 }
 
 /** Calls the Chaos API and returns the parsed JSON body, or throws a message safe to show a model. */
-export async function callApi(baseUrl, path, { method = 'GET', body, timeoutMs = 120_000 } = {}) {
+export async function callApi(baseUrl, path, { method = 'GET', body, timeoutMs = 120_000, apiKey } = {}) {
   let response
   try {
     response = await fetch(new URL(path, baseUrl), {
       method,
       redirect: 'error',
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      headers: {
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(apiKey ? { 'x-api-key': apiKey } : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     })

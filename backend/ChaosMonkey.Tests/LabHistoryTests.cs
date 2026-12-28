@@ -146,6 +146,30 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task Judged_production_traces_are_recorded_as_shadow_results()
+    {
+        using var host = Host();
+        using var viewer = host.Client(Viewer);
+        using var editor = host.Client(Editor);
+        var body = new
+        {
+            trace = new
+            {
+                schemaVersion = 1, name = "Laptop ticket", scenario = "Create a ticket for ada@example.com", response = "Your ticket was created.",
+                calls = new[] { new { connector = "ServiceNow", operation = "CreateIncident", statusCode = 503, startedAt = "2026-12-01T09:00:00Z", durationMs = 180 } }
+            }
+        };
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/lab/shadow", body)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await editor.PostAsJsonAsync("/api/lab/shadow", new { })).StatusCode);
+        Assert.Equal("fail", (await Body(await editor.PostAsJsonAsync("/api/lab/shadow", body))).GetProperty("outcome").GetString());
+
+        var record = Assert.Single(Records(await viewer.GetFromJsonAsync<JsonElement>("/api/lab/history")));
+        Assert.Equal(("shadow", "ada"), (record.GetProperty("source").GetString(), record.GetProperty("actor").GetString()));
+        Assert.DoesNotContain("ada@example.com", record.GetRawText());
+    }
+
+    [Fact]
     public async Task Exported_history_is_validated_and_redacted_again_on_import()
     {
         using var host = Host();

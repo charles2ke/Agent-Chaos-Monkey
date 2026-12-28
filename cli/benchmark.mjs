@@ -115,7 +115,9 @@ async function runTarget(target, baseUrl, timeoutMs) {
     for (let start = 0; start < tests.length; start += maxTestsPerRequest) {
       const response = await fetch(new URL('/api/lab/suite', baseUrl), {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        redirect: 'error',
+        headers: { 'content-type': 'application/json',
+          ...(process.env.CHAOS_API_KEY ? { 'x-api-key': process.env.CHAOS_API_KEY } : {}) },
         body: JSON.stringify({ tests: tests.slice(start, start + maxTestsPerRequest) }),
         signal: AbortSignal.timeout(timeoutMs),
       })

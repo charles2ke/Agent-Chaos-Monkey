@@ -7,6 +7,7 @@
 //
 // Configuration (environment only, never tool arguments):
 //   CHAOS_API_URL        Base URL of the Chaos API (default http://localhost:5249)
+//   CHAOS_API_KEY        Access key of the Chaos API, when the server requires one (optional)
 //   CHAOS_AGENT_API_KEY  Credential forwarded to the agent under test (optional)
 //   CHAOS_TIMEOUT_MS     Per-request timeout in ms (default 120000, max 600000)
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -84,6 +85,7 @@ try {
   process.exit(2)
 }
 const agentApiKey = process.env.CHAOS_AGENT_API_KEY || undefined
+const apiKey = process.env.CHAOS_API_KEY || undefined
 
 const definitionSchema = z
   .object({
@@ -156,17 +158,17 @@ const definitionSchema = z
   .describe('Version 1 laboratory experiment definition.')
 
 function json(payload) {
-  return { content: [{ type: 'text', text: JSON.stringify(redact(payload, agentApiKey), null, 2) }] }
+  return { content: [{ type: 'text', text: JSON.stringify(redact(payload, agentApiKey, apiKey), null, 2) }] }
 }
 
 function failure(message) {
-  return { isError: true, content: [{ type: 'text', text: redact(message, agentApiKey) }] }
+  return { isError: true, content: [{ type: 'text', text: redact(message, agentApiKey, apiKey) }] }
 }
 
 /** Runs an API call and converts any failure into a tool error the model can act on. */
 async function tool(path, options) {
   try {
-    return json(await callApi(baseUrl, path, { timeoutMs, ...options }))
+    return json(await callApi(baseUrl, path, { timeoutMs, apiKey, ...options }))
   } catch (error) {
     return failure(error.message)
   }
@@ -354,6 +356,7 @@ server.registerTool(
           await callApi(baseUrl, '/api/lab/run', {
             method: 'POST',
             timeoutMs,
+            apiKey,
             body: { definition: test.definition, ...(agentApiKey ? { agentApiKey } : {}) },
           }),
         )
