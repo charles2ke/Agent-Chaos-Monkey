@@ -208,7 +208,7 @@ server.registerTool(
     title: 'Chaos API health',
     description: 'Check that the Chaos API backing this MCP server is reachable.',
     inputSchema: {},
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   () => tool('/api/health'),
 )
@@ -219,7 +219,7 @@ server.registerTool(
     title: 'List chaos modes',
     description: 'List the failure modes that can be injected at the connector boundary.',
     inputSchema: {},
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   () => tool('/api/chaos-modes'),
 )
@@ -232,7 +232,7 @@ server.registerTool(
       'Report the configured resilience judge (provider, model and whether credentials are present). ' +
       'Without credentials a deterministic rule-based judge scores runs instead.',
     inputSchema: {},
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   () => tool('/api/evaluator'),
 )
@@ -293,7 +293,7 @@ server.registerTool(
       'Report the supported laboratory schema, execution modes, fault modes, assertion kinds, gateway status, ' +
       'allowlisted agent endpoints, connected agent profiles (platform protocol, model, readiness), operations and run limits.',
     inputSchema: {},
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   () => tool('/api/lab/capabilities'),
 )
