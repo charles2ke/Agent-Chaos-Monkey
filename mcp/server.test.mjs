@@ -27,6 +27,50 @@ test('redact removes tokens, credential keys and URL secrets', () => {
   assert.equal(output.url, 'https://x.test/a')
 })
 
+test('redact drops unsafe property names without overwriting unchanged keys', () => {
+  const input = {
+    nested: [{
+      'prefix-agent-secret': 1,
+      'prefix-server-secret': 2,
+      'prefix-[REDACTED]': 3,
+      'prefix-[REDACTED] (2)': 4,
+      'http://[': null,
+      ['Authorization: ' + 'Bear' + 'er abc123']: 'hidden',
+      password: 'hidden',
+      ...JSON.parse('{"__proto__":"safe"}'),
+    }],
+  }
+  const output = redact(input, 'agent-secret', 'server-secret', null, 123)
+  assert.deepEqual(output.nested[0], {
+    'prefix-[REDACTED]': 3,
+    'prefix-[REDACTED] (2)': 4,
+    password: '[REDACTED]',
+    ...JSON.parse('{"__proto__":"safe"}'),
+  })
+  assert.doesNotMatch(JSON.stringify(output), /agent-secret|server-secret|hidden/)
+})
+
+test('redact drops escaped secrets and URL credentials in property names', () => {
+  const secret = 'key-"quoted"\\value'
+  const output = redact({
+    [JSON.stringify(secret).slice(1, -1)]: 'escaped',
+    ['https://' + 'user' + ':' + 'pw' + '@' + 'example.com/path?token=hidden']: 'url',
+    safe: 'retained',
+  }, secret)
+  assert.deepEqual(output, { safe: 'retained' })
+})
+
+test('redact never creates collision suffixes containing short secrets', () => {
+  const output = redact({ 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }, '2')
+  assert.deepEqual(output, { 'field-[REDACTED]': 'safe' })
+})
+
+test('redact drops property names containing the redaction marker as a secret', () => {
+  for (const secret of ['[REDACTED]', 'REDACTED']) {
+    assert.deepEqual(redact({ 'field-[REDACTED]': 'unsafe', safe: 'retained' }, secret), { safe: 'retained' })
+  }
+})
+
 test('containsCredentials finds nested credential keys', () => {
   assert.equal(containsCredentials({ definition: { turns: [{ password: 'x' }] } }), true)
   assert.equal(containsCredentials({ definition: { name: 'ok' } }), false)
@@ -152,6 +196,27 @@ test('sends the server access key with every call and never returns it', async (
     },
     { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
   )
+})
+
+test('MCP responses and API errors do not expose secrets in property names', async () => {
+  const serverKey = 'server-"quoted"-value'
+  const agentKey = 'agent-\\backslash-value'
+  for (const status of [200, 400]) {
+    await withServer(
+      () => ({ status, body: { errors: { [serverKey]: 1, [agentKey]: 2, password: 'hidden' } } }),
+      async (client) => {
+        const output = await client.callTool({ name: 'get_health', arguments: {} })
+        assert.equal(Boolean(output.isError), status === 400)
+        const text = output.content[0].text
+        assert.match(text, /\[REDACTED\]/)
+        for (const key of [serverKey, agentKey]) {
+          assert.ok(!text.includes(key))
+          assert.ok(!text.includes(JSON.stringify(key).slice(1, -1)))
+        }
+      },
+      { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
+    )
+  }
 })
 
 test('accepts agent-layer chaos modes and the injection assertion', async () => {

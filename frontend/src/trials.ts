@@ -38,10 +38,10 @@ function beyondAssertions(run: LabRun, definition: ExperimentDefinition): Outcom
   if (run.infrastructureError) return 'inconclusive'
   if ((run.faults ?? []).some(fault => fault.state === 'skipped' &&
       fault.detail !== 'Not selected: single execution applies only the first fault.')) return 'inconclusive'
+  if (run.outcome === 'fail' && !run.assertions.some(a => a.outcome === 'fail')) return 'fail'
+  if (run.trace?.length === 0) return 'inconclusive'
   if (run.outcome === 'pass') return 'pass'
-  if (run.outcome === 'fail') {
-    return run.assertions.some(a => a.outcome === 'fail') ? 'pass' : 'fail'
-  }
+  if (run.outcome === 'fail') return 'pass'
   if (run.assertions.every(a => a.outcome === 'pass')) return 'inconclusive'
   return 'pass'
 }

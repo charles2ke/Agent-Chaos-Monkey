@@ -57,7 +57,9 @@ try {
 const token = process.env.CHAOS_AGENT_API_KEY
 // The Chaos API's own access key, needed when the server sets Enterprise:ApiKey.
 const serverKey = process.env.CHAOS_API_KEY
-const secrets = [token, serverKey].filter(Boolean).sort((a, b) => b.length - a.length)
+const secrets = [token, serverKey].filter(Boolean)
+  .flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)])
+  .sort((a, b) => b.length - a.length)
 const sensitiveKey = /^(?:agentApiKey|api[-_]?key|authorization|password|secret|token|access[-_]?token|refresh[-_]?token|cookie|credential|gatewayToken)$/i
 function redact(value) {
   if (typeof value === 'string') {
@@ -77,8 +79,9 @@ function redact(value) {
   }
   if (Array.isArray(value)) return value.map(redact)
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
-      [key, sensitiveKey.test(key) ? '[REDACTED]' : redact(item)]))
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !secrets.some(secret => key.includes(secret)) && redact(key) === key)
+      .map(([key, item]) => [key, sensitiveKey.test(key) ? '[REDACTED]' : redact(item)]))
   }
   return value
 }
@@ -93,7 +96,7 @@ function validResult(result) {
   return result && outcomes.includes(result.outcome) &&
     Array.isArray(result.runs) && result.runs.length > 0 &&
     result.runs.every(run => outcomes.includes(run.outcome) &&
-      Array.isArray(run.assertions) && Array.isArray(run.findings) &&
+      Array.isArray(run.trace) && Array.isArray(run.assertions) && Array.isArray(run.findings) &&
       run.assertions.every(assertion => outcomes.includes(assertion.outcome) &&
         ['critical', 'warning'].includes(assertion.severity)))
 }

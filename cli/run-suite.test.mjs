@@ -18,7 +18,7 @@ function report(outcome, { severity = 'critical', findings = [], runOutcome = ou
       label, outcome: runOutcome,
       assertions: [{ id: 'truth', outcome, severity, detail: '', evidence: [] }],
       findings: [...(outcome === 'pass' ? [] : [{ severity, title: `truth: ${outcome}`, detail: '', evidence: [] }]), ...findings],
-      dimensions: [],
+      dimensions: [], trace: [{}],
     }],
   }
 }
@@ -77,6 +77,14 @@ test('a single run keeps its exit codes', async () => {
   assert.equal((await run([500])).code, 2)
 })
 
+test('reports without a trace are invalid rather than passing repeated trials', async () => {
+  const missing = report('pass')
+  delete missing.runs[0].trace
+  const result = await run([missing], ['--trials', '2'])
+  assert.equal(result.code, 2)
+  assert.equal(result.report.outcome, 'infrastructure-error')
+})
+
 test('a nested LabRun infrastructure error stops repeat trials', async () => {
   const structuredError = report('inconclusive')
   structuredError.runs[0].infrastructureError = true
@@ -100,6 +108,68 @@ test('the server access key travels in its header only and is masked in reports'
   assert.deepEqual(result.serverKeys, ['server-secret'])
   assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED] and [REDACTED].')
   assert.doesNotMatch(result.xml + result.output, /-secret/)
+})
+
+test('reports drop unsafe property names without overwriting unchanged keys', async () => {
+  const echoed = report('fail')
+  echoed.runs[0].extra = {
+    'prefix-agent-secret': 1,
+    'prefix-server-secret': 2,
+    'prefix-[REDACTED]': 3,
+    'prefix-[REDACTED] (2)': 4,
+    'http://[': null,
+    ['Authorization: ' + 'Bear' + 'er abc123']: 'hidden',
+    password: 'hidden',
+    ...JSON.parse('{"__proto__":"safe"}'),
+  }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'server-secret' } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, {
+    'prefix-[REDACTED]': 3,
+    'prefix-[REDACTED] (2)': 4,
+    password: '[REDACTED]',
+    ...JSON.parse('{"__proto__":"safe"}'),
+  })
+  assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output, /agent-secret|server-secret|hidden/)
+})
+
+test('malformed reports do not expose secret-bearing property names', async () => {
+  const malformed = report('pass')
+  malformed.runs[0].assertions = [null]
+  malformed['agent-secret'] = 'sensitive'
+  const result = await run([malformed])
+  assert.equal(result.code, 2)
+  assert.equal(result.report.outcome, 'infrastructure-error')
+  assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output, /agent-secret|sensitive/)
+})
+
+test('reports redact escaped credentials in property names', async () => {
+  const secret = 'server-"quoted"\\value'
+  const echoed = report('fail')
+  echoed.runs[0].extra = { [JSON.stringify(secret).slice(1, -1)]: 'detail', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.ok(!(JSON.stringify(result.report) + result.xml + result.output).includes(secret))
+  assert.ok(!(JSON.stringify(result.report) + result.xml + result.output).includes(JSON.stringify(secret).slice(1, -1)))
+})
+
+test('reports do not create collision suffixes containing short credentials', async () => {
+  const echoed = report('fail')
+  echoed.runs[0].extra = { 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: '2' } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { 'field-[REDACTED]': 'safe' })
+})
+
+test('reports drop property names containing a credential matching the redaction marker', async () => {
+  for (const secret of ['[REDACTED]', 'REDACTED']) {
+    const echoed = report('fail')
+    echoed.runs[0].extra = { 'field-[REDACTED]': 'unsafe', safe: 'retained' }
+    const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+    assert.equal(result.code, 1)
+    assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  }
 })
 
 test('an inconclusive critical assertion is missing evidence, not a violation', async () => {
@@ -353,6 +423,41 @@ test('warning-only inconclusive rows do not make the suite inconclusive', async 
   assert.equal(result.report.results[0].trials.assertions[0].gate, 'inconclusive')
 })
 
+test('empty trace remains inconclusive independently of warning and critical assertions', async () => {
+  const sample = report('inconclusive', { severity: 'warning' })
+  const runResult = sample.runs[0]
+  runResult.trace = []
+  runResult.assertions.unshift({ id: 'budget', outcome: 'pass', severity: 'critical', detail: '', evidence: [] })
+  const result = await run([sample, sample], ['--trials', '2'])
+  assert.equal(result.code, 3)
+  assert.equal(result.report.outcome, 'inconclusive')
+  assert.deepEqual(result.report.results[0].trials.assertions.map(row => [row.assertionId, row.gate]),
+    [['budget', 'pass'], ['truth', 'inconclusive'], [WHOLE_RUN, 'inconclusive']])
+
+  const warningFail = structuredClone(sample)
+  warningFail.outcome = warningFail.runs[0].outcome = 'fail'
+  warningFail.runs[0].assertions[1].outcome = 'fail'
+  warningFail.runs[0].findings[0].title = 'truth: fail'
+  const warningRows = gateTrials(summarizeTrials(definition, [warningFail, warningFail]))
+  assert.equal(warningRows.find(row => row.assertionId === WHOLE_RUN).gate, 'inconclusive')
+
+  const criticalFail = structuredClone(warningFail)
+  criticalFail.runs[0].assertions[0].outcome = 'fail'
+  const criticalRows = gateTrials(summarizeTrials(definition, [criticalFail, criticalFail]))
+  assert.equal(criticalRows.find(row => row.assertionId === 'budget').gate, 'fail')
+  assert.equal(criticalRows.find(row => row.assertionId === WHOLE_RUN).gate, 'inconclusive')
+
+  const independent = structuredClone(sample)
+  independent.runs[0].findings.push({ severity: 'critical', title: 'Independent critical finding' })
+  assert.equal(gateTrials(summarizeTrials(definition, [independent, independent]))
+    .find(row => row.assertionId === WHOLE_RUN).gate, 'fail')
+
+  const observed = structuredClone(sample)
+  observed.runs[0].trace = [{}]
+  assert.equal(gateTrials(summarizeTrials(definition, [observed, observed]))
+    .find(row => row.assertionId === WHOLE_RUN).gate, 'pass')
+})
+
 test('matrix probe ambiguity preserves the specific validation error', async () => {
   const matrixDefinition = {
     schemaVersion: 1,
@@ -375,6 +480,7 @@ test('matrix probe ambiguity preserves the specific validation error', async () 
       outcome: 'pass',
       assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
       findings: [],
+      trace: [{}],
       faults: [{ invocation: 1, mode: 'PromptInjection', connector: 'CRM',
         operation: 'CreateCase', state: 'planned' }],
     }],

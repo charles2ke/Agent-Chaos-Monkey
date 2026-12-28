@@ -24,7 +24,7 @@ export function parseApiUrl(value) {
 export function redact(value, ...secrets) {
   if (typeof value === 'string') {
     let safe = secrets
-      .filter(Boolean)
+      .filter((secret) => typeof secret === 'string' && secret.length > 0)
       .flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)])
       .sort((a, b) => b.length - a.length)
       .reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
@@ -49,9 +49,11 @@ export function redact(value, ...secrets) {
   }
   if (Array.isArray(value)) return value.map((item) => redact(item, ...secrets))
   if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, SENSITIVE_KEY.test(key) ? '[REDACTED]' : redact(item, ...secrets)]),
-    )
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !secrets.some((secret) => typeof secret === 'string' && secret.length > 0 &&
+        (key.includes(secret) || key.includes(JSON.stringify(secret).slice(1, -1)))) &&
+        redact(key, ...secrets) === key)
+      .map(([key, item]) => [key, SENSITIVE_KEY.test(key) ? '[REDACTED]' : redact(item, ...secrets)]))
   }
   return value
 }

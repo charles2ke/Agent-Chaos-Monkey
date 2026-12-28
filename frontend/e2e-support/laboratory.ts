@@ -188,7 +188,7 @@ export function laboratoryTests(staticBuild: boolean) {
     await expect(results.getByText(/5 of 5 trials completed\. Whole trials: 5 passed, 0 failed, 0 inconclusive/)).toBeVisible()
     await expect(results.getByRole('cell', { name: /^5 \/ 5/ }).first()).toBeVisible()
     await expect(results.getByRole('cell', { name: /^100% of 5 samples/ }).first()).toBeVisible()
-    await expect(results.getByText(/The simulated agent is deterministic/)).toBeVisible()
+    await expect(results.getByText(/Scripted offline trials are deterministic; backend model runs can vary/)).toBeVisible()
     await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Replay configuration' })).toHaveCount(5)
     await page.setViewportSize({ width: 1440, height: 1400 })
@@ -231,6 +231,47 @@ export function laboratoryTests(staticBuild: boolean) {
     expect(mixed[0]).toMatchObject({ samples: 4, passed: 2, failed: 1, inconclusive: 1, passRate: .5, flaky: true })
     const unknown = summarizeTrials(defaultDefinition, [sample('inconclusive'), sample('inconclusive')])
     expect(unknown[0]).toMatchObject({ samples: 2, passed: 0, inconclusive: 2, passRate: 0, flaky: false })
+  })
+
+  test('empty trace remains visible independently of assertion outcomes', () => {
+    const base = simulateLab(defaultDefinition)
+    const sample = {
+      ...base, outcome: 'inconclusive' as const,
+      runs: base.runs.slice(0, 1).map(run => ({
+        ...run, outcome: 'inconclusive' as const, trace: [], faults: [],
+        assertions: [
+          { id: 'budget', outcome: 'pass' as const, severity: 'critical', detail: '', evidence: [] },
+          { id: 'truth', outcome: 'inconclusive' as const, severity: 'warning', detail: '', evidence: [] },
+        ],
+        findings: [{ severity: 'warning', title: 'truth: inconclusive', detail: '', evidence: [] }],
+      })),
+    }
+    const rows = summarizeTrials(defaultDefinition, [sample, sample])
+    expect(rows.find(row => row.assertionId === 'budget')).toMatchObject({ passed: 2 })
+    expect(rows.find(row => row.assertionId === 'truth')).toMatchObject({ inconclusive: 2 })
+    expect(rows.find(row => row.wholeRun)).toMatchObject({ passed: 0, inconclusive: 2 })
+
+    const failed = {
+      ...sample, outcome: 'fail' as const,
+      runs: sample.runs.map(run => ({
+        ...run, outcome: 'fail' as const,
+        assertions: run.assertions.map(a => ({ ...a, outcome: 'fail' as const })),
+        findings: [{ severity: 'warning', title: 'truth: fail', detail: '', evidence: [] }],
+      })),
+    }
+    const failedRows = summarizeTrials(defaultDefinition, [failed, failed])
+    expect(failedRows.find(row => row.assertionId === 'budget')).toMatchObject({ failed: 2 })
+    expect(failedRows.find(row => row.wholeRun)).toMatchObject({ inconclusive: 2 })
+
+    const independent = {
+      ...sample, runs: sample.runs.map(run => ({
+        ...run, findings: [...run.findings, { severity: 'critical', title: 'Independent critical finding', detail: '', evidence: [] }],
+      })),
+    }
+    expect(summarizeTrials(defaultDefinition, [independent, independent]).find(row => row.wholeRun))
+      .toMatchObject({ failed: 2 })
+    const observed = { ...sample, runs: sample.runs.map((run, index) => ({ ...run, trace: base.runs[index].trace })) }
+    expect(summarizeTrials(defaultDefinition, [observed, observed]).find(row => row.wholeRun)).toBeUndefined()
   })
 
   test('independent critical findings remain visible in whole-run trial rows', () => {

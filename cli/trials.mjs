@@ -70,10 +70,10 @@ function beyondAssertions(run, definition) {
   }
   if ((run.faults ?? []).some(fault => fault.state === 'skipped' &&
       fault.detail !== 'Not selected: single execution applies only the first fault.')) return 'inconclusive'
+  if (run.outcome === 'fail' && !run.assertions.some(assertion => assertion.outcome === 'fail')) return 'fail'
+  if (run.trace?.length === 0) return 'inconclusive'
   if (run.outcome === 'pass') return 'pass'
-  if (run.outcome === 'fail') {
-    return run.assertions.some(assertion => assertion.outcome === 'fail') ? 'pass' : 'fail'
-  }
+  if (run.outcome === 'fail') return 'pass'
   if (run.assertions.every(assertion => assertion.outcome === 'pass')) return 'inconclusive'
   return 'pass'
 }
