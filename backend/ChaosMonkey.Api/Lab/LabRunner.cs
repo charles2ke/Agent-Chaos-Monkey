@@ -3,11 +3,13 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using ChaosMonkey.Api.Agents;
+using ChaosMonkey.Api.Enterprise;
 using ChaosMonkey.Api.Evaluation;
+using Microsoft.Extensions.Options;
 
 namespace ChaosMonkey.Api.Lab;
 
-public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
+public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IOptions<EnterpriseOptions>? enterprise = null)
 {
     public const string AgentClientName = "lab-agent";
     public string[] Validate(LabRequest request) =>
@@ -37,9 +39,7 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             runs.Add(await RunOneAsync(request, definition.ExecutionMode == "sequence" ? "Ordered sequence"
                 : active.Length == 0 ? "Healthy control" : Label(active[0]), active, skipped, token));
         }
-        var redactor = new LabRedactor(gateway.Options.Operations.Select(o => o.BearerToken)
-            .Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()).Append(gateway.Options.DirectLine.Secret)
-            .Concat(AgentProtocols.Secrets(gateway.Options)));
+        var redactor = LabRedactor.ForOptions(gateway.Options, request.AgentApiKey, request.AgentApiKey?.Trim());
         var safeDefinition = definition with
         {
             Name = redactor.Clean(definition.Name), Scenario = redactor.Clean(definition.Scenario),
@@ -54,7 +54,9 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients)
             }).ToArray(),
             Assertions = definition.Assertions.Select(a => a with { Id = redactor.Clean(a.Id) }).ToArray()
         };
-        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), runs.ToArray()));
+        var telemetryRedactor = LabRedactor.ForOptions(gateway.Options,
+            (enterprise?.Value.Keys.Select(k => k.Key) ?? []).Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()).ToArray());
+        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), runs.ToArray()), telemetryRedactor);
     }
 
     private static string Label(FaultStep fault) => fault.Probe is null ? fault.Mode : $"{fault.Mode} ({fault.Probe})";

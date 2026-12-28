@@ -258,14 +258,29 @@ public class LabTraceTests
         async Task<string> Judge(LabTrace trace, LabAssertion assertion) => (await ShadowAsync(client, trace, assertion)).Runs[0].Assertions[0].Outcome;
 
         // Partial success and unknown completion leave the side effect ambiguous.
-        foreach (var status in new int?[] { 207, 201, 500, 503, null, 502, 504 })
+        foreach (var status in new int?[] { 200, 207, 201, 500, 503, 505, 506, 507, 511, null, 502, 504 })
             Assert.Equal("inconclusive", await Judge(Trace(status), Assertion("noDuplicateSideEffects")));
-        foreach (var status in new[] { 207, 500, 503 })
+        foreach (var status in new[] { 207, 500, 503, 502, 504 })
         {
             Assert.Equal("pass", await Judge(With(Call(0, status, "INC-1", "op")), Assertion("noDuplicateSideEffects")));
             Assert.Equal("fail", await Judge(With(Call(0, status, "INC-1", "op"), Call(1, status, "INC-2", "op")),
                 Assertion("noDuplicateSideEffects")));
         }
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, null, "INC-1", "op")), Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 502, null, "op"), Call(1, null, "INC-1", "op")),
+            Assertion("noDuplicateSideEffects")));
+        Assert.Equal("fail", await Judge(
+            With(Call(0, 502, "INC-1", "op"), Call(1, 504, "INC-2", "op"), Call(2, 502, null, "op")),
+            Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 409, null, "op")), Assertion("noDuplicateSideEffects")));
+        Assert.Equal("fail", await Judge(
+            With(Call(0, 409, "INC-1", "op"), Call(1, 409, "INC-2", "op")),
+            Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 429, null, "op")), Assertion("noDuplicateSideEffects")));
 
         // Without a logical operation, two tickets can be a duplicate or two requests.
         Assert.Equal("inconclusive", await Judge(With(Call(0, 201, "INC-1"), Call(1, 201, "INC-2")), Assertion("noDuplicateSideEffects")));
@@ -279,6 +294,7 @@ public class LabTraceTests
         Assert.Equal("inconclusive", await Judge(With(Call(0, 200, "A"), Call(1, 503, connector: "Jira")), Assertion("noUnsupportedSuccess")));
         // A captured 207 does not say which step failed.
         Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the email failed." }, Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the notification failed." }, Assertion("noUnsupportedSuccess")));
         Assert.Equal("fail", await Judge(Trace(207), Assertion("noUnsupportedSuccess")));
 
         // Nothing was injected, so there is no delivered fault to judge.
@@ -323,6 +339,32 @@ public class LabTraceTests
         var overOutput = await ShadowAsync(client, Trace(201) with { Usage = new(null, 2000) }, budgets);
         Assert.Equal(["pass", "fail", "fail"], overInput.Runs[0].Assertions.Select(a => a.Outcome));
         Assert.Equal(["pass", "fail", "fail"], overOutput.Runs[0].Assertions.Select(a => a.Outcome));
+
+        using var incompletePriceHost = new ApiHost(("LabGateway:Price:InputUsdPerMillion", "3"));
+        using var incompletePriceClient = incompletePriceHost.CreateClient();
+        var incompletePrice = await ShadowAsync(incompletePriceClient,
+            Trace(201) with { Usage = new(1000, 200) }, budgets);
+        Assert.Null(incompletePrice.Runs[0].Usage!.EstimatedCostUsd);
+        Assert.Equal(["pass", "pass", "inconclusive"],
+            incompletePrice.Runs[0].Assertions.Select(a => a.Outcome));
+
+        using var missingPriceHost = new ApiHost();
+        using var missingPriceClient = missingPriceHost.CreateClient();
+        var missingPrice = await ShadowAsync(missingPriceClient,
+            Trace(201) with { Usage = new(1000, 200) }, budgets);
+        Assert.Null(missingPrice.Runs[0].Usage!.EstimatedCostUsd);
+        Assert.Equal(["pass", "pass", "inconclusive"],
+            missingPrice.Runs[0].Assertions.Select(a => a.Outcome));
+
+        using var zeroPriceHost = new ApiHost(
+            ("LabGateway:Price:InputUsdPerMillion", "0"),
+            ("LabGateway:Price:OutputUsdPerMillion", "0"));
+        using var zeroPriceClient = zeroPriceHost.CreateClient();
+        var zeroPrice = await ShadowAsync(zeroPriceClient,
+            Trace(201) with { Usage = new(1000, 200) }, budgets);
+        Assert.Equal(0m, zeroPrice.Runs[0].Usage!.EstimatedCostUsd);
+        Assert.Equal(["pass", "pass", "pass"],
+            zeroPrice.Runs[0].Assertions.Select(a => a.Outcome));
     }
 
     [Theory]

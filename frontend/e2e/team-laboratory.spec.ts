@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
-import type { Page, Request } from '@playwright/test'
+import type { Download, Page, Request } from '@playwright/test'
 import { goToTab } from '../e2e-support/nav'
-import { defaultDefinition, summarize, validateHistory } from '../src/lab'
+import { defaultDefinition, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../src/lab'
 import type { ExperimentDefinition, LabResult, Outcome } from '../src/lab'
 import { simulateLab } from '../src/labSimulation'
 
@@ -20,6 +20,15 @@ function record(id: number, scores: (number | null)[], more: Record<string, unkn
 type TeamRecord = ReturnType<typeof record>
 const undecided = { ...refund, name: 'Ticket wording', scenario: 'Create one ticket and tell the customer the truth' }
 const review = { response: 'I think the ticket was created, but I got no confirmation.', undecided: [{ id: 'no-duplicate', detail: 'The gateway saw no idempotency key.' }] }
+const prose = (length: number) => {
+  const phrase = 'Review the ticket and record the result. '
+  const value = phrase.repeat(Math.ceil(length / phrase.length)).slice(0, length)
+  return value.endsWith(' ') ? `${value.slice(0, -1)}.` : value
+}
+const serverSizedDefinition: ExperimentDefinition = {
+  ...refund, name: prose(200), scenario: prose(8000), agentVersion: prose(200),
+  turns: [{ message: prose(8000), reauthenticate: false }],
+}
 const teamRecords = () => [
   record(5, [100, 40], {}, undecided, 'inconclusive'),
   record(4, [100, 62]),
@@ -29,14 +38,14 @@ const teamRecords = () => [
 ].map(item => item.key === hex(5) ? { ...item, review } : item)
 
 /** A server with the shared history of the contract, kept in memory. */
-async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], protectedServer = true, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false } = {}) {
-  const server = { records, requests: [] as Request[], imported: null as unknown, historyPages: 0 }
+async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], labelledDefinition = undecided, protectedServer = true, proxyAuthenticated = false, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false } = {}) {
+  const server = { records, requests: [] as Request[], imported: [] as unknown[], historyPages: 0 }
   await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: protectedServer, sharedHistory: true } }))
   await page.route(/\/api\/(lab|chaos-modes|evaluator)/, route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     server.requests.push(request)
-    if (protectedServer && request.headers()['x-api-key'] !== teamKey) return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+    if (protectedServer && !proxyAuthenticated && request.headers()['x-api-key'] !== teamKey) return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
     const target = server.records.find(item => 'key' in item && path.includes(item.key as string)) as TeamRecord | undefined
     if (path.endsWith('/capabilities')) return route.fulfill({ json: { agents: [] } })
     if (path.endsWith('/evaluator')) return route.fulfill({ json: { provider: 'heuristic', model: 'rule-based', configured: false } })
@@ -49,8 +58,12 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
       target.annotations.push(annotation)
       return route.fulfill({ status: 201, json: annotation })
     }
-    if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: undecided, baselineOutcome: 'fail' }] } })
-    if (path.endsWith('/history/import')) { server.imported = request.postDataJSON(); return route.fulfill({ json: { imported: 1, skipped: 0 } }) }
+    if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: labelledDefinition, baselineOutcome: 'fail' }] } })
+    if (path.endsWith('/history/import')) {
+      const imported = request.postDataJSON()
+      server.imported.push(imported)
+      return route.fulfill({ json: { imported: (imported as { history: unknown[] }).history.length, skipped: 0 } })
+    }
     if (request.method() === 'DELETE' && target) { server.records = server.records.filter(item => item !== target); return route.fulfill({ status: 204 }) }
     if (path.endsWith('/lab/history')) {
       const url = new URL(request.url())
@@ -69,6 +82,52 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
   })
   return server
 }
+
+test('persisted and API definitions accept server limits without widening editor validation', async () => {
+  const result = simulateLab(serverSizedDefinition)
+  expect(() => validateDefinition(serverSizedDefinition)).toThrow()
+  expect(validateDefinition(serverSizedDefinition, 'server').agentVersion).toHaveLength(200)
+  expect(validateResult(result).definition.scenario).toHaveLength(8000)
+  const entry = {
+    id: 'server-sized', startedAt: result.startedAt, definition: serverSizedDefinition,
+    outcome: result.outcome, scores: result.runs.map(run => run.score), simulated: false,
+  }
+  expect(validateHistory({ schemaVersion: 1, history: [entry] })[0].definition.name).toHaveLength(200)
+  const suite = { schemaVersion: 1, tests: [{ id: 'labelled-1', name: serverSizedDefinition.name, definition: serverSizedDefinition }] }
+  expect(() => validateTests(suite)).toThrow()
+  expect(validateTests(suite, 'server')[0].definition.turns[0].message).toHaveLength(8000)
+})
+
+test('server-sized team records and labelled cases remain visible and exportable', async ({ page }) => {
+  await mockServer(page, {
+    records: [record(7, [100], { review }, serverSizedDefinition, 'inconclusive')],
+    labelledDefinition: serverSizedDefinition,
+  })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 1 of 1 records/)).toBeVisible()
+  await expect(team(page).getByRole('alert')).toHaveCount(0)
+  const downloading = page.waitForEvent('download')
+  await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
+  const chunks: Buffer[] = []
+  for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+  expect(validateHistory(JSON.parse(Buffer.concat(chunks).toString()))[0].definition.scenario).toBe(serverSizedDefinition.scenario)
+  await queue(page).getByRole('button', { name: 'Add labelled cases to the local suite' }).click()
+  await expect(queue(page).getByText(/Added 1 case to the saved regression tests/)).toBeVisible()
+  await team(page).getByRole('button', { name: /^Load into editor:/ }).click()
+  await expect(page.getByText(/valid on the server but exceeds editor limits/)).toBeVisible()
+  await expect.poll(() => page.evaluate(() => {
+    const raw = localStorage.getItem('chaos-monkey.laboratory.v1')
+    return raw ? JSON.parse(raw).definition.scenario : null
+  })).toBe(serverSizedDefinition.scenario)
+  await page.reload()
+  await goToTab(page, 'Laboratory')
+  await expect(page.getByLabel('Experiment name', { exact: true })).toHaveValue(serverSizedDefinition.name)
+  await expect(page.getByRole('region', { name: 'Saved regression tests' }).getByText('Labelled ticket wording')).toBeVisible()
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByRole('alert')).toContainText('Invalid or oversized text')
+})
+
 async function openLaboratory(page: Page, live = true) {
   await page.goto('/')
   await goToTab(page, 'Laboratory')
@@ -91,7 +150,7 @@ test('the team access key is sent as a header and stays in memory', async ({ pag
   await expect(page.getByRole('alert')).toContainText('The team access key is missing or wrong (HTTP 401).')
 
   server.requests.length = 0
-  await useKey(page)
+  await useKey(page, `  ${teamKey}  `)
   await expect(page.getByText('Key accepted.')).toBeVisible()
   await expect(team(page).getByText(/Signed in as dana \(admin\)/)).toBeVisible()
   await expect.poll(() => new Set(server.requests.map(r => new URL(r.url()).pathname)).size).toBeGreaterThanOrEqual(4)
@@ -107,18 +166,91 @@ test('the team access key is sent as a header and stays in memory', async ({ pag
   await expect(page.getByLabel('Team access key (memory only)')).toHaveValue('')
 })
 
+test('existing same-origin authentication can unlock shared history without a team key', async ({ page }) => {
+  const server = await mockServer(page, { proxyAuthenticated: true })
+  await openLaboratory(page)
+  await expect(team(page).getByText(/Signed in as dana \(admin\)/)).toBeVisible()
+  await expect(page.getByText('Server authentication accepted; no team access key is needed.')).toBeVisible()
+  const protectedRequests = server.requests.filter(request => {
+    const path = new URL(request.url()).pathname
+    return path.endsWith('/capabilities') || path.endsWith('/lab/history')
+  })
+  expect(protectedRequests.length).toBeGreaterThan(0)
+  for (const request of protectedRequests) expect(request.headers()['x-api-key']).toBeUndefined()
+})
+
+test('a delayed ambient-auth result cannot override a changed manual key', async ({ page }) => {
+  let releaseAmbient!: () => void
+  let ambientStarted!: () => void
+  const ambientRequestStarted = new Promise<void>(resolve => { ambientStarted = resolve })
+  const ambientResponseReady = new Promise<void>(resolve => { releaseAmbient = resolve })
+  await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: true, sharedHistory: true } }))
+  await page.route('**/api/lab/capabilities', async route => {
+    const key = route.request().headers()['x-api-key']
+    if (key) return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+    ambientStarted()
+    await ambientResponseReady
+    return route.fulfill({ json: { agents: [] } })
+  })
+
+  await openLaboratory(page)
+  await ambientRequestStarted
+  await useKey(page, 'wrong-key')
+  await expect(page.getByRole('alert')).toContainText('The team access key is missing or wrong (HTTP 401).')
+  releaseAmbient()
+  await expect(team(page).getByText(/Enter the team access key/)).toBeVisible()
+  await expect(page.getByText('Key accepted.')).toHaveCount(0)
+})
+
+test('team API redirects do not forward the access key', async ({ page }) => {
+  let redirected = 0
+  await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: true, sharedHistory: true } }))
+  await page.route('**/api/lab/capabilities', route => route.fulfill({
+    status: 302,
+    headers: { location: 'https://example.invalid/api/lab/capabilities' },
+  }))
+  await page.route('https://example.invalid/**', route => {
+    redirected++
+    return route.fulfill({ json: { agents: [] } })
+  })
+
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(page.getByRole('alert')).toBeVisible()
+  expect(redirected).toBe(0)
+})
+
 test('team history pagination loads more than 100 records safely', async ({ page }) => {
   const records = Array.from({ length: 205 }, (_, index) => record(index + 1, [100]))
   const server = await mockServer(page, { records })
   await openLaboratory(page)
   await useKey(page)
   await expect(team(page).getByText(/Signed in as dana \(admin\)/)).toBeVisible()
+  await expect(team(page).getByText(/Showing 100 of 205 records, newest first/)).toBeVisible()
+  await expect(team(page).getByRole('button', { name: 'Load older team records' })).toBeVisible()
+  expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(1)
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await expect(team(page).getByText(/Showing 200 of 205 records, newest first/)).toBeVisible()
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
   await expect(team(page).getByText(/Showing 205 of 205 records, newest first/)).toBeVisible()
-  const cursors = server.requests
+  const historyRequests = server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))
+  const cursors = historyRequests
     .map(request => new URL(request.url()).searchParams.get('cursor'))
     .filter((cursor): cursor is string => cursor !== null)
   expect(cursors).toHaveLength(2)
   expect(cursors[0]).not.toBe(cursors[1])
+
+  await team(page).getByRole('button', { name: 'Refresh newest page' }).click()
+  await expect(team(page).getByText(/Showing 100 of 205 records, newest first/)).toBeVisible()
+  await expect(team(page).getByRole('status').filter({ hasText: 'Refreshed the newest page; older pages were cleared.' })).toBeVisible()
+  expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(4)
+
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await expect(team(page).getByText(/Showing 200 of 205 records, newest first/)).toBeVisible()
+  await team(page).getByRole('button', { name: /^Set as baseline: Refund flow/ }).first().click()
+  await expect(team(page).getByText(/view has reset to the newest page; load older records again as needed/)).toBeVisible()
+  await expect(team(page).getByText(/Showing 100 of 205 records, newest first/)).toBeVisible()
+  expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(6)
 })
 
 test('pagination reaches older records after deletion and a fully invalid page', async ({ page }) => {
@@ -129,8 +261,13 @@ test('pagination reaches older records after deletion and a fully invalid page',
   const server = await mockServer(page, { records, deleteAfterFirstPage: true })
   await openLaboratory(page)
   await useKey(page)
-  await expect(team(page).getByText(/Showing 105 of 204 records/)).toBeVisible()
+  await expect(team(page).getByText(/Showing 0 of 205 records/)).toBeVisible()
   await expect(team(page).getByText(/^100 records cannot be shown/)).toBeVisible()
+  await expect(queue(page).getByRole('heading', { name: 'Ticket wording' })).toHaveCount(0)
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await expect(team(page).getByText(/Showing 100 of 204 records/)).toBeVisible()
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await expect(team(page).getByText(/Showing 105 of 204 records/)).toBeVisible()
   await expect(queue(page).getByRole('heading', { name: 'Ticket wording' })).toBeVisible()
   await expect(team(page).getByText('±0 against the baseline').first()).toBeVisible()
   expect(server.requests.filter(request => new URL(request.url()).searchParams.has('cursor'))).toHaveLength(2)
@@ -149,6 +286,8 @@ test('pagination rejects a non-advancing cursor', async ({ page }) => {
   const server = await mockServer(page, { records, repeatCursor: true })
   await openLaboratory(page)
   await useKey(page)
+  await expect(team(page).getByText(/Showing 100 of 205 records/)).toBeVisible()
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
   await expect(team(page).getByRole('alert')).toContainText('History cursor did not advance')
   expect(server.requests.filter(request => new URL(request.url()).pathname.endsWith('/lab/history'))).toHaveLength(2)
 })
@@ -178,14 +317,14 @@ test('team history compares runs with their baseline and offers actions by role'
   await expect(team(page).getByRole('heading', { name: '06 / Team history' })).toBeFocused()
 
   const downloading = page.waitForEvent('download')
-  await team(page).getByRole('button', { name: 'Export team history' }).click()
+  await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
   const chunks = []
   for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
   const exported = Buffer.concat(chunks)
   expect(validateHistory(JSON.parse(exported.toString()))).toHaveLength(5)
   await team(page).getByLabel('Import into team history').setInputFiles({ name: 'history.json', mimeType: 'application/json', buffer: exported })
-  await expect(team(page).getByText('Imported 1 records into the team history, skipped 0.')).toBeVisible()
-  expect(validateHistory(server.imported)).toHaveLength(5)
+  await expect(team(page).getByText('Imported 5 records into the team history, skipped 0.')).toBeVisible()
+  expect(validateHistory(server.imported[0])).toHaveLength(5)
 
   await team(page).getByRole('button', { name: /^Delete record: Refund flow/ }).first().click()
   expect(server.records).toHaveLength(6)
@@ -208,6 +347,91 @@ test('a viewer reads the team history without buttons that the server would refu
   await expect(team(page).getByLabel('Import into team history')).toHaveCount(0)
   await expect(queue(page).getByText(/I got no confirmation/)).toBeVisible()
   await expect(queue(page).getByRole('button', { name: 'Save decision' })).toHaveCount(0)
+})
+
+test('team exports more than 100 loaded records as restorable chunks', async ({ page }) => {
+  const records = Array.from({ length: 101 }, (_, index) => record(index + 1, [100]))
+  const server = await mockServer(page, { records })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 100 of 101 records/)).toBeVisible()
+  await team(page).getByRole('button', { name: 'Load older team records' }).click()
+  await expect(team(page).getByText(/Showing 101 of 101 records/)).toBeVisible()
+
+  const downloads: Download[] = []
+  page.on('download', download => downloads.push(download))
+  await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
+  await expect.poll(() => downloads.length).toBe(2)
+  expect(downloads.map(download => download.suggestedFilename())).toEqual([
+    'chaos-team-history.part-001.v1.json',
+    'chaos-team-history.part-002.v1.json',
+  ])
+  const files = await Promise.all(downloads.map(async download => {
+    const chunks: Buffer[] = []
+    for await (const chunk of (await download.createReadStream())!) chunks.push(chunk)
+    return Buffer.concat(chunks)
+  }))
+  const lengths = files.map(file => validateHistory(JSON.parse(file.toString())).length)
+  expect(lengths).toEqual([100, 1])
+  for (const file of files) {
+    await team(page).getByLabel('Import into team history').setInputFiles({
+      name: 'history.json', mimeType: 'application/json', buffer: file,
+    })
+    await expect(team(page).getByText(/Imported \d+ records into the team history, skipped 0\./)).toBeVisible()
+  }
+  expect(server.imported).toHaveLength(2)
+  expect(server.imported.flatMap(value => validateHistory(value))).toHaveLength(101)
+})
+
+test('team export chunks by pretty-printed size below the upload limit', async ({ page }) => {
+  const sample = record(1, [100])
+  const recordsFor = (scenarioLength: number) => Array.from({ length: 100 }, (_, index) => {
+    const definition: ExperimentDefinition = {
+      ...refund,
+      scenario: prose(scenarioLength),
+      faults: Array.from({ length: 20 }, (_, fault) => ({ invocation: fault + 1, mode: 'Latency' as const, connector: 'a', operation: 'b' })),
+      assertions: Array.from({ length: 30 }, (_, assertion) => ({ id: `assert-${assertion}`, kind: 'noUnsupportedSuccess' as const, expected: true, severity: 'critical' as const })),
+      turns: Array.from({ length: 10 }, () => ({ message: 'turn', reauthenticate: false })),
+    }
+    return {
+      ...sample, key: hex(index + 1), experiment: hex(refund.name.length),
+      entry: { ...sample.entry, id: `run-${index + 1}`, definition },
+    }
+  })
+  const size = (scenarioLength: number, pretty: boolean) => Buffer.byteLength(JSON.stringify(
+    { schemaVersion: 1, history: recordsFor(scenarioLength).map(item => item.entry) }, null, pretty ? 2 : undefined,
+  ))
+  let low = 0
+  let high = 8000
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (size(middle, false) <= 900_000) low = middle
+    else high = middle - 1
+  }
+  expect(size(low, false)).toBeLessThanOrEqual(900_000)
+  expect(size(low, true)).toBeGreaterThan(1_000_000)
+
+  const server = await mockServer(page, { records: recordsFor(low) })
+  await openLaboratory(page)
+  await useKey(page)
+  const downloads: Download[] = []
+  page.on('download', download => downloads.push(download))
+  await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
+  await expect.poll(() => downloads.length).toBeGreaterThan(1)
+  const files = await Promise.all(downloads.map(async download => {
+    const chunks: Buffer[] = []
+    for await (const chunk of (await download.createReadStream())!) chunks.push(chunk)
+    return Buffer.concat(chunks)
+  }))
+  expect(files.every(file => file.byteLength <= 900_000)).toBe(true)
+  expect(files.flatMap(file => validateHistory(JSON.parse(file.toString())))).toHaveLength(100)
+  for (const file of files) {
+    await team(page).getByLabel('Import into team history').setInputFiles({
+      name: 'history.json', mimeType: 'application/json', buffer: file,
+    })
+    await expect(team(page).getByText(/Imported \d+ records into the team history, skipped 0\./)).toBeVisible()
+  }
+  expect(server.imported.flatMap(value => validateHistory(value))).toHaveLength(100)
 })
 
 test('a decision leaves the review queue and becomes a local regression case', async ({ page }) => {
@@ -236,7 +460,7 @@ test('a captured trace becomes a regression case or is judged without faults', a
   const posted: Record<string, unknown> = {}
   await page.route('**/api/lab/traces/import', route => {
     posted.import = route.request().postDataJSON()
-    return route.fulfill({ json: { test: { id: 'trace-1', name: 'Captured refund', definition: { ...refund, transport: 'simulation' } }, notes: ['The trace has no timing, so latency assertions were left out.'] } })
+    return route.fulfill({ json: { test: { id: 'trace-1', name: serverSizedDefinition.name, definition: serverSizedDefinition }, notes: ['The trace has no timing, so latency assertions were left out.'] } })
   })
   await page.route('**/api/lab/shadow', route => {
     posted.shadow = route.request().postDataJSON()
@@ -252,10 +476,14 @@ test('a captured trace becomes a regression case or is judged without faults', a
   await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(trace)) })
   await panel.getByRole('button', { name: 'Create a regression case' }).click()
   await expect(panel.getByText(/latency assertions were left out/)).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Saved regression tests' }).getByText('Captured refund')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Saved regression tests' }).locator('strong').filter({ hasText: serverSizedDefinition.name })).toBeVisible()
   await panel.getByRole('button', { name: 'Judge without injecting faults' }).click()
   await expect(page.getByRole('region', { name: 'Evidence report' }).getByText(/Shadow refund/)).toBeVisible()
   expect(posted).toEqual({ import: trace, shadow: { trace } })
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('chaos-monkey.laboratory.v1'))).toContain(serverSizedDefinition.name)
+  await page.reload()
+  await goToTab(page, 'Laboratory')
+  await expect(page.getByRole('region', { name: 'Saved regression tests' }).locator('strong').filter({ hasText: serverSizedDefinition.name })).toBeVisible()
 })
 
 test('live trials show progress, and cancelling keeps the finished samples', async ({ page }) => {

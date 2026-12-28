@@ -16,7 +16,8 @@ export function TracePanel({ live, staticDemo, running, secrets, onAddTest, onJu
   const reset = () => { setMessage(''); setError(''); setNotes([]) }
 
   async function choose(event: ChangeEvent<HTMLInputElement>) {
-    const chosen = event.target.files?.[0]
+    const input = event.currentTarget
+    const chosen = input.files?.[0]
     reset(); setFile(null)
     if (!chosen) return
     try {
@@ -24,7 +25,10 @@ export function TracePanel({ live, staticDemo, running, secrets, onAddTest, onJu
       const trace = parseImport(await chosen.text())
       if (!trace || typeof trace !== 'object') throw new Error('Expected a JSON object or list')
       setFile({ name: chosen.name, trace })
-    } catch (caught) { setError(`Trace rejected: ${caught instanceof Error ? caught.message : 'invalid file'}`) }
+    } catch (caught) {
+      input.value = ''
+      setError(`Trace rejected: ${caught instanceof Error ? caught.message : 'invalid file'}`)
+    }
   }
   async function createCase() {
     if (!file) return

@@ -526,7 +526,9 @@ clearing browser data removes it. It needs no server, so it also works offline.
 **Team history:** when the host turns on [shared history](docs/ENTERPRISE.md#shared-history), the
 server also records every live run, redacted by the same rules as an export. Everyone with a key sees
 the same runs, authors, score trends and baselines. Inconclusive runs go to a review queue, and pass
-or fail decisions can be added to a suite as labelled cases. The page shows the newest 100 records.
+or fail decisions can be added to a suite as labelled cases. The page loads the newest 100 records
+first; load older records on demand to reach retained reviews or export the full history. Exports
+split loaded records into separate files of at most 100 records each; import each file separately.
 
 **Captured traces:** Laboratory can turn a recorded production trace into a regression case, or judge it
 as it is without injecting anything. See [Production traces](docs/TRACES.md).
@@ -834,12 +836,18 @@ Run the API container on AWS, or on infrastructure inside an AWS AI Factory, wit
 agents under test reached through the existing exact-URL allowlists over HTTPS.
 
 ```bash
-MODEL_ID=<Bedrock model or inference profile ID> infra/aws/deploy.sh
+export AWS_REGION=us-west-2
+export MODEL_ID=<Bedrock model or inference profile ID>
+export ORIGIN_DOMAIN_NAME=origin.example.com
+export ORIGIN_CERTIFICATE_ARN=arn:aws:acm:us-west-2:123456789012:certificate/...
+infra/aws/deploy.sh
 ```
 
 This deploys the API and UI to your own AWS account with CloudFormation (ECS Fargate, CloudFront and the keyless
 `bedrock` judge). The template passes `cfn-lint` but has not been deployed to a live account yet. The settings it
-needs are in [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md).
+needs are in [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md). For the first deployment, the origin hostname needs an
+issued ACM certificate in `AWS_REGION`; after deployment, point its DNS CNAME at the stack's `LoadBalancerDnsName`
+output before using the API.
 
 ## 🏢 Enterprise deployment
 

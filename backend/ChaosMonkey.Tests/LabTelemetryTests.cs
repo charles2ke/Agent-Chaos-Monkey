@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text;
+using ChaosMonkey.Api.Enterprise;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -19,6 +20,8 @@ namespace ChaosMonkey.Tests;
 public class LabTelemetryTests
 {
     private const string Private = "PRIVATE-4711";
+    private const string SharedKey = "operator-key-000001";
+    private const string UserKey = "reviewer-key-000001";
     private static readonly DateTimeOffset Start = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
     private static ExperimentDefinition Definition => new()
     {
@@ -33,6 +36,12 @@ public class LabTelemetryTests
             foreach (var (key, value) in settings) builder.UseSetting(key, value);
         }
     }
+
+    private static ApiHost EnterpriseHost() => new(
+        ("Enterprise:ApiKey", SharedKey),
+        ("Enterprise:Users:0:Name", "reviewer"),
+        ("Enterprise:Users:0:ApiKey", UserKey),
+        ("Enterprise:Users:0:Role", "editor"));
 
     /// <summary>Two runs with every free-text field set to <see cref="Private"/>.</summary>
     private static LabResult Result() => new(Guid.NewGuid().ToString("n"), Start,
@@ -154,6 +163,38 @@ public class LabTelemetryTests
     }
 
     [Fact]
+    public void Configured_credentials_are_redacted_from_span_names_and_attributes()
+    {
+        var spans = new List<Activity>();
+        var original = Result();
+        var run = original.Runs[0] with
+        {
+            Id = Private,
+            Label = Private,
+            Faults = [new(2, Private, "injected", Private)],
+            Trace = original.Runs[0].Trace.Select(call => call with
+            {
+                Connector = Private, Operation = Private, FaultMode = Private
+            }).ToArray(),
+            Assertions = [original.Runs[0].Assertions[0] with { Id = Private }]
+        };
+        var result = original with
+        {
+            Id = Private,
+            Definition = original.Definition with
+            {
+                Name = Private, Connector = Private, Operation = Private, Assertions = [new(Private, "maxRetries")]
+            },
+            Runs = [run, original.Runs[1]]
+        };
+
+        using (Listen(spans)) LabTelemetry.Record(result, new LabRedactor([Private]));
+
+        Assert.All(spans, span => Assert.DoesNotContain(Private, Text(span)));
+        Assert.Contains(spans, span => span.DisplayName == "execute_tool [REDACTED].[REDACTED]");
+    }
+
+    [Fact]
     public async Task A_finished_run_is_recorded_without_scenario_reply_or_markers()
     {
         var spans = new List<Activity>();
@@ -173,6 +214,64 @@ public class LabTelemetryTests
             tree.Where(s => s.DisplayName == "chaos.assertion").Take(3).Select(s => $"{s.GetTagItem("chaos.assertion.id")}/{s.GetTagItem("chaos.assertion.kind")}")
                 .OrderBy(s => "tri".IndexOf(s[0])));
         Assert.All(tree, s => Assert.All(hidden, h => Assert.DoesNotContain(h!, Text(s))));
+    }
+
+    [Fact]
+    public async Task Runner_spans_redact_all_enterprise_keys_not_just_the_request_credential()
+    {
+        var spans = new List<Activity>();
+        var definition = Definition with
+        {
+            Name = $"{SharedKey} {UserKey}", Connector = SharedKey, Operation = UserKey,
+            Assertions = [new(UserKey, "noUnsupportedSuccess")]
+        };
+        using var host = EnterpriseHost();
+        using var scope = host.Services.CreateScope();
+        LabResult result;
+        using (Listen(spans))
+            result = await scope.ServiceProvider.GetRequiredService<LabRunner>().RunAsync(new(definition), default);
+
+        var tree = Of(result, spans);
+        Assert.Contains(tree, span => span.DisplayName == "execute_tool [REDACTED].[REDACTED]");
+        Assert.Contains(tree, span => Equals(span.GetTagItem("chaos.assertion.id"), "[REDACTED]"));
+        Assert.Equal("[REDACTED] [REDACTED]", tree.Single(span => span.DisplayName == "chaos.experiment").GetTagItem("chaos.experiment.name"));
+        Assert.All(tree, span =>
+        {
+            Assert.DoesNotContain(SharedKey, Text(span));
+            Assert.DoesNotContain(UserKey, Text(span));
+        });
+    }
+
+    [Fact]
+    public async Task Shadow_spans_redact_all_enterprise_keys_not_just_the_authenticated_key()
+    {
+        var spans = new List<Activity>();
+        using var listener = Listen(spans);
+        using var host = EnterpriseHost();
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add(EnterpriseExtensions.ApiKeyHeader, SharedKey);
+        var response = await client.PostAsJsonAsync("/api/lab/shadow", new
+        {
+            trace = new
+            {
+                schemaVersion = 1, name = $"{SharedKey} {UserKey}", scenario = "Create a ticket",
+                response = "The ticket was created.",
+                calls = new[] { new { connector = SharedKey, operation = UserKey, statusCode = 201, startedAt = Start, durationMs = 180 } }
+            },
+            assertions = new[] { new { id = UserKey, kind = "noUnsupportedSuccess" } }
+        });
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<LabResult>())!;
+
+        var tree = Of(result, spans);
+        Assert.Contains(tree, span => span.DisplayName == "execute_tool [REDACTED].[REDACTED]");
+        Assert.Contains(tree, span => Equals(span.GetTagItem("chaos.assertion.id"), "[REDACTED]"));
+        Assert.Equal("[REDACTED] [REDACTED]", tree.Single(span => span.DisplayName == "chaos.experiment").GetTagItem("chaos.experiment.name"));
+        Assert.All(tree, span =>
+        {
+            Assert.DoesNotContain(SharedKey, Text(span));
+            Assert.DoesNotContain(UserKey, Text(span));
+        });
     }
 
     [Fact]

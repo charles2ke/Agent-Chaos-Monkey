@@ -612,7 +612,9 @@ public class AgentProtocolTests
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = new string('a', 501) }, replyPath),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.AnthropicMessages, Model = "claude", ReasoningEffort = "high" }, effort),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt", ReasoningEffort = "High" }, effort),
-            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt", ReasoningEffort = new string('x', 21) }, effort)
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt", ReasoningEffort = new string('x', 21) }, effort),
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, Price = new() { InputUsdPerMillion = -1 } },
+                "Agent profile prices must be between 0 and 1000000 USD per million tokens.")
         };
         foreach (var (profile, error) in cases) Assert.Equal([error], AgentProtocols.ConfigurationErrors(profile));
 
@@ -621,6 +623,8 @@ public class AgentProtocolTests
             new() { Endpoint = "http://127.0.0.1:5250/agent" },
             new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt-test", AuthHeader = "api-key", AuthScheme = "" },
             new() { Endpoint = Endpoint, Protocol = AgentProtocols.A2A, ProtocolVersion = "1.0", Headers = { ["X-Tenant"] = "contoso" } },
+            new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http,
+                Price = new() { InputUsdPerMillion = 3 } },
             new()
             {
                 Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = "data.*.0",

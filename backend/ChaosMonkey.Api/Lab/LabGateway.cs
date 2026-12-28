@@ -16,6 +16,11 @@ public sealed class LabRedactor(IEnumerable<string?> secrets)
     // Read again on every use, because an OAuth token can be issued while a run is in progress.
     private IEnumerable<string> Secrets => secrets.Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
         .OrderByDescending(s => s.Length);
+
+    public static LabRedactor ForOptions(LabGatewayOptions options, params string?[] additionalSecrets) =>
+        new(options.Operations.Select(o => o.BearerToken).Concat(additionalSecrets).Append(options.DirectLine.Secret)
+            .Concat(AgentProtocols.Secrets(options)));
+
     public string Clean(string? text)
     {
         var value = text ?? "";
@@ -165,8 +170,7 @@ public sealed class BoundarySession
             .Append((definition.Connector, definition.Operation)).ToHashSet();
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _lifetime.CancelAfter(TimeSpan.FromSeconds(90));
-        Redactor = new LabRedactor(options.Operations.Select(o => o.BearerToken)
-            .Append(apiKey).Append(apiKey?.Trim()).Append(Capability).Append(options.DirectLine.Secret).Concat(AgentProtocols.Secrets(options)));
+        Redactor = LabRedactor.ForOptions(options, apiKey, apiKey?.Trim(), Capability);
         _faults.AddRange(active.Select(f => Evidence(f, "planned",
             $"Scheduled for {f.Connector ?? definition.Connector}.{f.Operation ?? definition.Operation} invocation {f.Invocation}.")));
         _faults.AddRange(skipped.Select(f => Evidence(f, "skipped", "Not selected: single execution applies only the first fault.")));

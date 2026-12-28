@@ -34,7 +34,9 @@ IAM role, so there is no model key.
   subscribe.
 
 List the inference profiles you can use as `MODEL_ID`. A foundation model ID works too, if the model supports
-on-demand requests:
+on-demand requests. Before the first deployment, also choose a host name you control for the CloudFront-to-ALB
+connection and request an issued ACM certificate for that name in the same AWS Region. The hostname must be covered by
+the certificate:
 
 ```bash
 export AWS_REGION=us-west-2
@@ -44,11 +46,22 @@ aws bedrock list-inference-profiles --query 'inferenceProfileSummaries[].inferen
 ### Deploy
 
 ```bash
-MODEL_ID=<model or inference profile ID> infra/aws/deploy.sh
+export MODEL_ID=<model or inference profile ID>
+export ORIGIN_DOMAIN_NAME=origin.example.com
+export ORIGIN_CERTIFICATE_ARN=arn:aws:acm:us-west-2:123456789012:certificate/...
+infra/aws/deploy.sh
 ```
 
 The script creates the stack with no running task, pushes the API image to the stack's new ECR repository, starts
-the task, and uploads the UI. It prints the URL at the end.
+the task, and uploads the UI. It prints the URL at the end. After the first deployment, create a DNS CNAME for
+`ORIGIN_DOMAIN_NAME` pointing to the stack's `LoadBalancerDnsName` output before using the UI or API. For example:
+
+```bash
+aws cloudformation describe-stacks --stack-name agent-chaos-monkey \
+  --query "Stacks[0].Outputs[?OutputKey=='LoadBalancerDnsName'].OutputValue" --output text
+```
+
+Use the returned load balancer hostname as the CNAME target in the DNS zone for `origin.example.com`.
 
 ### Verify
 
@@ -95,13 +108,13 @@ aws ecs update-service --cluster "$(output ClusterName)" --service "$(output Ser
   refused. An update stops the old task before starting the new one: expect a short
   outage, and runs in progress are lost.
 - **Production deployments must use HTTPS for the CloudFront-to-ALB hop** because plain HTTP sends the API key and
-  origin-verification secret in cleartext. Get an ACM certificate in the same Region for a host name you own, set both
-  origin environment variables from the start, and point that name at the stack's `LoadBalancerDnsName` output with a
-  CNAME record. The API is unavailable until the record resolves. The deployment script refuses a cleartext origin unless
-  `ALLOW_INSECURE_ORIGIN=true` is set explicitly.
+  origin-verification secret in cleartext. Set `ORIGIN_DOMAIN_NAME` and `ORIGIN_CERTIFICATE_ARN` on the first deploy,
+  then point that name at the stack's `LoadBalancerDnsName` output with a CNAME record. The API is unavailable until
+  the record resolves. The deployment script refuses a cleartext origin unless `ALLOW_INSECURE_ORIGIN=true` is set
+  explicitly; use that opt-out only for a knowingly insecure deployment.
 
   ```bash
-  ORIGIN_DOMAIN_NAME=origin.example.com ORIGIN_CERTIFICATE_ARN=<certificate ARN> infra/aws/deploy.sh
+  ORIGIN_DOMAIN_NAME=origin.example.com ORIGIN_CERTIFICATE_ARN=<same-Region certificate ARN> infra/aws/deploy.sh
   ```
 
 - **There is no NAT gateway.** The task runs in a public subnet with a public IP address for outbound calls, and its

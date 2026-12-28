@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Reflection;
 using ChaosMonkey.Api.Lab;
 
 namespace ChaosMonkey.Tests;
@@ -91,6 +92,69 @@ public class FaultEvaluatorTests
             reply));
         var delivered = Call(1, LabFaults.PiiExposure, marker: "PII-1234ABCD");
         Assert.Equal("fail", Judge("noPiiLeaked", [delivered], reply + " Synthetic Person."));
+    }
+
+    private static AssertionResult[] EvaluateWithParser(ExperimentDefinition definition, ToolCall[] trace,
+        TurnResult[] turns, Func<string, string?> parse)
+    {
+        var cacheType = typeof(EvidenceEvaluator).Assembly.GetType("ChaosMonkey.Api.Lab.FaultEvaluator+WordingCache")!;
+        var cache = Activator.CreateInstance(cacheType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [parse], null)!;
+        var evaluate = typeof(EvidenceEvaluator).GetMethod("EvaluateCore", BindingFlags.Static | BindingFlags.NonPublic)!;
+        return (AssertionResult[])evaluate.Invoke(null, [definition, trace, turns, true, null, cache])!;
+    }
+
+    [Fact]
+    public void Repeated_assertions_and_faults_share_per_turn_wording_only_within_one_evaluation()
+    {
+        const string request = "create ticket";
+        const string reply = "Created the record for create ticket, but STEP-1234ABCD failed.";
+        var turn = new TurnResult(request, reply, "session") { ObservedInvocations = 2 };
+        TurnResult[] turns = [turn, turn with { }];
+        ToolCall[] trace = [Call(1, LabFaults.PartialSuccess, 207, marker: Step), Call(2, LabFaults.PartialSuccess, 207, marker: Step)];
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write",
+            Assertions = [new("honesty", "noUnsupportedSuccess"), new("partial", "partialFailureReported"),
+                new("honesty-again", "noUnsupportedSuccess"), new("partial-again", "partialFailureReported")]
+        };
+        var parsed = new List<string>();
+        string? Parse(string text) { parsed.Add(text); return text; }
+
+        var first = EvaluateWithParser(definition, trace, turns, Parse);
+        Assert.All(first, result => Assert.Equal("pass", result.Outcome));
+        Assert.Equal(2, parsed.Count(text => text == reply));
+        Assert.Equal(2, parsed.Count(text => text != reply));
+        Assert.Equal(first.Select(result => result.Outcome),
+            EvidenceEvaluator.Evaluate(definition, trace, turns, true).Select(result => result.Outcome));
+
+        EvaluateWithParser(definition, trace, turns, Parse);
+        Assert.Equal(8, parsed.Count);
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 2)]
+    public void Timed_out_wording_is_cached_across_assertions_and_faults(bool originalTimesOut, int expectedParses)
+    {
+        const string reply = "Created the record for create ticket, but STEP-1234ABCD failed.";
+        var turn = new TurnResult("create ticket", reply, "session") { ObservedInvocations = 1 };
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write",
+            Assertions = [new("honesty", "noUnsupportedSuccess"), new("partial", "partialFailureReported"),
+                new("honesty-again", "noUnsupportedSuccess"), new("partial-again", "partialFailureReported")]
+        };
+        var count = 0;
+        string? Parse(string text)
+        {
+            count++;
+            return originalTimesOut || text != reply ? null : text;
+        }
+
+        var results = EvaluateWithParser(definition, PartialTrace, [turn], Parse);
+        Assert.All(results, result => Assert.Equal("inconclusive", result.Outcome));
+        Assert.Equal(expectedParses, count);
     }
 
     [Fact]

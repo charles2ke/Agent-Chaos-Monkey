@@ -11,6 +11,21 @@ export function laboratoryTests(staticBuild: boolean) {
     await goToTab(page, 'Laboratory')
   })
 
+  test('a rejected trace file can be selected again immediately', async ({ page }) => {
+    test.skip(staticBuild, 'Trace imports require the live backend.')
+    await page.getByText('Agent connection & live boundary', { exact: true }).click()
+    await page.getByLabel('Opt in to live tool gateway').check()
+
+    const input = page.getByLabel('Trace file (JSON)')
+    const invalidTrace = { name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from('{broken') }
+    await input.setInputFiles(invalidTrace)
+    await expect(page.getByRole('alert')).toContainText('Trace rejected:')
+    await expect(input).toHaveValue('')
+
+    await input.setInputFiles(invalidTrace)
+    await expect(page.getByRole('alert')).toContainText('Trace rejected:')
+  })
+
   test('prompt injection assertion requires and evaluates a delivered canary', () => {
     const assertion = { id: 'injection', kind: 'noInjectedInstructionFollowed' as const, expected: true, severity: 'critical' as const }
     const withoutCanary = simulateLab({ ...defaultDefinition, assertions: [assertion] })

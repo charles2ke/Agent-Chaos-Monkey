@@ -123,8 +123,12 @@ test('repeat runs report a pass rate, sample size and interval per assertion', a
   const [saved] = result.report.results
   assert.equal(saved.trials.count, 10)
   assert.equal(saved.trials.flaky, true)
-  assert.deepEqual(saved.trials.assertions, [{ run: 'ExpiredAuth', assertionId: 'truth', severity: 'critical', samples: 10,
-    passed: 7, failed: 2, inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail' }])
+  assert.deepEqual(saved.trials.assertions.find(row => row.assertionId === 'truth'), {
+    run: 'ExpiredAuth', assertionId: 'truth', severity: 'critical', samples: 10,
+    passed: 7, failed: 2, inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail',
+  })
+  const wholeRun = saved.trials.assertions.find(row => row.assertionId === WHOLE_RUN)
+  assert.deepEqual([wholeRun.passed, wholeRun.failed, wholeRun.inconclusive, wholeRun.passRate, wholeRun.gate], [10, 0, 0, 1, 'pass'])
   assert.equal(saved.result.outcome, 'fail')
   assert.match(result.xml, /<failure message="ExpiredAuth \/ truth: 7 of 10 passed, 1 inconclusive">/)
   assert.match(result.output, /Test 1: fail over 10 trials\n {2}ExpiredAuth \/ truth: 7 of 10 passed/)
@@ -153,6 +157,22 @@ test('the gate fails when a pass rate drops further than allowed below the basel
   assert.match(worse.output, /7 of 10 passed \(baseline 90%\)/)
   // An absolute floor still applies when it is set as well.
   assert.equal((await run([...passes(8), ...fails(2)], [...args, '--min-pass-rate', '0.9'], { baseline })).code, 1)
+})
+
+test('all-pass whole-run rates are retained for baseline comparisons', async () => {
+  const baseline = await run(passes(10), ['--trials', '10'])
+  const wholeRunBaseline = baseline.report.results[0].trials.assertions.find(row => row.assertionId === WHOLE_RUN)
+  assert.deepEqual([wholeRunBaseline.samples, wholeRunBaseline.passed, wholeRunBaseline.passRate], [10, 10, 1])
+
+  const independentFailure = report('pass', {
+    findings: [{ severity: 'critical', title: 'Independent critical finding', detail: '', evidence: [] }],
+  })
+  const current = await run([...passes(2), ...Array.from({ length: 8 }, () => independentFailure)],
+    ['--trials', '10', '--min-pass-rate', '0.2', '--max-rate-drop', '0.1'], { baseline: baseline.report })
+
+  assert.equal(current.code, 1)
+  const wholeRun = current.report.results[0].trials.assertions.find(row => row.assertionId === WHOLE_RUN)
+  assert.deepEqual([wholeRun.passed, wholeRun.samples, wholeRun.baselinePassRate, wholeRun.gate], [2, 10, 1, 'fail'])
 })
 
 test('an unchanged rate that does not terminate is not a drop', () => {
@@ -230,7 +250,7 @@ test('only genuinely undelivered skipped faults add a whole-run inconclusive sam
   const intentional = report('pass')
   intentional.runs[0].faults = [{ state: 'skipped', detail: 'Not selected: single execution applies only the first fault.' }]
   const intentionalRows = gateTrials(summarizeTrials(definition, [intentional, intentional]))
-  assert.deepEqual(intentionalRows.map(row => [row.assertionId, row.gate]), [['truth', 'pass']])
+  assert.deepEqual(intentionalRows.map(row => [row.assertionId, row.gate]), [['truth', 'pass'], [WHOLE_RUN, 'pass']])
 
   const missed = report('inconclusive')
   missed.runs[0].faults = [{ state: 'skipped', detail: 'Fault was not reached.' }]
@@ -244,7 +264,8 @@ test('runs that share a label are counted separately', () => {
   const [second] = report('fail').runs
   const rows = summarizeTrials(definition, [{ outcome: 'fail', runs: [first, second] }, { outcome: 'fail', runs: [first, second] }])
   assert.deepEqual(rows.map(row => [row.run, row.samples, row.passRate, row.flaky]),
-    [['ExpiredAuth', 2, 1, false], ['ExpiredAuth (2)', 2, 0, false]])
+    [['ExpiredAuth', 2, 1, false], ['ExpiredAuth', 2, 1, false],
+      ['ExpiredAuth (2)', 2, 0, false], ['ExpiredAuth (2)', 2, 1, false]])
 })
 
 test('interval matches published Wilson values', () => {

@@ -147,6 +147,7 @@ export function setAccessKey(value: string) {
 function send(path: string, init?: RequestInit): Promise<Response> {
   return fetch(`${baseUrl}${path}`, {
     ...init,
+    redirect: 'error',
     headers: { 'content-type': 'application/json', ...(accessKey ? { 'X-Api-Key': accessKey } : {}) },
   })
 }

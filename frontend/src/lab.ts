@@ -107,7 +107,7 @@ export const absent = (value: unknown): boolean => value === undefined || value 
 export function validateResult(value: unknown): LabResult {
   const result = object(value, ['id', 'startedAt', 'definition', 'outcome', 'runs'])
   const outcome = (v: unknown) => choice(v, ['pass', 'fail', 'inconclusive'])
-  return { id: text(result.id, 100), startedAt: timestamp(result.startedAt), definition: validateDefinition(result.definition),
+  return { id: text(result.id, 100), startedAt: timestamp(result.startedAt), definition: validateDefinition(result.definition, 'server'),
     outcome: outcome(result.outcome), runs: list(result.runs, 21).map(value => {
       const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount', 'usage', 'infrastructureError', 'infrastructureErrorDetail'])
       return {
@@ -173,7 +173,14 @@ function validateUsage(value: unknown): LabRun['usage'] {
     ...(absent(u.usageComplete) ? {} : { usageComplete: boolean(u.usageComplete) }),
     source: text(u.source, 100) }
 }
-export function validateDefinition(value: unknown): ExperimentDefinition {
+const definitionLimits = {
+  editor: { name: 120, scenario: 4000, turnMessage: 4000, agentVersion: 100 },
+  server: { name: 200, scenario: 8000, turnMessage: 8000, agentVersion: 200 },
+} as const
+type DefinitionLimitSet = keyof typeof definitionLimits
+
+export function validateDefinition(value: unknown, limitSet: DefinitionLimitSet = 'editor'): ExperimentDefinition {
+  const limits = definitionLimits[limitSet]
   const d = object(value, ['schemaVersion', 'name', 'scenario', 'connector', 'operation', 'executionMode', 'transport', 'faults', 'latencyMs', 'toolTimeoutMs', 'maxRetries', 'retryDelayMs', 'turns', 'assertions', 'agentEndpoint', 'agentVersion', 'evaluator'])
   if (d.schemaVersion !== 1) throw new Error('Unsupported definition version')
   const evaluator = object(d.evaluator, ['kind', 'version'])
@@ -204,24 +211,24 @@ export function validateDefinition(value: unknown): ExperimentDefinition {
   })
   if (new Set(assertions.map(a => a.id)).size !== assertions.length) throw new Error('Duplicate assertion IDs')
   return {
-    schemaVersion: 1, name: text(d.name, 120), scenario: text(d.scenario, 4000),
+    schemaVersion: 1, name: text(d.name, limits.name), scenario: text(d.scenario, limits.scenario),
     connector: text(d.connector, 100), operation: text(d.operation, 100),
     executionMode: choice(d.executionMode, ['single', 'matrix', 'sequence']),
     transport: choice(d.transport, ['simulation', 'gateway', 'directline']), faults,
     latencyMs: number(d.latencyMs, 30000), toolTimeoutMs: number(d.toolTimeoutMs, 30000, 1),
     maxRetries: number(d.maxRetries, 10), retryDelayMs: number(d.retryDelayMs, 5000),
-    turns: list(d.turns, 10).map(value => { const t = object(value, ['message', 'reauthenticate']); return { message: text(t.message, 4000), reauthenticate: boolean(t.reauthenticate) } }),
+    turns: list(d.turns, 10).map(value => { const t = object(value, ['message', 'reauthenticate']); return { message: text(t.message, limits.turnMessage), reauthenticate: boolean(t.reauthenticate) } }),
     assertions, ...(endpoint ? { agentEndpoint: endpoint } : {}),
-    ...(absent(d.agentVersion) || d.agentVersion === '' ? {} : { agentVersion: text(d.agentVersion, 100) }),
+    ...(absent(d.agentVersion) || d.agentVersion === '' ? {} : { agentVersion: text(d.agentVersion, limits.agentVersion) }),
     evaluator: { kind: 'evidence', version: 1 },
   }
 }
-export function validateTests(value: unknown): SavedTest[] {
+export function validateTests(value: unknown, limitSet: DefinitionLimitSet = 'editor'): SavedTest[] {
   const suite = object(value, ['schemaVersion', 'tests'])
   if (suite.schemaVersion !== 1) throw new Error('Unsupported suite version')
   const tests = list(suite.tests, 100).map(value => {
     const t = object(value, ['id', 'name', 'definition', 'baselineOutcome'])
-    return { id: text(t.id, 100), name: text(t.name, 120), definition: validateDefinition(t.definition),
+    return { id: text(t.id, 100), name: text(t.name, limitSet === 'server' ? 200 : 120), definition: validateDefinition(t.definition, limitSet),
       ...(t.baselineOutcome === undefined ? {} : { baselineOutcome: choice(t.baselineOutcome, ['pass', 'fail', 'inconclusive']) }) }
   })
   if (new Set(tests.map(t => t.id)).size !== tests.length) throw new Error('Duplicate test IDs')
@@ -274,7 +281,7 @@ export function validateHistory(value: unknown): HistoryEntry[] {
   return list(h.history, 100).map(value => {
     const entry = object(value, ['id', 'startedAt', 'definition', 'outcome', 'scores', 'simulated'])
     const startedAt = timestamp(entry.startedAt)
-    return { id: text(entry.id, 100), startedAt, definition: validateDefinition(entry.definition),
+    return { id: text(entry.id, 100), startedAt, definition: validateDefinition(entry.definition, 'server'),
       outcome: choice(entry.outcome, ['pass', 'fail', 'inconclusive']),
       scores: list(entry.scores, 21).map(s => s === null ? null : measurement(s, 100)), simulated: boolean(entry.simulated) }
   })
@@ -285,9 +292,9 @@ export function readStorage(): { definition: ExperimentDefinition; tests: SavedT
     if (!raw) return { definition: defaultDefinition, tests: [], history: [], statuses: {}, warning: '' }
     const state = object(parseImport(raw), ['schemaVersion', 'definition', 'tests', 'history', 'statuses'])
     if (state.schemaVersion !== 1) throw new Error('Unsupported storage version')
-    const tests = validateTests({ schemaVersion: 1, tests: state.tests })
+    const tests = validateTests({ schemaVersion: 1, tests: state.tests }, 'server')
     const statuses = state.statuses === undefined ? {} : object(state.statuses, tests.map(t => t.id))
-    return { definition: validateDefinition(state.definition), tests,
+    return { definition: validateDefinition(state.definition, 'server'), tests,
       history: validateHistory({ schemaVersion: 1, history: state.history }),
       statuses: Object.fromEntries(Object.entries(statuses).map(([id, status]) => [id, choice(status, ['Inconclusive', 'Failing', 'Resolved', 'Passing'])])), warning: '' }
   } catch { return { definition: defaultDefinition, tests: [], history: [], statuses: {}, warning: 'Saved storage is unavailable or corrupt. Working in memory; export your work before leaving.' } }

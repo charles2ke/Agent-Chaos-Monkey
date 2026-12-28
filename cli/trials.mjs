@@ -70,7 +70,6 @@ export function summarizeTrials(definition, results) {
     }
   }
   return [...rows.values()]
-    .filter(row => row.assertionId !== WHOLE_RUN || row.passed < row.samples)
     .map(row => ({
       ...row,
       passRate: round(row.passed / row.samples),

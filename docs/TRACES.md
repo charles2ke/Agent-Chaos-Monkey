@@ -85,7 +85,7 @@ With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is r
 
 **Shadow mode judges only the evidence it is given. It cannot detect calls that are missing from the trace.** If the evidence leaves a question open, the answer is `inconclusive`:
 
-- A successful call without `sideEffectId`, a call without an answer, and 207, 502 or 504 without an identifier: duplicates cannot be ruled out.
+- A successful call without `sideEffectId`, a call without an answer, and 207, 409, 429 or 5xx without an identifier: duplicates cannot be ruled out.
 - Repeated calls without `logicalOperationId`: they may be retries or separate requests.
 - Several tools of which only some succeeded: the trace does not show which one the reply is about.
 - Assertions about an injected fault, such as `partialFailureReported`: nothing was injected.

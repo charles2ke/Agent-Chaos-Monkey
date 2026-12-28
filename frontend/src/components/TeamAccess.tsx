@@ -4,6 +4,8 @@ export type AccessState = 'unset' | 'checking' | 'accepted' | 'rejected'
 export function TeamAccess({ value, state, error, onChange, onApply }: {
   value: string; state: AccessState; error: string; onChange: (value: string) => void; onApply: () => void
 }) {
+  let statusText = 'Sent as the X-Api-Key header with every request of this page. Never saved or exported; a reload forgets it.'
+  if (state === 'accepted') statusText = value ? 'Key accepted.' : 'Server authentication accepted; no team access key is needed.'
   return (
     <form className="lab-card lab-access" aria-label="Team access" onSubmit={event => { event.preventDefault(); onApply() }}>
       <h3>Team access</h3>
@@ -13,7 +15,7 @@ export function TeamAccess({ value, state, error, onChange, onApply }: {
         <button type="submit" disabled={state === 'checking'}>{state === 'checking' ? 'Checking key…' : 'Use key'}</button>
       </div>
       {state === 'rejected' && <p role="alert" className="lab-error">{error}</p>}
-      <p role="status" className="lab-hint">{state === 'accepted' ? 'Key accepted.' : 'Sent as the X-Api-Key header with every request of this page. Never saved or exported; a reload forgets it.'}</p>
+      <p role="status" className="lab-hint">{statusText}</p>
     </form>
   )
 }

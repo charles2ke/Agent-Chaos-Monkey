@@ -20,6 +20,7 @@ export interface TeamHistory {
   /** Records received from this API page before validation. */
   received: number
   nextCursor: string | null
+  pagesLoaded: number
 }
 
 const historyLimit = 100
@@ -62,7 +63,16 @@ export function validateTeamHistory(value: unknown, recordLimit = historyLimit, 
   const nextCursor = absent(h.nextCursor) ? null : text(h.nextCursor, 56)
   if (nextCursor !== null && !cursorPattern.test(nextCursor)) throw new Error('Invalid history cursor')
   return { caller: { name: text(caller.name, 200), role: choice(caller.role, ['viewer', 'editor', 'admin']) },
-    total: number(h.total, 1_000_000_000), records, rejected: initialRejected + rejected, received, nextCursor }
+    total: number(h.total, 1_000_000_000), records, rejected: initialRejected + rejected, received, nextCursor, pagesLoaded: 1 }
+}
+export function appendTeamHistory(current: TeamHistory, page: TeamHistory, cursor: string): TeamHistory {
+  if (current.caller.name !== page.caller.name || current.caller.role !== page.caller.role) throw new Error('History caller changed during pagination')
+  if (page.nextCursor !== null && page.nextCursor >= cursor) throw new Error('History cursor did not advance')
+  const keys = new Set(current.records.map(record => record.key))
+  const records = [...current.records]
+  for (const record of page.records) if (!keys.has(record.key)) { keys.add(record.key); records.push(record) }
+  return { caller: page.caller, total: page.total, records, rejected: current.rejected + page.rejected,
+    received: current.received + page.received, nextCursor: page.nextCursor, pagesLoaded: current.pagesLoaded + 1 }
 }
 /** Reads two flags and ignores the rest: a readiness field added later must not hide the access key field. */
 export function validateReadiness(value: unknown): Readiness {
@@ -71,7 +81,7 @@ export function validateReadiness(value: unknown): Readiness {
 }
 export function validateTraceImport(value: unknown): { test: SavedTest; notes: string[] } {
   const t = object(value, ['test', 'notes'])
-  return { test: validateTests({ schemaVersion: 1, tests: [object(t.test, ['id', 'name', 'definition'])] })[0],
+  return { test: validateTests({ schemaVersion: 1, tests: [object(t.test, ['id', 'name', 'definition'])] }, 'server')[0],
     notes: list(t.notes, 200).map(note => outputText(note, 4000)) }
 }
 
@@ -80,26 +90,8 @@ export const teamApi = {
   readiness: async () => validateReadiness(await labRequest('/api/health/ready')),
   /** Any protected endpoint tells a valid key from a wrong one. */
   checkAccess: async () => { await labRequest('/api/lab/capabilities') },
-  history: async () => {
-    const records: TeamRecord[] = []
-    let caller: TeamHistory['caller'] | undefined
-    let total = 0
-    let rejected = 0
-    let cursor: string | null = null
-    const keys = new Set<string>()
-    for (let pages = 0; pages < 10_000; pages++) {
-      const page = validateTeamHistory(await labRequest(`${history}?limit=${historyLimit}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`, { maxLength: 10_000_000 }))
-      if (caller && (caller.name !== page.caller.name || caller.role !== page.caller.role)) throw new Error('History caller changed during pagination')
-      caller ??= page.caller
-      total = page.total
-      rejected += page.rejected
-      for (const record of page.records) if (!keys.has(record.key)) { keys.add(record.key); records.push(record) }
-      if (page.nextCursor === null) return { caller, total, records, rejected, received: records.length + rejected, nextCursor: null }
-      if (cursor !== null && page.nextCursor >= cursor) throw new Error('History cursor did not advance')
-      cursor = page.nextCursor
-    }
-    throw new Error('History exceeds the pagination limit')
-  },
+  history: async (cursor: string | null = null) => validateTeamHistory(await labRequest(
+    `${history}?limit=${historyLimit}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`, { maxLength: 10_000_000 })),
   importHistory: async (entries: HistoryEntry[]) => {
     const r = object(await labRequest(`${history}/import`, { method: 'POST', body: { schemaVersion: 1, history: entries } }), ['imported', 'skipped'])
     return { imported: number(r.imported, 100), skipped: number(r.skipped, 100) }
@@ -108,7 +100,7 @@ export const teamApi = {
   annotate: async (key: string, decision: Decision, note: string) =>
     validateAnnotation(await labRequest(`${history}/${key}/annotations`, { method: 'POST', body: { decision, note } })),
   remove: async (key: string) => { await labRequest(`${history}/${key}`, { method: 'DELETE' }) },
-  labelledCases: async () => validateTests(await labRequest(`${history}/labelled-cases`)),
+  labelledCases: async () => validateTests(await labRequest(`${history}/labelled-cases`), 'server'),
   importTrace: async (trace: unknown) => validateTraceImport(await labRequest('/api/lab/traces/import', { method: 'POST', body: trace })),
   shadow: async (trace: unknown): Promise<LabResult> =>
     validateResult(await labRequest('/api/lab/shadow', { method: 'POST', body: { trace }, timeoutMs: 180_000 })),

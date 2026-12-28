@@ -33,5 +33,6 @@ The activity source is `ChaosMonkey.Laboratory`. Each result is a separate trace
   record it. Assertion spans have no duration.
 
 Spans never contain scenarios, messages, agent replies, response bodies, side-effect IDs, endpoint URLs, credentials or
-injected markers. They do contain the names you choose for experiments, connectors, operations and assertions, so keep
-confidential text out of those.
+injected markers. Configured gateway and agent credentials and all shared and per-user enterprise API keys are scrubbed
+from span names and string attributes, including result, run and assertion identifiers. Other names you choose for
+experiments, connectors, operations and assertions are still included, so keep confidential text out of those.

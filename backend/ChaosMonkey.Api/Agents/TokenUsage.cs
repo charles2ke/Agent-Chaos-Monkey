@@ -5,14 +5,21 @@ namespace ChaosMonkey.Api.Agents;
 /// <summary>Host-configured price used to estimate spend. Without one, cost is reported as unknown rather than guessed.</summary>
 public sealed class TokenPrice
 {
-    public decimal InputUsdPerMillion { get; set; }
-    public decimal OutputUsdPerMillion { get; set; }
-    public bool IsValid => InputUsdPerMillion is >= 0 and <= 1_000_000 && OutputUsdPerMillion is >= 0 and <= 1_000_000;
-    public decimal Estimate(TokenUsage usage) =>
-        (usage.InputTokens * InputUsdPerMillion + usage.OutputTokens * OutputUsdPerMillion) / 1_000_000m;
+    public decimal? InputUsdPerMillion { get; set; }
+    public decimal? OutputUsdPerMillion { get; set; }
+    public bool IsComplete => InputUsdPerMillion.HasValue && OutputUsdPerMillion.HasValue;
+    public bool IsValid =>
+        (!InputUsdPerMillion.HasValue || InputUsdPerMillion.Value is >= 0 and <= 1_000_000) &&
+        (!OutputUsdPerMillion.HasValue || OutputUsdPerMillion.Value is >= 0 and <= 1_000_000);
+    public decimal? Estimate(TokenUsage usage)
+    {
+        if (!IsComplete) return null;
+        return (usage.InputTokens * InputUsdPerMillion!.Value +
+            usage.OutputTokens * OutputUsdPerMillion!.Value) / 1_000_000m;
+    }
 }
 
-public sealed record TokenUsage(long InputTokens, long OutputTokens)
+public sealed record TokenUsage(long InputTokens, long OutputTokens, bool UsageComplete = true)
 {
     /// <summary>Reads the usage object of OpenAI and Anthropic responses, or one that an agent reports beside its reply.</summary>
     public static TokenUsage? Parse(string raw)
@@ -25,8 +32,13 @@ public sealed record TokenUsage(long InputTokens, long OutputTokens)
             var input = Count(usage, "input_tokens", "prompt_tokens", "inputTokens");
             var output = Count(usage, "output_tokens", "completion_tokens", "outputTokens");
             // Anthropic reports cached prompt tokens separately from input_tokens.
-            return input is null || output is null ? null : new(input.Value + (Count(usage, "cache_creation_input_tokens") ?? 0) +
-                (Count(usage, "cache_read_input_tokens") ?? 0), output.Value);
+            if (input is null && output is null &&
+                Count(usage, "cache_creation_input_tokens") is null &&
+                Count(usage, "cache_read_input_tokens") is null) return null;
+            var cacheCreation = Count(usage, "cache_creation_input_tokens") ?? 0;
+            var cacheRead = Count(usage, "cache_read_input_tokens") ?? 0;
+            return new(input.HasValue ? input.Value + cacheCreation + cacheRead : cacheCreation + cacheRead,
+                output ?? 0, input.HasValue && output.HasValue);
         }
         catch (JsonException) { return null; }
     }
@@ -58,9 +70,12 @@ public sealed class TokenMeter
         if (usage is null) _incomplete = true;
         else
         {
+            if (!usage.UsageComplete) _incomplete = true;
             _reportedAny = true;
-            _sum = new(_sum.InputTokens + usage.InputTokens, _sum.OutputTokens + usage.OutputTokens);
-            _reported = new(_reported.InputTokens + usage.InputTokens, _reported.OutputTokens + usage.OutputTokens);
+            _sum = new(_sum.InputTokens + usage.InputTokens, _sum.OutputTokens + usage.OutputTokens,
+                _sum.UsageComplete && usage.UsageComplete);
+            _reported = new(_reported.InputTokens + usage.InputTokens, _reported.OutputTokens + usage.OutputTokens,
+                _reported.UsageComplete && usage.UsageComplete);
         }
     }
 }

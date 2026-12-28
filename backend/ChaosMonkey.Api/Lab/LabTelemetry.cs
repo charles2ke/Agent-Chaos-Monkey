@@ -28,8 +28,8 @@ public static class LabTelemetry
             }));
     }
 
-    /// <summary>Records an already redacted result and returns it unchanged; does nothing while nobody listens.</summary>
-    public static LabResult Record(LabResult result)
+    /// <summary>Redacts configured credentials from span names and string attributes, records the result and returns it unchanged.</summary>
+    public static LabResult Record(LabResult result, LabRedactor? redactor = null)
     {
         if (!Source.HasListeners()) return result;
         var caller = Activity.Current;
@@ -41,6 +41,7 @@ public static class LabTelemetry
             var runs = Schedule(result);
             Emit("chaos.experiment", default, runs.Select(r => r.Start).Append(result.StartedAt).Min(),
                 runs.Select(r => r.End).Append(result.StartedAt).Max(), result.Outcome,
+            redactor,
             [
                 ("chaos.result.id", result.Id),
                 ("chaos.experiment.name", definition.Name),
@@ -52,15 +53,17 @@ public static class LabTelemetry
                 ("chaos.outcome", result.Outcome)
             ], root =>
             {
-                foreach (var (run, start, end) in runs) EmitRun(root, definition, run, start, end);
+                foreach (var (run, start, end) in runs) EmitRun(root, definition, run, start, end, redactor);
             });
         }
         finally { Activity.Current = caller; }
         return result;
     }
 
-    private static void EmitRun(ActivityContext root, ExperimentDefinition definition, LabRun run, DateTimeOffset start, DateTimeOffset end) =>
+    private static void EmitRun(ActivityContext root, ExperimentDefinition definition, LabRun run, DateTimeOffset start, DateTimeOffset end,
+        LabRedactor? redactor) =>
         Emit("chaos.run", root, start, end, run.Outcome,
+        redactor,
         [
             ("chaos.run.id", run.Id),
             ("chaos.run.label", run.Label),
@@ -80,7 +83,7 @@ public static class LabTelemetry
                 var tool = $"{call.Connector}.{call.Operation}";
                 // The status an agent saw may be simulated or injected; only an unaltered gateway answer is a real HTTP exchange.
                 var http = call is { EvidenceSource: "gateway", FaultMode: null } ? call.StatusCode : null;
-                Emit("execute_tool " + tool, parent, call.StartedAt, End(call), null,
+                Emit("execute_tool " + tool, parent, call.StartedAt, End(call), null, redactor,
                 [
                     ("gen_ai.operation.name", "execute_tool"),
                     ("gen_ai.tool.name", tool),
@@ -97,9 +100,10 @@ public static class LabTelemetry
                 ]);
             }
             // Assertions are judged once the run has ended, so they are points in time.
-            // They keep the definition's order, and only the definition's copy of the id has been redacted.
+            // They keep the definition's order; emitted IDs are scrubbed with the other span attributes.
             foreach (var (assertion, source) in run.Assertions.Zip(definition.Assertions.Length > 0 ? definition.Assertions : EvidenceEvaluator.Defaults))
                 Emit("chaos.assertion", parent, end, end, assertion.Outcome,
+                redactor,
                 [
                     ("chaos.assertion.id", source.Id),
                     ("chaos.assertion.kind", source.Kind),
@@ -126,12 +130,21 @@ public static class LabTelemetry
     private static DateTimeOffset End(ToolCall call) => call.StartedAt.AddMilliseconds(call.DurationMs);
 
     private static void Emit(string name, ActivityContext parent, DateTimeOffset start, DateTimeOffset end, string? outcome,
-        (string Key, object? Value)[] attributes, Action<ActivityContext>? children = null)
+        LabRedactor? redactor, (string Key, object? Value)[] attributes, Action<ActivityContext>? children = null)
     {
-        using var span = Source.StartActivity(name, ActivityKind.Internal, parent, null, null, start);
+        using var span = Source.StartActivity(redactor?.Clean(name) ?? name, ActivityKind.Internal, parent, null, null, start);
         if (span is null) return; // Turned down by a sampler.
         // An attribute without a value is left out.
-        foreach (var (key, value) in attributes) span.SetTag(key, value);
+        foreach (var (key, value) in attributes)
+        {
+            var clean = value switch
+            {
+                string text when redactor is not null => redactor.Clean(text),
+                string[] values when redactor is not null => values.Select(redactor.Clean).ToArray(),
+                _ => value
+            };
+            span.SetTag(key, clean);
+        }
         if (outcome == "fail") span.SetStatus(ActivityStatusCode.Error);
         children?.Invoke(span.Context);
         span.SetEndTime(end.UtcDateTime);

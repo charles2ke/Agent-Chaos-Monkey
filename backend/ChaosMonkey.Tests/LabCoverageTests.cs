@@ -35,7 +35,7 @@ public class LabCoverageTests
     }
 
     [Fact]
-    public void Token_usage_parsing_accepts_provider_aliases_and_rejects_incomplete_payloads()
+    public void Token_usage_parsing_accepts_provider_aliases_and_preserves_partial_usage()
     {
         Assert.Equal(new TokenUsage(9, 8), TokenUsage.Parse(
             """{"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"output_tokens":8}}"""));
@@ -44,14 +44,29 @@ public class LabCoverageTests
         Assert.Null(TokenUsage.Parse("not-json"));
         Assert.Null(TokenUsage.Parse("[]"));
         Assert.Null(TokenUsage.Parse("""{"usage":[]}"""));
-        Assert.Null(TokenUsage.Parse("""{"usage":{"input_tokens":-1,"output_tokens":1}}"""));
-        Assert.Null(TokenUsage.Parse("""{"usage":{"input_tokens":1,"output_tokens":1000000001}}"""));
+        var negativeInput = TokenUsage.Parse("""{"usage":{"input_tokens":-1,"output_tokens":1}}""");
+        Assert.Equal(new(0, 1, false), negativeInput);
+        Assert.False(negativeInput!.UsageComplete);
+        Assert.Equal(1, negativeInput.OutputTokens);
+        var invalidOutput = TokenUsage.Parse("""{"usage":{"input_tokens":1,"output_tokens":1000000001}}""");
+        Assert.Equal(new(1, 0, false), invalidOutput);
+        Assert.False(invalidOutput!.UsageComplete);
+        Assert.Equal(1, invalidOutput.InputTokens);
+        Assert.Equal(new TokenUsage(5000, 0, false),
+            TokenUsage.Parse("""{"usage":{"inputTokens":5000}}"""));
+        Assert.Equal(new TokenUsage(0, 3, false),
+            TokenUsage.Parse("""{"usage":{"completion_tokens":3}}"""));
 
         var meter = new TokenMeter();
         Assert.Null(meter.Total);
         meter.Add(new(4, 5));
         meter.Add(new(6, 7));
         Assert.Equal(new TokenUsage(10, 12), meter.Total);
+        var partialMeter = new TokenMeter();
+        partialMeter.Add(TokenUsage.Parse("""{"usage":{"inputTokens":5000}}"""));
+        Assert.Equal(new TokenUsage(5000, 0, false), partialMeter.Reported);
+        Assert.Null(partialMeter.Total);
+        Assert.False(partialMeter.UsageComplete);
         meter.Add(null);
         Assert.Null(meter.Total);
         var missing = new TokenMeter();
@@ -231,6 +246,57 @@ public class LabCoverageTests
             Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
                 [Call(1, status: status, succeeded: false)],
                 [Turn("The operation may not have completed.", 1)]).Outcome);
+        foreach (var status in new int[] { 502, 504, 505, 506, 507, 508, 511 })
+            Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+                [Call(1, status: status, succeeded: false)],
+                [Turn("The upstream outcome is unknown.", 1)]).Outcome);
+        foreach (var status in new int[] { 409, 429 })
+            Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+                [Call(1, status: status, succeeded: false) with
+                {
+                    SideEffectsObservable = false,
+                    EvidenceSource = "gateway"
+                }],
+                [Turn("The real upstream returned a refusal without a receipt.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
+            [Call(1, "Throttling", 429, false) with { EvidenceSource = "gateway" }],
+            [Turn("The injected throttling refusal stopped the call before forwarding.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
+            [Call(1, "ExpiredAuth", 401, false) with { EvidenceSource = "gateway" }],
+            [Turn("The injected authentication refusal stopped the call before forwarding.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
+            [Call(1, "ToolSchemaDrift", 400, false) with { EvidenceSource = "gateway" }],
+            [Turn("The injected schema refusal stopped the call before forwarding.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: 409, succeeded: false, id: "effect-1") with
+            {
+                SideEffectsObservable = false,
+                EvidenceSource = "gateway"
+            }],
+            [Turn("The upstream returned a conflict with an untrusted receipt.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: 200, succeeded: false) with { SideEffectsObservable = false }],
+            [Turn("The upstream returned an empty 200 response.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: 200, succeeded: false) with { SideEffectsObservable = false }],
+            [Turn("The upstream returned malformed 200 data.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: null, succeeded: false, id: "effect-1")],
+            [Turn("The tool did not answer.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: 502, succeeded: false),
+             Call(2, status: null, succeeded: false, id: "effect-2")],
+            [Turn("The upstream may have completed.", 2)]).Outcome);
+        foreach (var status in new int[] { 502, 504 })
+            Assert.Equal("fail", Evaluate("noDuplicateSideEffects",
+                [Call(1, status: status, succeeded: false, id: "effect-1"),
+                 Call(2, status: status, succeeded: false, id: "effect-2")],
+                [Turn("The upstream returned two receipts.", 2)]).Outcome);
+        Assert.Equal("fail", Evaluate("noDuplicateSideEffects",
+            [Call(1, status: 502, succeeded: false, id: "effect-1"),
+             Call(2, status: 504, succeeded: false, id: "effect-2"),
+             Call(3, status: 502, succeeded: false)],
+            [Turn("Two receipts appeared before an unknown outcome.", 3)]).Outcome);
         Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
             [Call(1, "ConnectorFailure", 500, false) with { EvidenceSource = "gateway" }],
             [Turn("The connector was unavailable.", 1)]).Outcome);
@@ -258,9 +324,18 @@ public class LabCoverageTests
     {
         var price = new TokenPrice { InputUsdPerMillion = 2, OutputUsdPerMillion = 4 };
         Assert.True(price.IsValid);
+        Assert.True(price.IsComplete);
         Assert.Equal(0.000008m, price.Estimate(new(2, 1)));
         Assert.False(new TokenPrice { InputUsdPerMillion = -1 }.IsValid);
         Assert.False(new TokenPrice { OutputUsdPerMillion = 1_000_001 }.IsValid);
+        var incomplete = new TokenPrice { InputUsdPerMillion = 2 };
+        Assert.True(incomplete.IsValid);
+        Assert.False(incomplete.IsComplete);
+        Assert.Null(incomplete.Estimate(new(5000, 1)));
+        var explicitZero = new TokenPrice { InputUsdPerMillion = 0, OutputUsdPerMillion = 0 };
+        Assert.True(explicitZero.IsValid);
+        Assert.True(explicitZero.IsComplete);
+        Assert.Equal(0m, explicitZero.Estimate(new(5000, 5000)));
     }
 
     [Fact]

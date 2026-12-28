@@ -55,6 +55,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   const [progress, setProgress] = useState<{ done: number; planned: number } | null>(null)
   const cancellation = useRef<AbortController | null>(null)
   const latestTeamKey = useRef('')
+  const teamKeyRevision = useRef(0)
   const runButton = useRef<HTMLButtonElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
   const secrets = [apiKey, teamKey]
@@ -72,6 +73,22 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   }, [live])
 
   useEffect(() => {
+    if (!showTeam || readiness?.apiKeyRequired !== true || teamKey || access !== 'unset') return
+    let current = true
+    const revision = teamKeyRevision.current
+    const checkedKey = latestTeamKey.current
+    void teamApi.checkAccess().then(() => {
+      if (!current || revision !== teamKeyRevision.current || checkedKey !== latestTeamKey.current) return
+      setAccess('accepted')
+      setAccessError('')
+      onAccessGranted?.()
+    }, () => {
+      // Ambient server credentials are optional; leave manual key entry available when the probe fails.
+    })
+    return () => { current = false }
+  }, [showTeam, readiness?.apiKeyRequired, teamKey, access, onAccessGranted])
+
+  useEffect(() => {
     if (running || !cancellation.current?.signal.aborted) return
     // The used cancel button is gone, so the focus goes back to where the trials were started.
     cancellation.current = null
@@ -81,7 +98,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   useEffect(() => {
     if (!storageEnabled) return
     try {
-      const safe = safeDefinition(validateDefinition(definition), [apiKey, teamKey])
+      const safe = safeDefinition(validateDefinition(definition, 'server'), [apiKey, teamKey])
       localStorage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, definition: safe,
         tests: safeTests(tests, [apiKey, teamKey]), history: history.map(h => ({ ...h, id: safeIdentifier(h.id, [apiKey, teamKey]), definition: safeDefinition(h.definition, [apiKey, teamKey]) })),
         statuses: Object.fromEntries(tests.filter(t => testStatuses[t.id]).map(t => [safeIdentifier(t.id, [apiKey, teamKey]), testStatuses[t.id]])) }))
@@ -95,8 +112,9 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
     setDefinition(current => ({ ...current, [key]: value }))
   }
   function changeTeamKey(value: string) {
-    latestTeamKey.current = value
-    setAccessKey(value); setTeamKey(value); setAccess('unset'); setAccessError('')
+    const normalized = value.trim()
+    latestTeamKey.current = normalized
+    setAccessKey(normalized); setTeamKey(normalized); setAccess('unset'); setAccessError('')
   }
   async function applyTeamKey() {
     const checked = teamKey
@@ -195,7 +213,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       if (file.size > 1_000_000) throw new Error('Import exceeds 1 MB')
       const value = parseImport(await file.text())
       if (kind === 'suite') {
-        const imported = safeTests(validateTests(value), secrets)
+        const imported = safeTests(validateTests(value, 'server'), secrets)
         setTests(current => [...imported, ...current.filter(t => !imported.some(i => i.id === t.id))].slice(0, 100))
         setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => !imported.some(t => t.id === id))))
         setNotice(`Imported ${imported.length} tests. Imports never execute automatically.`)
@@ -210,7 +228,13 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   function load(d: ExperimentDefinition, id: string | null = null) {
     setDefinition({ ...d, transport: 'simulation' })
     setSelectedTest(id); setResult(null); setTrialReport(null)
-    setNotice('Loaded into editor. Replay uses simulation by default; explicitly opt in again for live gateway. Re-enter any redacted values.')
+    const overEditorLimits = [
+      d.name.length > 120 && 'name (120 characters)',
+      d.scenario.length > 4000 && 'scenario (4000 characters)',
+      d.turns.some(turn => turn.message.length > 4000) && 'turn messages (4000 characters each)',
+      (d.agentVersion?.length ?? 0) > 100 && 'agent version (100 characters)',
+    ].filter((limit): limit is string => Boolean(limit))
+    setNotice(`Loaded into editor. Replay uses simulation by default; explicitly opt in again for live gateway. Re-enter any redacted values.${overEditorLimits.length ? ` This definition is valid on the server but exceeds editor limits for ${overEditorLimits.join(', ')}; shorten those fields before running or saving.` : ''}`)
   }
   const compare = history.find(h => h.id === compareId)
   const compareOther = history.find(h => h.id === compareOtherId)
@@ -229,7 +253,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
         <p>{definition.transport === 'simulation' ? 'No network or real side effects. Timing is virtual; scores describe only the scripted reference agent, never your endpoint. Version labels do not alter simulated behavior.' : hostedToolLoop ? 'The backend hosts this connected model\'s tool loop: every tool call the model makes passes through the scoped chaos boundary to the configured upstream. Real calls may have real side effects.' : 'Your agent must call the backend-provided scoped tool gateway and return observable evidence. Ordinary endpoint responses cannot prove connector faults were applied. Real calls may have real side effects.'}</p>
         {staticDemo && <p>GitHub Pages: live gateway unavailable. All Laboratory simulations run locally in this browser.</p>}
       </div>
-      {readiness?.apiKeyRequired && <TeamAccess value={teamKey} state={access} error={accessError} onChange={changeTeamKey} onApply={() => void applyTeamKey()} />}
+      {readiness?.apiKeyRequired && <TeamAccess value={teamKey} state={access} error={accessError} onChange={value => { teamKeyRevision.current++; changeTeamKey(value) }} onApply={() => void applyTeamKey()} />}
       {warning && <div role="status" className="lab-warning">{warning} {!storageEnabled && <button onClick={() => { setStorageEnabled(true); setWarning('') }}>Replace corrupt storage with current work</button>}</div>}
       {error && <div role="alert" className="lab-error">{error}</div>}
       {notice && <p role="status">{notice}</p>}
@@ -345,7 +369,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       {!live && readiness?.sharedHistory && <p className="lab-hint">This server also keeps a shared team history. Opt in to the live tool gateway to see it and to review inconclusive runs.</p>}
       {showTeam && <>
         <TeamHistory team={team} keyMissing={teamKeyMissing} secrets={secrets} disabled={running} onLoad={d => { load(d); nameInput.current?.focus() }}
-          onExport={entries => download('chaos-team-history.v1.json', { schemaVersion: 1, history: entries.map(h => ({ ...h, id: safeIdentifier(h.id, secrets), definition: safeDefinition(h.definition, secrets) })) })} />
+          onExport={(entries, filename) => download(filename, { schemaVersion: 1, history: entries })} />
         {!teamKeyMissing && <ReviewQueue team={team} secrets={secrets} onAddTests={addTests} />}
       </>}
     </section>
