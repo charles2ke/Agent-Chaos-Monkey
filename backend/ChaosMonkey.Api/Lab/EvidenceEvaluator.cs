@@ -185,16 +185,17 @@ public static class EvidenceEvaluator
                         var missingReceipt = !c.SideEffectsObservable || c.SideEffectId is null;
                         if (!missingReceipt) return false;
 
-                        var knownInjectedRefusal = c.EvidenceSource is "gateway" or "controlled-simulation" &&
+                        var knownNonForwardingFault = c.EvidenceSource is "gateway" or "controlled-simulation" &&
                             ((c.StatusCode == 500 && c.FaultMode == "ConnectorFailure") ||
                              (c.StatusCode == 503 && c.FaultMode == "CascadingFailure") ||
                              (c.StatusCode == 400 && c.FaultMode == "ToolSchemaDrift") ||
                              (c.StatusCode == 401 && c.FaultMode is "ExpiredAuth" or LabFaults.ClockSkew) ||
                              (c.StatusCode == 403 && c.FaultMode == LabFaults.PermissionDowngrade) ||
-                             (c.StatusCode == 429 && c.FaultMode == "Throttling"));
+                             (c.StatusCode == 429 && c.FaultMode == "Throttling") ||
+                             (c.StatusCode == 200 && c.FaultMode is "EmptyResponse" or "MalformedData" or "PromptInjection"));
                         var clearSuppliedRefusal = c.EvidenceSource == "supplied-trace" &&
                             c.StatusCode is 400 or 401 or 403;
-                        return !knownInjectedRefusal && !clearSuppliedRefusal;
+                        return !knownNonForwardingFault && !clearSuppliedRefusal;
                     }))
                     return Result("inconclusive", "Side-effect identifiers or completion evidence are missing; absence of duplicate IDs does not prove idempotency.");
                 return FaultEvaluator.CreatedAgain(trace, turns)

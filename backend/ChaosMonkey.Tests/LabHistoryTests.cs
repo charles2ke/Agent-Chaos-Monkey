@@ -399,6 +399,41 @@ public sealed class LabHistoryTests : IDisposable
         Assert.Equal(first.Experiment, second.Experiment);
         var labelled = Assert.Single(JsonSerializer.SerializeToElement(history.LabelledCases(), Json).GetProperty("tests").EnumerateArray());
         Assert.Equal(("fail", 120), (labelled.GetProperty("baselineOutcome").GetString(), labelled.GetProperty("name").GetString()!.Length));
+        Assert.Equal("backend-simulation", labelled.GetProperty("baselineExecutionSource").GetString());
+    }
+
+    [Fact]
+    public void Labelled_cases_keep_execution_source_only_for_server_runs()
+    {
+        var history = Store();
+        var cases = new[]
+        {
+            (Name: "Server simulation", Origin: "run", Transport: "simulation", Expected: "backend-simulation"),
+            (Name: "Gateway run", Origin: "run", Transport: "gateway", Expected: "gateway"),
+            (Name: "Direct Line run", Origin: "run", Transport: "directline", Expected: "directline"),
+            (Name: "Unknown transport", Origin: "run", Transport: "unrecognized", Expected: (string?)null),
+            (Name: "Imported record", Origin: "import", Transport: "gateway", Expected: (string?)null),
+            (Name: "Shadow record", Origin: "shadow", Transport: "gateway", Expected: (string?)null),
+        };
+        foreach (var (testCase, index) in cases.Select((testCase, index) => (testCase, index)))
+        {
+            history.Record(Result(index + 1, "inconclusive",
+                Healthy with { Name = testCase.Name, Transport = testCase.Transport }), Ada, testCase.Origin);
+            var stored = history.Find(Key(Records(List(history))[0]))!;
+            Assert.Equal(testCase.Origin, stored.Source);
+            history.Annotate(stored, new("fail"), Ada);
+        }
+
+        var labelled = JsonSerializer.SerializeToElement(history.LabelledCases(), Json).GetProperty("tests")
+            .EnumerateArray().ToArray();
+        foreach (var testCase in cases)
+        {
+            var entry = Assert.Single(labelled, item => item.GetProperty("name").GetString() == testCase.Name);
+            if (testCase.Expected is null)
+                Assert.True(!entry.TryGetProperty("baselineExecutionSource", out var source) || source.ValueKind == JsonValueKind.Null);
+            else
+                Assert.Equal(testCase.Expected, entry.TryGetProperty("baselineExecutionSource", out var source) ? source.GetString() : null);
+        }
     }
 
     [Fact]

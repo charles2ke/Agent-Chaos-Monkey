@@ -25,6 +25,7 @@ export function redact(value, ...secrets) {
   if (typeof value === 'string') {
     let safe = secrets
       .filter(Boolean)
+      .flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)])
       .sort((a, b) => b.length - a.length)
       .reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
     safe = safe.replace(/https?:\/\/[^\s"'<>]+/gi, (text) => {

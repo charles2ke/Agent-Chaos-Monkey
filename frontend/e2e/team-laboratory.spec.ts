@@ -38,7 +38,7 @@ const teamRecords = () => [
 ].map(item => item.key === hex(5) ? { ...item, review } : item)
 
 /** A server with the shared history of the contract, kept in memory. */
-async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], labelledDefinition = undecided, protectedServer = true, proxyAuthenticated = false, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false, holdAnnotation = false, holdCursorPage = false, expandedAnnotation = false } = {}) {
+async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], labelledDefinition = undecided, labelledExecutionSource = null, protectedServer = true, proxyAuthenticated = false, deleteAfterFirstPage = false, repeatCursor = false, malformedCursor = false, holdAnnotation = false, holdCursorPage = false, expandedAnnotation = false } = {}) {
   const server = { records, requests: [] as Request[], imported: [] as unknown[], historyPages: 0 }
   let annotationStarted!: () => void
   let releaseAnnotation!: () => void
@@ -74,7 +74,8 @@ async function mockServer(page: Page, { role = 'admin', records = teamRecords() 
       }
       return route.fulfill({ status: 201, json: annotation })
     }
-    if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: labelledDefinition, baselineOutcome: 'fail' }] } })
+    if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: labelledDefinition, baselineOutcome: 'fail',
+      ...(labelledExecutionSource ? { baselineExecutionSource: labelledExecutionSource } : {}) }] } })
     if (path.endsWith('/history/import')) {
       const imported = request.postDataJSON()
       server.imported.push(imported)
@@ -131,6 +132,7 @@ test('server-sized team records and labelled cases remain visible and exportable
     records: [record(7, [100], { review }, serverSizedDefinition, 'inconclusive')],
     labelledDefinition: serverSizedDefinition,
   })
+
   await openLaboratory(page)
   await useKey(page)
   await expect(team(page).getByText(/Showing 1 of 1 records/)).toBeVisible()
@@ -154,6 +156,16 @@ test('server-sized team records and labelled cases remain visible and exportable
   await expect(page.getByRole('region', { name: 'Saved regression tests' }).getByText('Labelled ticket wording')).toBeVisible()
   await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
   await expect(page.getByRole('alert')).toContainText('Invalid or oversized text')
+})
+
+test('adding a server-run labelled failure preserves its verified execution source', async ({ page }) => {
+  await mockServer(page, { protectedServer: false, labelledExecutionSource: 'gateway' })
+  await openLaboratory(page)
+  await queue(page).getByRole('button', { name: 'Add labelled cases to the local suite' }).click()
+  await expect.poll(() => page.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return state.tests?.[0]?.baselineExecutionSource
+  })).toBe('gateway')
 })
 
 async function openLaboratory(page: Page, live = true) {
@@ -339,6 +351,56 @@ test('team API redirects do not forward the access key', async ({ page }) => {
   await useKey(page)
   await expect(page.getByRole('alert')).toBeVisible()
   expect(redirected).toBe(0)
+})
+
+test('team keys are sent only to HTTPS or loopback HTTP destinations', async ({ page }) => {
+  await page.goto('/')
+  const results = await page.evaluate(async () => {
+    const { labRequest, setAccessKey } = await import('/src/api.ts')
+    const originalFetch = window.fetch
+    const sent: { url: string; key: string | null }[] = []
+    window.fetch = async (input, init) => {
+      sent.push({ url: String(input), key: new Headers(init?.headers).get('X-Api-Key') })
+      return new Response('{}', { status: 200 })
+    }
+    try {
+      setAccessKey('team-access-example')
+      const failures: string[] = []
+      for (const url of ['http://192.168.1.10/api', 'http://example.test/api', 'http://localhost.example.test/api', 'ftp://localhost/api']) {
+        try { await labRequest(url) } catch { failures.push(url) }
+      }
+      for (const url of ['/api/health', 'http://localhost/api', 'http://127.0.0.1/api', 'http://[::1]/api', 'https://example.test/api']) {
+        await labRequest(url)
+      }
+      setAccessKey('')
+      await labRequest('http://example.test/api')
+      return { failures, sent }
+    } finally {
+      setAccessKey('')
+      window.fetch = originalFetch
+    }
+  })
+  expect(results.failures).toHaveLength(4)
+  expect(results.sent.map(request => request.key)).toEqual([teamKey, teamKey, teamKey, teamKey, teamKey, null])
+})
+
+test('a team key is not sent from a non-loopback HTTP origin', async ({ page, request }) => {
+  await page.route('http://lan.test/**', async route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' })
+    const response = await request.get(`http://localhost:5173${url.pathname}${url.search}`)
+    return route.fulfill({ response })
+  })
+  await page.goto('http://lan.test/')
+  const result = await page.evaluate(async () => {
+    const { labRequest, setAccessKey } = await import('/src/api.ts')
+    let sent = false
+    window.fetch = async () => { sent = true; return new Response('{}') }
+    setAccessKey('team-access-example')
+    try { await labRequest('/api/health') } catch { return sent }
+    return true
+  })
+  expect(result).toBe(false)
 })
 
 test('team history pagination loads more than 100 records safely', async ({ page }) => {
@@ -803,6 +865,47 @@ test('backend-simulation baselines cannot be resolved by offline reruns', async 
   await goToTab(page, 'Laboratory')
   await page.getByRole('region', { name: 'Saved regression tests' }).getByRole('button', { name: 'Rerun test' }).click()
   await expect(page.getByRole('region', { name: 'Saved regression tests' })).toContainText('Baseline: fail · Inconclusive')
+})
+
+test('imported legacy baselines stay unknown until explicitly re-baselined from a current run', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  await openLaboratory(page, false)
+  const definition = { ...defaultDefinition, transport: 'simulation' as const }
+  await page.getByLabel('Import suite', { exact: true }).setInputFiles({
+    name: 'legacy-suite.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ schemaVersion: 1, tests: [{
+      id: 'legacy-failure', name: 'Legacy failing case', definition, baselineOutcome: 'fail',
+      baselineExecutionSource: 'backend-simulation',
+    }] })),
+  })
+  await expect(page.getByText('Imported 1 tests. Imports never execute automatically.')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return state.tests?.[0]?.baselineExecutionSource
+  })).toBeUndefined()
+
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Run simulations on backend').check()
+  await page.route('**/api/lab/run', async route => {
+    const { definition: requested } = route.request().postDataJSON() as { definition: ExperimentDefinition }
+    const simulated = simulateLab(requested)
+    return route.fulfill({ json: {
+      ...simulated, outcome: 'pass',
+      runs: simulated.runs.map(run => ({ ...run, outcome: 'pass', assertions: run.assertions.map(assertion => ({
+        ...assertion, outcome: 'pass',
+      })) })),
+    } })
+  })
+  const saved = page.getByRole('region', { name: 'Saved regression tests' })
+  await saved.getByRole('button', { name: 'Rerun test' }).click()
+  await expect(saved).toContainText('Baseline: fail · Execution source unknown · Inconclusive')
+  await saved.getByRole('button', { name: 'Re-baseline from this run' }).click()
+  await expect(saved).toContainText('Baseline: pass · Passing')
+  await expect.poll(() => page.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return [state.tests?.[0]?.baselineOutcome, state.tests?.[0]?.baselineExecutionSource]
+  })).toEqual(['pass', 'backend-simulation'])
 })
 
 test('nested infrastructure errors stop repeated live trials and cannot pass incomplete evidence', async ({ page }) => {

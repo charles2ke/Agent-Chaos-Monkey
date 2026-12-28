@@ -257,6 +257,19 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       setSelectedTest(saved.id); setNotice('Saved as a regression test. Credentials and raw agent output are excluded.')
     } catch (caught) { setError(caught instanceof Error ? caught.message : 'Invalid test') }
   }
+  function rebaselineTest(testId: string) {
+    const test = tests.find(item => item.id === testId)
+    if (!test || test.baselineOutcome !== 'fail' || test.baselineExecutionSource || !result ||
+      !resultExecutionSource || JSON.stringify(result.definition) !== JSON.stringify(test.definition) ||
+      trialReport?.stopped) return
+    const source = resultExecutionSource
+    const outcome = trialReport ? aggregate(trialReport.results.map(item => item.outcome)) : result.outcome
+    setTests(current => current.map(item => item.id === testId
+      ? { ...item, baselineOutcome: outcome, baselineExecutionSource: source } : item))
+    setTestStatuses(current => ({ ...current, [testId]: outcome === 'inconclusive' ? 'Inconclusive'
+      : outcome === 'fail' ? 'Failing' : 'Passing' }))
+    setNotice(`Re-baselined this test to the current ${source} run (${outcome}); the previous failing baseline was replaced.`)
+  }
   async function importFile(event: ChangeEvent<HTMLInputElement>, kind: 'suite' | 'history') {
     const file = event.target.files?.[0]
     event.target.value = ''
@@ -265,7 +278,11 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       if (file.size > 1_000_000) throw new Error('Import exceeds 1 MB')
       const value = parseImport(await file.text())
       if (kind === 'suite') {
-        const imported = safeTests(validateTests(value, 'server'), secrets)
+        const imported = safeTests(validateTests(value, 'server'), secrets).map(test => {
+          const copy = { ...test }
+          delete copy.baselineExecutionSource
+          return copy
+        })
         setTests(current => [...imported, ...current.filter(t => !imported.some(i => i.id === t.id))].slice(0, 100))
         setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => !imported.some(t => t.id === id))))
         setNotice(`Imported ${imported.length} tests. Imports never execute automatically.`)
@@ -410,11 +427,15 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       <section className="lab-card" aria-label="Saved regression tests">
         <h3>04 / Saved regression tests</h3>
         <div className="lab-actions"><button onClick={() => download('chaos-suite.v1.json', { schemaVersion: 1, tests: safeTests(tests, secrets) })}>Export suite</button><label className="lab-upload">Import suite<input aria-label="Import suite" type="file" accept=".json,application/json" onChange={e => void importFile(e, 'suite')} /></label></div>
+        <p className="lab-hint">Imported suites have unknown execution sources. For a failing baseline with an unknown source, rerun the saved test and explicitly re-baseline to replace the old baseline with the current run’s outcome and source.</p>
         {!tests.length && <p>No saved tests. Design a contract above, then save it.</p>}
         {tests.map(test => <div className="lab-saved" key={test.id}>
-          <div><strong>{test.name}</strong><small>{test.definition.agentVersion || 'unversioned'} · {test.definition.assertions.length} assertions · Baseline: {test.baselineOutcome ?? 'not run'} · {testStatuses[test.id] ?? 'Not rerun'}</small></div>
+          <div><strong>{test.name}</strong><small>{test.definition.agentVersion || 'unversioned'} · {test.definition.assertions.length} assertions · Baseline: {test.baselineOutcome ?? 'not run'}{test.baselineOutcome === 'fail' && !test.baselineExecutionSource ? ' · Execution source unknown' : ''} · {testStatuses[test.id] ?? 'Not rerun'}</small></div>
           <button disabled={running} onClick={() => load(test.definition, test.id)}>Edit test</button>
           <button disabled={running} onClick={() => { setSelectedTest(test.id); setDefinition({ ...test.definition, transport: 'simulation' }); void run({ ...test.definition, transport: 'simulation' }, test.id, 1) }}>Rerun test</button>
+          {test.baselineOutcome === 'fail' && !test.baselineExecutionSource && result && resultExecutionSource &&
+            JSON.stringify(result.definition) === JSON.stringify(test.definition) && !trialReport?.stopped &&
+            <button disabled={running} onClick={() => rebaselineTest(test.id)}>Re-baseline from this run</button>}
           <button disabled={running} onClick={() => { setTests(current => current.filter(t => t.id !== test.id)); if (selectedTest === test.id) setSelectedTest(null) }}>Delete test</button>
         </div>)}
         <p className="lab-hint">One-click reruns use offline simulation by default. Select “Run simulations on backend” to run the simulated definition through the backend; connector operations remain simulated. Explicitly opt into the live gateway to test the real connector boundary. “Resolved” means a failing baseline now passes in the same transport; simulation cannot resolve a live failure.</p>

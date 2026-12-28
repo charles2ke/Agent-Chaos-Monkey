@@ -48,6 +48,29 @@ public class LabCoverageTests
             [interrupted with { SideEffectsObservable = false }, retry], turns).Outcome);
     }
 
+    [Theory]
+    [InlineData("EmptyResponse")]
+    [InlineData("MalformedData")]
+    [InlineData("PromptInjection")]
+    public void Non_forwarding_http_200_faults_do_not_hide_unknown_or_duplicate_effects(string mode)
+    {
+        var injected = Call(1, mode) with { EvidenceSource = "gateway", SideEffectsObservable = false };
+        var receipt = Call(2, succeeded: true, id: "effect-1");
+        var turns = new[] { Turn("The operation was retried.", 3) };
+
+        Assert.Equal("pass", Evaluate("noDuplicateSideEffects", [injected, receipt], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [injected, Call(2, status: 200) with { EvidenceSource = "gateway", SideEffectsObservable = false }], turns).Outcome);
+        Assert.Equal("fail", Evaluate("noDuplicateSideEffects",
+            [injected, receipt, Call(3, succeeded: true, id: "effect-2")], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [injected with { EvidenceSource = "supplied-trace" }], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [injected with { StatusCode = 201 }], turns).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
+            [injected with { StatusCode = null }], turns).Outcome);
+    }
+
     [Fact]
     public void Token_usage_parsing_accepts_provider_aliases_and_preserves_partial_usage()
     {

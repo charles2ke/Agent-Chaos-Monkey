@@ -234,7 +234,7 @@ export function validateTests(value: unknown, limitSet: DefinitionLimitSet = 'ed
     const t = object(value, ['id', 'name', 'definition', 'baselineOutcome', 'baselineExecutionSource'])
     return { id: text(t.id, 100), name: text(t.name, limitSet === 'server' ? 200 : 120), definition: validateDefinition(t.definition, limitSet),
       ...(t.baselineOutcome === undefined ? {} : { baselineOutcome: choice(t.baselineOutcome, ['pass', 'fail', 'inconclusive']) }),
-      ...(t.baselineExecutionSource === undefined ? {} : { baselineExecutionSource: choice(t.baselineExecutionSource,
+      ...(absent(t.baselineExecutionSource) ? {} : { baselineExecutionSource: choice(t.baselineExecutionSource,
         ['offline-simulation', 'backend-simulation', 'gateway', 'directline']) }) }
   })
   if (new Set(tests.map(t => t.id)).size !== tests.length) throw new Error('Duplicate test IDs')

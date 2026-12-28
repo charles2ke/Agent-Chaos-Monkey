@@ -129,6 +129,29 @@ test('sends the server access key with every call and never returns it', async (
     },
     { CHAOS_API_KEY: 'server-secret' },
   )
+
+  const serverKey = 'server-"quoted"-value'
+  const agentKey = 'agent-\\backslash-value'
+  await withServer(
+    () => ({ status: 400, body: { errors: { note: `Echo: ${serverKey}, ${agentKey}` } } }),
+    async (client) => {
+      const outputs = [
+        await client.callTool({ name: 'get_health', arguments: {} }),
+        await client.callTool({ name: 'run_lab_suite', arguments: { tests: [{ definition }] } }),
+      ]
+      for (const output of outputs) {
+        assert.ok(output.isError)
+        const text = output.content[0].text
+        assert.match(text, /HTTP 400/)
+        assert.match(text, /\[REDACTED\]/)
+        for (const key of [serverKey, agentKey]) {
+          assert.ok(!text.includes(key))
+          assert.ok(!text.includes(JSON.stringify(key).slice(1, -1)))
+        }
+      }
+    },
+    { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
+  )
 })
 
 test('accepts agent-layer chaos modes and the injection assertion', async () => {

@@ -756,6 +756,75 @@ public class LabTests
         Assert.Contains(session.Trace, c => c.Detail.Contains("Upstream transport failed"));
     }
 
+    [Theory]
+    [InlineData("EmptyResponse", true)]
+    [InlineData("MalformedData", true)]
+    [InlineData("PromptInjection", true)]
+    [InlineData("EmptyResponse", false)]
+    [InlineData("MalformedData", false)]
+    [InlineData("PromptInjection", false)]
+    public async Task Injected_http_200_faults_do_not_forward_or_make_side_effects_unknown(string mode, bool simulation)
+    {
+        var factory = new Factory();
+        var options = new LabGatewayOptions
+        {
+            Operations = [new() { Connector = "ServiceNow", Operation = "CreateIncident", Url = "https://tools.example/create" }]
+        };
+        var (_, gateway) = Services(factory, options);
+        var definition = Definition with
+        {
+            Transport = simulation ? "simulation" : "gateway",
+            AgentEndpoint = simulation ? null : "https://agent.example/run",
+            Faults = [new(1, mode)],
+            Assertions = [new("duplicates", "noDuplicateSideEffects")]
+        };
+        var session = gateway.Open(definition, definition.Faults, [], null, default);
+        var response = await session.CallAsync(Call(session), default);
+        await gateway.CloseAsync(session);
+
+        Assert.Equal(0, factory.Requests);
+        Assert.Equal(200, response.StatusCode);
+        var call = Assert.Single(session.Trace);
+        Assert.Equal(mode, call.FaultMode);
+        Assert.Equal(simulation ? "controlled-simulation" : "gateway", call.EvidenceSource);
+        Assert.False(call.SideEffectsObservable);
+        Assert.Equal("pass", Assert.Single(EvidenceEvaluator.Evaluate(definition, session.Trace,
+            [new("message", "The operation failed.", "session")], true)).Outcome);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"status\":")]
+    [InlineData("{\"status\":\"ok\"}")]
+    public async Task Real_http_200_without_a_receipt_remains_inconclusive(string body)
+    {
+        var factory = new Factory((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body)
+        }));
+        var options = new LabGatewayOptions
+        {
+            Operations = [new() { Connector = "ServiceNow", Operation = "CreateIncident", Url = "https://tools.example/create", SideEffectIdProperty = "id" }]
+        };
+        var (_, gateway) = Services(factory, options);
+        var definition = Definition with
+        {
+            Transport = "gateway", AgentEndpoint = "https://agent.example/run",
+            Assertions = [new("duplicates", "noDuplicateSideEffects")]
+        };
+        var session = gateway.Open(definition, [], [], null, default);
+        var response = await session.CallAsync(Call(session), default);
+        await gateway.CloseAsync(session);
+
+        Assert.Equal(1, factory.Requests);
+        Assert.Equal(200, response.StatusCode);
+        var call = Assert.Single(session.Trace);
+        Assert.Null(call.FaultMode);
+        Assert.False(call.SideEffectsObservable);
+        Assert.Equal("inconclusive", Assert.Single(EvidenceEvaluator.Evaluate(definition, session.Trace,
+            [new("message", "The result is unknown.", "session")], true)).Outcome);
+    }
+
     [Fact]
     public async Task Connector_faults_are_delivered_and_unknown_modes_are_rejected()
     {

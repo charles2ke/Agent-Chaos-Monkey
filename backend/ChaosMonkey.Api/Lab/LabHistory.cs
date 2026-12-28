@@ -241,7 +241,14 @@ public sealed class LabHistory
                 id = $"labelled-{x.Record!.Key[..12]}",
                 name = Cut(x.Record.Entry.Definition.Name, 120),
                 definition = x.Record.Entry.Definition,
-                baselineOutcome = x.Review.Decision
+                baselineOutcome = x.Review.Decision,
+                baselineExecutionSource = x.Record.Source == "run" ? x.Record.Entry.Definition.Transport switch
+                {
+                    "simulation" => "backend-simulation",
+                    "gateway" => "gateway",
+                    "directline" => "directline",
+                    _ => null
+                } : null
             }).ToArray()
     };
 

@@ -145,6 +145,12 @@ export function setAccessKey(value: string) {
 }
 
 function send(path: string, init?: RequestInit): Promise<Response> {
+  if (accessKey) {
+    const destination = new URL(`${baseUrl}${path}`, window.location.href)
+    if (destination.protocol !== 'https:' &&
+      !(destination.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(destination.hostname)))
+      throw new Error('The team access key requires HTTPS or a loopback HTTP API.')
+  }
   return fetch(`${baseUrl}${path}`, {
     ...init,
     redirect: 'error',
