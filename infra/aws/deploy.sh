@@ -93,8 +93,19 @@ add_parameter EnableSharedHistory "${ENABLE_SHARED_HISTORY:-}"
 add_parameter AlbIdleTimeout "${ALB_IDLE_TIMEOUT:-}"
 add_parameter JudgeTimeoutSeconds "${JUDGE_TIMEOUT_SECONDS:-}"
 add_parameter LogRetentionDays "${LOG_RETENTION_DAYS:-}"
-add_parameter OriginDomainName "${ORIGIN_DOMAIN_NAME:-}"
-add_parameter OriginCertificateArn "${ORIGIN_CERTIFICATE_ARN:-}"
+
+origin_domain="${ORIGIN_DOMAIN_NAME:-}"
+origin_certificate="${ORIGIN_CERTIFICATE_ARN:-}"
+if [[ -n "$origin_domain" || -n "$origin_certificate" ]]; then
+  if [[ -z "$origin_domain" || -z "$origin_certificate" ]]; then
+    die "ORIGIN_DOMAIN_NAME and ORIGIN_CERTIFICATE_ARN must be set together for an HTTPS origin."
+  fi
+elif [[ "${ALLOW_INSECURE_ORIGIN:-false}" != true ]]; then
+  die "Refusing insecure HTTP CloudFront origin. Set ORIGIN_DOMAIN_NAME and ORIGIN_CERTIFICATE_ARN for HTTPS, or set ALLOW_INSECURE_ORIGIN=true only for an explicit insecure deployment."
+fi
+
+add_parameter OriginDomainName "$origin_domain"
+add_parameter OriginCertificateArn "$origin_certificate"
 
 if [[ -n "${MODEL_ID:-}" ]]; then
   step "Resolving $MODEL_ID to the exact ARNs the task role may invoke"

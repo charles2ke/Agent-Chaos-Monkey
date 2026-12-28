@@ -94,10 +94,11 @@ aws ecs update-service --cluster "$(output ClusterName)" --service "$(output Ser
 - **There is exactly one task.** Run sessions are in memory, so an agent's callback that reached a second task would be
   refused. An update stops the old task before starting the new one: expect a short
   outage, and runs in progress are lost.
-- **CloudFront reaches the load balancer over plain HTTP by default**, and those requests carry the API key. To
-  encrypt that hop, get an ACM certificate in the same Region for a host name you own, run the command below, and
-  point that name at the stack's `LoadBalancerDnsName` output with a CNAME record. The API is unavailable until the
-  record resolves.
+- **Production deployments must use HTTPS for the CloudFront-to-ALB hop** because plain HTTP sends the API key and
+  origin-verification secret in cleartext. Get an ACM certificate in the same Region for a host name you own, set both
+  origin environment variables from the start, and point that name at the stack's `LoadBalancerDnsName` output with a
+  CNAME record. The API is unavailable until the record resolves. The deployment script refuses a cleartext origin unless
+  `ALLOW_INSECURE_ORIGIN=true` is set explicitly.
 
   ```bash
   ORIGIN_DOMAIN_NAME=origin.example.com ORIGIN_CERTIFICATE_ARN=<certificate ARN> infra/aws/deploy.sh
