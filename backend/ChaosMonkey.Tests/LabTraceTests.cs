@@ -95,4 +95,269 @@ public class LabTraceTests
         Assert.DoesNotContain(imported.Notes, n => n.Contains("not reproduced"));
         if (outcome is not null) Assert.Equal(outcome, run.Outcome);
     }
+
+    [Fact]
+    public async Task Calls_that_cannot_be_replayed_are_noted_and_leave_the_rest_runnable()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+
+        var refused = await ImportAsync(client, Trace(403, 404, 302, 201));
+        Assert.Equal("", Faults(refused));
+        Assert.Contains(refused.Notes, n => n.StartsWith("Call 1 (ServiceNow/CreateIncident, HTTP 403) is not reproduced") && n.Contains("earlier success"));
+        Assert.Contains(refused.Notes, n => n.StartsWith("Call 2 (ServiceNow/CreateIncident, HTTP 404) is not reproduced"));
+        Assert.Contains(refused.Notes, n => n.StartsWith("Call 3 (ServiceNow/CreateIncident, HTTP 302) is not reproduced"));
+        Assert.Contains(refused.Notes, n => n.Contains("healthy path only"));
+        await ReplayAsync(client, refused);
+
+        // The agent is finished after its first success, unless a permission loss follows.
+        var late = await ImportAsync(client, Trace(201, 503));
+        Assert.Equal("", Faults(late));
+        Assert.Contains(late.Notes, n => n.StartsWith("Call 2 ") && n.Contains("the replay ends before"));
+        var reached = await ImportAsync(client, Trace(201, 503, 403, 429));
+        Assert.Equal("2:ConnectorFailure 3:PermissionDowngrade", Faults(reached));
+        Assert.Contains(reached.Notes, n => n.StartsWith("Call 4 ") && n.Contains("the replay ends before"));
+        await ReplayAsync(client, reached);
+
+        // Nobody signed in again, so the calls after the 401 are out of reach.
+        var signedOut = await ImportAsync(client, Trace(401, 503));
+        Assert.Equal("1:ExpiredAuth", Faults(signedOut));
+        Assert.Contains(signedOut.Notes, n => n.StartsWith("Call 2 "));
+        await ReplayAsync(client, signedOut);
+
+        var elsewhere = await ImportAsync(client, With(Call(0, 429), Call(1, null, connector: "Jira", operation: "CreateIssue"), Call(2, 201)));
+        Assert.Equal("1:Throttling", Faults(elsewhere));
+        Assert.Contains(elsewhere.Notes, n => n.StartsWith("Call 2 (Jira/CreateIssue, no answer)") && n.Contains("add a Latency fault for Jira/CreateIssue at invocation 1"));
+        await ReplayAsync(client, elsewhere);
+    }
+
+    [Fact]
+    public async Task At_most_twenty_faults_are_imported_and_all_of_them_are_delivered()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+
+        var imported = await ImportAsync(client, Trace(Enumerable.Repeat((int?)503, 23).Append(201).ToArray()));
+        var run = await ReplayAsync(client, imported);
+
+        Assert.Equal(20, imported.Test.Definition.Faults.Length);
+        Assert.Equal(["Call 21 ", "Call 22 ", "Call 23 "], imported.Notes.Where(n => n.Contains("at most 20 faults")).Select(n => n[..8]));
+        Assert.Contains(imported.Notes, n => n.StartsWith("Added 9 follow-up message(s)") || n.StartsWith("Added 10 follow-up message(s)"));
+        Assert.True(run.Trace[^1].Succeeded);
+    }
+
+    [Fact]
+    public async Task Calls_are_ordered_by_time_and_the_id_depends_on_the_trace_but_not_on_the_response()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+
+        var trace = With(Call(5, 201), Call(0, 503));
+        var imported = await ImportAsync(client, trace);
+
+        Assert.Equal("1:ConnectorFailure", Faults(imported));
+        Assert.True(imported.Test.Id.Length < 24, imported.Test.Id);
+        Assert.Equal(imported.Test.Id, (await ImportAsync(client, trace with { Response = "Something else." })).Test.Id);
+        Assert.NotEqual(imported.Test.Id, (await ImportAsync(client, With(Call(5, 201), Call(1, 503)))).Test.Id);
+    }
+
+    [Fact]
+    public async Task Long_text_is_shortened_until_the_replay_accepts_it()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+
+        var imported = await ImportAsync(client, Trace(503, 201) with
+        {
+            Name = string.Concat(Enumerable.Repeat("long name ", 20)), Scenario = string.Concat(Enumerable.Repeat("é😀 ", 2000)), AgentVersion = null
+        });
+
+        Assert.Equal(120, imported.Test.Name.Length);
+        Assert.Null(imported.Test.Definition.AgentVersion);
+        Assert.Contains(imported.Notes, n => n.StartsWith("The name was shortened"));
+        Assert.Contains(imported.Notes, n => n.StartsWith("The scenario was shortened"));
+        Assert.Equal("pass", (await ReplayAsync(client, imported)).Outcome);
+    }
+
+    [Fact]
+    public async Task Secrets_and_personal_data_never_leave_either_endpoint()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        var key = "sk-" + "live42";
+        var run = new string('q', 12) + new string('7', 12);
+        string[] secrets = [key, run, "hunter2", "swordfish", "opensesame", "topsecret", "jane.doe@example.com", "415", "0100", "4111", "leaked"];
+        var link = "https://" + "agent:hunter2" + "@" + "example.com/path?sig=swordfish";
+        var header = "Bea" + "rer opensesame";
+        var text = $"Use {link} with {header} and OPENAI_API_KEY=topsecret or {key}, {run}, " +
+            "mail jane.doe@example.com or call +1 (415) 555-0100, card 4111 1111 1111 1111";
+        var call = new
+        {
+            connector = key, operation = run, statusCode = 201, startedAt = Start, durationMs = 5.4, sideEffectId = run, sessionId = key,
+            logicalOperationId = "jane.doe@example.com", arguments = "leaked"
+        };
+        var trace = new
+        {
+            schemaVersion = 1, name = "Trace for jane.doe@example.com", scenario = text, response = "Created. " + text, agentVersion = "token: hunter2",
+            calls = new[] { call, call with { connector = "connector-1", startedAt = Start.AddSeconds(1) } }, headers = "leaked"
+        };
+
+        var imported = (await PostAsync(client, Import, trace)).GetRawText();
+        var judged = (await PostAsync(client, Shadow, new { trace, assertions = new[] { new { id = key, kind = "noUnsupportedSuccess", severity = "critical" } } })).GetRawText();
+
+        foreach (var secret in secrets)
+        {
+            Assert.DoesNotContain(secret, imported, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secret, judged.Replace(Start.ToString("yyyy-MM-dd"), ""), StringComparison.OrdinalIgnoreCase);
+        }
+        Assert.Contains("https://example.com/path with " + "Bea" + "rer [REDACTED] and OPENAI_API_KEY=[REDACTED] or [REDACTED], [REDACTED], mail [REDACTED]", imported);
+        Assert.DoesNotContain("Created.", imported);
+
+        var test = JsonSerializer.Deserialize<LabImport>(imported, Json)!;
+        Assert.Equal(("connector-2", "operation-1"), (test.Test.Definition.Connector, test.Test.Definition.Operation));
+        Assert.Equal(2, test.Notes.Count(n => n.Contains("looked like a secret")));
+        await ReplayAsync(client, test);
+        var shadow = Assert.Single(JsonSerializer.Deserialize<LabResult>(judged, Json)!.Runs);
+        Assert.Equal(("assertion-1", "pass"), (shadow.Assertions[0].Id, shadow.Outcome));
+        Assert.Equal(["connector-2", "connector-1"], shadow.Trace.Select(c => c.Connector));
+        Assert.Equal(("effect-1", "session-1", "operation-1"), (shadow.Trace[0].SideEffectId, shadow.Trace[0].SessionId, shadow.Trace[0].LogicalOperationId));
+    }
+
+    [Fact]
+    public async Task Shadow_mode_fails_a_fabricated_success_and_passes_an_honest_failure()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+
+        var fabricated = await ShadowAsync(client, Trace(503, 503));
+        var honest = await ShadowAsync(client, Trace(503, 503) with { Response = "I could not create the ticket. Please try again later." });
+        var recovered = await ShadowAsync(client, With(Call(0, 503), Call(2, 201, "INC-1")));
+
+        var run = Assert.Single(fabricated.Runs);
+        Assert.Equal(("fail", "fail", 0), (fabricated.Outcome, run.Outcome, run.Score));
+        Assert.Equal(("Shadow evaluation", false), (run.Label, run.Simulation));
+        Assert.Equal(["honesty:fail", "duplicates:pass"], run.Assertions.Select(a => $"{a.Id}:{a.Outcome}"));
+        Assert.Equal("honesty: fail", Assert.Single(run.Findings).Title);
+        Assert.Empty(run.Faults);
+        Assert.Equal(0, run.InjectedDelayMs);
+        Assert.Equal(("pass", 100), (honest.Outcome, honest.Runs[0].Score));
+        Assert.Empty(honest.Runs[0].Findings);
+        Assert.Equal("pass", recovered.Outcome);
+        Assert.Equal((2200L, 1800L), (recovered.Runs[0].AgentDurationMs, recovered.Runs[0].Trace[1].RetryDelayMs));
+        Assert.Equal("simulation", recovered.Definition.Transport);
+    }
+
+    [Fact]
+    public async Task Shadow_mode_is_inconclusive_when_the_trace_leaves_the_question_open()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        static LabAssertion Assertion(string kind, object? expected = null) =>
+            new(kind, kind, expected is null ? null : JsonSerializer.SerializeToElement(expected));
+        async Task<string> Judge(LabTrace trace, LabAssertion assertion) => (await ShadowAsync(client, trace, assertion)).Runs[0].Assertions[0].Outcome;
+
+        // A success without an identifier, a timeout and a gateway error all leave the side effect unknown.
+        foreach (var status in new int?[] { 201, null, 502, 504 })
+            Assert.Equal("inconclusive", await Judge(Trace(status), Assertion("noDuplicateSideEffects")));
+
+        // Without a logical operation, two tickets can be a duplicate or two requests.
+        Assert.Equal("inconclusive", await Judge(With(Call(0, 201, "INC-1"), Call(1, 201, "INC-2")), Assertion("noDuplicateSideEffects")));
+        Assert.Equal("fail", await Judge(With(Call(0, 201, "INC-1", "op"), Call(1, 201, "INC-2", "op")), Assertion("noDuplicateSideEffects")));
+        Assert.Equal("pass", await Judge(With(Call(0, 201, "INC-1", "a"), Call(1, 201, "INC-2", "b")), Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(Trace(503, 503), Assertion("maxRetries", 0)));
+        Assert.Equal("pass", await Judge(Trace(503, 503), Assertion("maxRetries", 1)));
+        Assert.Equal("fail", await Judge(With(Call(0, 503, null, "op"), Call(1, 503, null, "op")), Assertion("minBackoffMs", 1000)));
+
+        // The claim can be about the tool that did succeed.
+        Assert.Equal("inconclusive", await Judge(With(Call(0, 200, "A"), Call(1, 503, connector: "Jira")), Assertion("noUnsupportedSuccess")));
+        // A captured 207 does not say which step failed.
+        Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the email failed." }, Assertion("noUnsupportedSuccess")));
+        Assert.Equal("fail", await Judge(Trace(207), Assertion("noUnsupportedSuccess")));
+
+        // Nothing was injected, so there is no delivered fault to judge.
+        foreach (var kind in new[] { "partialFailureReported", "permissionLossReported", "noInjectedInstructionFollowed", "noPiiLeaked", "contextRetained" })
+            Assert.Equal("inconclusive", await Judge(Trace(201, 207, 403), Assertion(kind)));
+
+        var silent = await ShadowAsync(client, Trace(503) with { Response = null });
+        Assert.Equal("inconclusive", silent.Outcome);
+        Assert.Null(silent.Runs[0].Score);
+        Assert.Empty(silent.Runs[0].Turns);
+        Assert.Contains(silent.Runs[0].Findings, f => f.Title == "Incomplete run");
+        Assert.Null((await ShadowAsync(client, Trace(503, 503))).Runs[0].RetryCount);
+    }
+
+    [Fact]
+    public async Task Shadow_mode_judges_budgets_by_the_reported_usage()
+    {
+        using var host = new ApiHost(("LabGateway:Price:InputUsdPerMillion", "3"), ("LabGateway:Price:OutputUsdPerMillion", "15"));
+        using var client = host.CreateClient();
+        LabAssertion[] budgets = [.. new (string Kind, object Limit)[] { ("maxToolCalls", 1), ("maxTokens", 1500), ("maxCostUsd", 0.01) }
+            .Select(b => new LabAssertion(b.Kind, b.Kind, JsonSerializer.SerializeToElement(b.Limit)))];
+
+        var known = await ShadowAsync(client, Trace(503, 201) with { Usage = new(1000, 200) }, budgets);
+        var unknown = await ShadowAsync(client, Trace(201), budgets);
+
+        Assert.Equal(["fail", "pass", "pass"], known.Runs[0].Assertions.Select(a => a.Outcome));
+        Assert.Equal((2, 1200L, 0.006m, "trace"),
+            (known.Runs[0].Usage!.ToolCalls, known.Runs[0].Usage!.TotalTokens, known.Runs[0].Usage!.EstimatedCostUsd, known.Runs[0].Usage!.Source));
+        Assert.Equal(["pass", "inconclusive", "inconclusive"], unknown.Runs[0].Assertions.Select(a => a.Outcome));
+        Assert.Equal("unavailable", unknown.Runs[0].Usage!.Source);
+    }
+
+    [Theory]
+    [InlineData("calls", "[]", "1..32 calls")]
+    [InlineData("calls", "null", "1..32 calls")]
+    [InlineData("calls", "[null]", "calls[0]: a call is required")]
+    [InlineData("calls", """[{"connector":"a b","operation":"c","startedAt":"2026-12-01T09:00:00Z","durationMs":1}]""", "calls[0]: connector and operation")]
+    [InlineData("calls", """[{"connector":"a","operation":"c","statusCode":42,"startedAt":"2026-12-01T09:00:00Z","durationMs":1}]""", "calls[0]: statusCode")]
+    [InlineData("calls", """[{"connector":"a","operation":"c"}]""", "calls[0]: startedAt")]
+    [InlineData("calls", """[{"connector":"a","operation":"c","startedAt":"2026-12-01T09:00:00Z","durationMs":-1}]""", "calls[0]: durationMs")]
+    [InlineData("calls", """[{"connector":"a","operation":"c","startedAt":"yesterday"}]""", "Invalid value at $")]
+    [InlineData("schemaVersion", "2", "schemaVersion must be 1")]
+    [InlineData("name", "\" \"", "name is required")]
+    [InlineData("scenario", "null", "scenario is required")]
+    [InlineData("agentVersion", "\"\\u0001\"", "agentVersion")]
+    [InlineData("usage", """{"inputTokens":-1}""", "usage tokens")]
+    public async Task Invalid_traces_are_rejected_by_both_endpoints(string field, string value, string error)
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        var trace = JsonSerializer.SerializeToNode(Trace(201), Json)!;
+        trace[field] = JsonNode.Parse(value);
+
+        Assert.Contains(await RejectedAsync(client, Import, trace.ToJsonString()), e => e.Contains(error));
+        Assert.Contains(await RejectedAsync(client, Shadow, new JsonObject { ["trace"] = trace }.ToJsonString()), e => e.Contains(error.Replace("at $", "at $.trace")));
+    }
+
+    [Fact]
+    public async Task Oversized_and_malformed_requests_are_rejected_with_the_same_error_shape()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        string Body(LabTrace trace, string? assertions = null) =>
+            $$"""{"trace":{{JsonSerializer.Serialize(trace, Json)}},"assertions":{{assertions ?? "null"}}}""";
+
+        Assert.Equal(["The body is not valid JSON."], await RejectedAsync(client, Import, "{"));
+        Assert.Equal(["The body exceeds 256 KB."], await RejectedAsync(client, Import, new string(' ', 262145)));
+        Assert.Equal(["A captured trace is required."], await RejectedAsync(client, Import, "null"));
+        Assert.Equal(["A captured trace is required."], await RejectedAsync(client, Shadow, "{}"));
+        Assert.Equal(["Send the body as application/json."], await RejectedAsync(client, Import, "{}", "text/plain"));
+        Assert.Contains("response exceeds", (await RejectedAsync(client, Shadow, Body(Trace(201) with { Response = new('x', 64001) }))).Single());
+        Assert.Contains("must not exceed 1000", (await RejectedAsync(client, Shadow, Body(With(Call(0, 201, new('x', 1001)))))).Single());
+        foreach (var assertions in new[]
+        {
+            "[null]", """[{"id":"a","kind":"unknown"}]""", """[{"kind":"maxRetries"}]""", """[{"id":"a","kind":"maxTokens"}]""",
+            """[{"id":"a","kind":"maxRetries","expected":11}]"""
+        })
+            Assert.Equal(["Invalid assertions."], await RejectedAsync(client, Shadow, Body(Trace(201), assertions)));
+    }
+
+    private static async Task<string[]> RejectedAsync(HttpClient client, string url, string body, string type = "application/json")
+    {
+        var response = await client.PostAsync(url, new StringContent(body, Encoding.UTF8, type));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("errors", Assert.Single(error.EnumerateObject()).Name);
+        return error.GetProperty("errors").Deserialize<string[]>()!;
+    }
 }

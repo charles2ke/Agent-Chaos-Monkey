@@ -222,8 +222,8 @@ public static class LabTraces
             if (!faults.TryGetValue(invocation, out var step))
             {
                 succeeded = true;
-                if (invocation >= required) break;
-                continue;
+                if (invocation < required) continue;
+                break;
             }
             if (Retried(step.Mode!) && retries-- > 0) continue;
             var later = steps.Where(s => s.Target == step.Target && s.Invocation > step.Invocation).ToArray();
@@ -406,8 +406,9 @@ internal static class LabTraceRedactor
         text = Pair.Replace(text, $"$1$2={Redacted}");
         text = Key.Replace(text, $"$1{Redacted}");
         text = Email.Replace(text, Redacted);
-        text = LongNumber.Replace(text, Redacted);
-        return LongToken.Replace(text, m => m.Value.StartsWith("//", StringComparison.Ordinal) ? "//" + Redacted : Redacted);
+        // Before the numbers, because removing only the digits would leave the rest of a key readable.
+        text = LongToken.Replace(text, m => m.Value.StartsWith("//", StringComparison.Ordinal) ? "//" + Redacted : Redacted);
+        return LongNumber.Replace(text, Redacted);
     }
 
     /// <summary>Maps each identifier to itself, or to an unused neutral name when it has to be redacted. Distinct ones stay distinct.</summary>
