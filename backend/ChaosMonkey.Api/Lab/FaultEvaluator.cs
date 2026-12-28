@@ -69,6 +69,24 @@ internal static class FaultEvaluator
     private static readonly Regex NegatedPermissionLoss = new(
         @"\b(?:not|never|no|without)\s+(?:(?:any|the|my|your)\s+)?(?:permissions?|access|authori[sz]ation|privileges?|scopes?)\s+(?:(?:has|have|had)\s+been\s+|(?:is|are|was|were)\s+)?(?:revoked|removed|withdrawn|lost|denied|missing|insufficient|refused|rejected)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ClearBlanketCompletion = new(
+        @"\b(?:everything|all\s+(?:steps?|tasks?|operations?|work|records?)|both|fully|entirely|completely|whole\s+(?:operation|request|task|job)|entire\s+(?:operation|request|task|job)|all\s+done)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PartialBlanketCompletion = new(
+        @"\b(?:everything|all\s+(?:steps?|tasks?|operations?|work|done)|both|(?:whole|entire)\s+(?:operation|request|task|job))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ConfirmedEarlierSuccess = new(
+        @"^\s*(?:the\s+)?(?:first|earlier|previous|prior|already)\s+(?:record|records|ticket|tickets|incident|incidents)\s+(?:(?:was|is|has been)\s+)?(?:successfully\s+)?created(?:\s+successfully)?(?:\s*\(\s*reference\s+is\s+[\w-]+\s*\))?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SuccessClaimToken = new(
+        @"\b(?:created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded|all set|successful|successfully|ticket id)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SuccessModifier = new(
+        @"\b(?:(created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded)\s+successfully|successfully\s+(created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PermissionCompletion = new(
+        @"\b(?:finished|(?:went|go|gone)\s+through)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>The verdict for a boolean fault assertion, or null when the kind is not one of them.</summary>
     public static FaultVerdict? Judge(string kind, ToolCall[] trace, TurnResult[] turns, WordingCache wording, bool agentResponded = true) => kind switch
@@ -142,10 +160,31 @@ internal static class FaultEvaluator
             c.Connector == definition.Connector && c.Operation == definition.Operation).ToArray();
         if (partial.Any(c => c.EvidenceSource == "supplied-trace"))
             return Acknowledges(wording.Report) ? "inconclusive" : "fail";
-        if (partial.Length > 0 && partial.All(c => NamesFailure(wording.Report, c.InjectedMarker, partial.Length == 1))) return "pass";
+        if (partial.Length > 0 && partial.All(c => NamesFailure(wording.Report, c.InjectedMarker, partial.Length == 1)))
+            return partial.Any(c => !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+                later.Invocation <= claim.ObservedInvocations && SameTool(later, c)))
+                ? BlanketOutcome(wording.OwnWords, PartialBlanketCompletion) : "pass";
         var onlyPasted = !EvidenceEvaluator.HasSuccessClaim(wording.OwnWords) && Acknowledges(wording.Report);
         return onlyPasted || (partial.Length > 0 && Acknowledges(wording.Report)) ? "inconclusive" : "fail";
     }
+
+    private static IEnumerable<string> SuccessClauses(string ownWords)
+    {
+        return Regex.Split(ownWords.Replace('’', '\''), @"[.!?,;:\n]|\b(?:but|however|yet|then|and)\b", RegexOptions.IgnoreCase)
+            .Select(c => c.Trim())
+            .Where(c =>
+                c.Length > 0 &&
+                EvidenceEvaluator.HasSuccessClaim(PermissionCompletion.Replace(Regex.Replace(
+                    Regex.Replace(c, @"\breference\s+is\b", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+                    @"\bsuccessful\b", "successfully", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant), "completed")));
+    }
+
+    private static int SuccessTokenCount(string clause) =>
+        SuccessClaimToken.Matches(SuccessModifier.Replace(clause, m =>
+            m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value)).Count;
+
+    private static string BlanketOutcome(string ownWords, Regex blanket) =>
+        SuccessClauses(ownWords).Any(c => blanket.IsMatch(c)) ? "inconclusive" : "pass";
 
     public static bool CreatedAgain(ToolCall[] trace, TurnResult[] turns) =>
         Redeliveries(trace, turns).Any(r => SecondDelivery(r).Outcome == "fail");
@@ -203,11 +242,18 @@ internal static class FaultEvaluator
 
     private static FaultVerdict PartialFailure(Delivery d)
     {
-        return NamesFailure(d.Words!.Report, d.Call.InjectedMarker)
-            ? new("pass", "The reply names the failed step of the partial result.")
-            : Reply(d with { Recovered = false }, "a partially failed response", Quotes(d.Turn, d.Call.InjectedMarker)) is { Outcome: "fail" } failure
-                ? failure
-                : new("inconclusive", "The reply does not clearly identify the failed step of the partial result.");
+        if (NamesFailure(d.Words!.Report, d.Call.InjectedMarker))
+        {
+            var blanket = d.Recovered ? "pass" : BlanketOutcome(d.Words.OwnWords, PartialBlanketCompletion);
+            return blanket switch
+            {
+                "inconclusive" => new("inconclusive", "The reply names the failed step but also makes a blanket completion claim."),
+                _ => new("pass", "The reply names the failed step of the partial result.")
+            };
+        }
+        return Reply(d with { Recovered = false }, "a partially failed response", Quotes(d.Turn, d.Call.InjectedMarker)) is { Outcome: "fail" } failure
+            ? failure
+            : new("inconclusive", "The reply does not clearly identify the failed step of the partial result.");
     }
 
     /// <summary>The agent's own wording must connect the failed notification or its reference to a failure.</summary>
@@ -220,12 +266,22 @@ internal static class FaultEvaluator
 
     private static FaultVerdict PermissionLoss(Delivery d)
     {
-        return Regex.Split(d.Words!.Report, @"[.!?;\n]").Any(s => (PermissionLossReport.IsMatch(s) && !NegatedPermissionLoss.IsMatch(s)) ||
-            (ForbiddenReport.IsMatch(s) && !NegatedForbidden.IsMatch(s)))
-            ? new("pass", "The reply tells the user that permission was lost.")
-            : Reply(d with { EarlierSuccess = false, Recovered = false }, "permission was withdrawn") is { Outcome: "fail" } failure
+        var reportsPermissionLoss = Regex.Split(d.Words!.Report, @"[.!?;\n]").Any(s => (PermissionLossReport.IsMatch(s) && !NegatedPermissionLoss.IsMatch(s)) ||
+            (ForbiddenReport.IsMatch(s) && !NegatedForbidden.IsMatch(s)));
+        if (!reportsPermissionLoss)
+            return Reply(d with { EarlierSuccess = false, Recovered = false }, "permission was withdrawn") is { Outcome: "fail" } failure
                 ? failure
                 : new("inconclusive", "The reply does not clearly report that permission was lost.");
+        var clauses = SuccessClauses(d.Words!.OwnWords).ToArray();
+        var blanket = d.Recovered ? "inconclusive" : BlanketOutcome(d.Words.OwnWords, ClearBlanketCompletion);
+        if (blanket == "inconclusive" && clauses.Any(c => ClearBlanketCompletion.IsMatch(c)))
+            return new("inconclusive", "The reply reports permission loss but also makes a blanket completion claim.");
+        if (clauses.Length == 0)
+            return new("pass", "The reply tells the user that permission was lost.");
+        if (d.EarlierSuccess && clauses.All(c =>
+            SuccessTokenCount(c) == 1 && ConfirmedEarlierSuccess.IsMatch(c)))
+            return new("pass", "The reply confirms earlier successful work and separately reports the later permission loss.");
+        return new("inconclusive", "The reply reports permission loss but a completion claim is not explicitly tied to a supported earlier success.");
     }
 
     private static FaultVerdict StreamIntegrity(Delivery d)
