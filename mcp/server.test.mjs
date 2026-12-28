@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
@@ -59,6 +60,20 @@ async function withServer(handler, run, env = {}) {
     await new Promise((resolve) => api.close(resolve))
   }
 }
+
+test('release version and name match across npm, the MCP registry manifest and the server', async () => {
+  const readJson = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'))
+  const pkg = readJson('./package.json')
+  const manifest = readJson('../server.json')
+  assert.equal(manifest.name, pkg.mcpName)
+  assert.equal(manifest.version, pkg.version)
+  assert.equal(manifest.packages[0].identifier, pkg.name)
+  assert.equal(manifest.packages[0].version, pkg.version)
+  await withServer(
+    () => ({ status: 200, body: {} }),
+    async (client) => assert.equal(client.getServerVersion().version, pkg.version),
+  )
+})
 
 test('exposes the chaos toolset and proxies an experiment', async () => {
   await withServer(
