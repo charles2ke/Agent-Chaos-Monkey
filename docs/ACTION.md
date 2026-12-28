@@ -56,6 +56,9 @@ jobs:
 | `timeout-ms` | no | `60000` | Per-experiment timeout in ms (1..600000). |
 | `allow-inconclusive` | no | `false` | When `"true"`, inconclusive suites do not fail the gate. |
 | `baseline` | no | *(empty)* | Path to a committed baseline `chaos-results.json` for score deltas. |
+| `trials` | no | `1` | Run every test this many times (1..100) and gate on pass rates. See [Pass rates](#pass-rates). |
+| `min-pass-rate` | no | *(empty)* | With `trials`: lowest pass rate (0..1) allowed for a critical assertion. |
+| `max-rate-drop` | no | *(empty)* | With `trials` and `baseline`: largest drop (0..1) allowed below the baseline's pass rates. |
 | `comment-on-pr` | no | `true` | Post/update a sticky PR comment on `pull_request` events with a writable token. |
 | `fail-on-gate` | no | `true` | When `"true"`, the action exits with the suite exit code. |
 | `node-version` | no | `22` | Node.js major version to install. |
@@ -75,7 +78,36 @@ jobs:
 | `0` | All experiments passed the gate. |
 | `1` | At least one critical assertion failed. |
 | `2` | Infrastructure error (API unreachable, invalid suite, unwritable output). |
-| `3` | Inconclusive without `allow-inconclusive: 'true'`. |
+| `3` | Inconclusive without `allow-inconclusive: 'true'`. This includes a critical assertion whose evidence was never delivered. |
+
+## Pass rates
+
+An agent can pass once by luck. With `trials: '10'` every test runs ten times, and the gate
+judges how often each assertion passed instead of one sample:
+
+```yaml
+      - uses: charles2ke/agent-chaos-monkey@v1
+        with:
+          suite: examples/agent-regression-suite.json
+          trials: '10'
+          baseline: baselines/trials.json
+          max-rate-drop: '0.1'
+```
+
+- By default every trial has to pass. `min-pass-rate: '0.9'` accepts nine out of ten.
+- `max-rate-drop: '0.1'` fails the gate when a critical assertion passes more than 10
+  percentage points less often than in `baseline`. The baseline has to be a report that was
+  itself created with `--trials`; a single-run report is refused with exit code 2. Tests that
+  the baseline does not cover still have to pass every trial, unless `min-pass-rate` is set.
+- At least two passing samples are always required, whatever the thresholds.
+- An inconclusive sample does not count as a pass. When only missing evidence keeps a rate
+  below the gate, the test is `inconclusive` (exit code 3) rather than failed.
+- The report lists samples, pass rate and a 95% Wilson interval per assertion. The interval is
+  wide for few samples: 5 out of 5 only shows a rate above 57%.
+
+Each trial is a separate request, so a suite takes `trials` times as long and an agent on a paid
+model costs `trials` times as much. The JSON report keeps one full result per test: the first
+trial with the worst outcome.
 
 ## Reusable workflow
 

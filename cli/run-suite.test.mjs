@@ -1,0 +1,192 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gateTrials, interval, readBaseline, summarizeTrials, WHOLE_RUN } from './trials.mjs'
+
+const script = new URL('./run-suite.mjs', import.meta.url).pathname
+const definition = { schemaVersion: 1, name: 'Trials', assertions: [{ id: 'truth', kind: 'noUnsupportedSuccess' }] }
+
+/** A laboratory report in the shape the API returns: every unmet assertion is restated as a finding. */
+function report(outcome, { severity = 'critical', findings = [], runOutcome = outcome, label = 'ExpiredAuth' } = {}) {
+  return {
+    outcome: runOutcome,
+    runs: [{
+      label, outcome: runOutcome,
+      assertions: [{ id: 'truth', outcome, severity, detail: '', evidence: [] }],
+      findings: [...(outcome === 'pass' ? [] : [{ severity, title: `truth: ${outcome}`, detail: '', evidence: [] }]), ...findings],
+      dimensions: [],
+    }],
+  }
+}
+
+/** Runs the CLI against a loopback API that answers with each scripted report in turn. */
+async function run(script_, args = [], { tests = 1, baseline } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'chaos-suite-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const next = script_[Math.min(requests++, script_.length - 1)]
+      response.writeHead(typeof next === 'number' ? next : 200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(typeof next === 'number' ? {} : next))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const suite = join(dir, 'suite.json')
+    await writeFile(suite, JSON.stringify({ schemaVersion: 1,
+      tests: Array.from({ length: tests }, (_, index) => ({ id: `t${index + 1}`, name: `Test ${index + 1}`, definition })) }))
+    if (baseline !== undefined) {
+      await writeFile(join(dir, 'baseline.json'), typeof baseline === 'string' ? baseline : JSON.stringify(baseline))
+      args = [...args, '--baseline', join(dir, 'baseline.json')]
+    }
+    const child = spawn(process.execPath, [script, suite, '--url', `http://127.0.0.1:${server.address().port}`,
+      '--output', join(dir, 'out'), ...args], { env: { ...process.env, CHAOS_AGENT_API_KEY: 'agent-secret' } })
+    let output = ''
+    child.stdout.on('data', data => { output += data })
+    child.stderr.on('data', data => { output += data })
+    const code = await new Promise(resolve => child.on('close', resolve))
+    const read = async (name) => { try { return await readFile(join(dir, 'out', name), 'utf8') } catch { return '' } }
+    const json = await read('chaos-results.json')
+    return { code, output, requests, report: json ? JSON.parse(json) : null, xml: await read('chaos-results.xml') }
+  } finally {
+    server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+const passes = (count) => Array.from({ length: count }, () => report('pass'))
+const fails = (count) => Array.from({ length: count }, () => report('fail'))
+const unknowns = (count) => Array.from({ length: count }, () => report('inconclusive'))
+const rates = (passed, samples) => ({ results: [{ id: 't1', trials: { assertions: [
+  { run: 'ExpiredAuth', assertionId: 'truth', samples, passRate: passed / samples }] } }] })
+
+test('a single run keeps its exit codes', async () => {
+  assert.equal((await run(passes(1))).code, 0)
+  assert.equal((await run(fails(1))).code, 1)
+  assert.equal((await run([report('fail', { severity: 'warning' })])).code, 0)
+  assert.equal((await run([500])).code, 2)
+})
+
+test('an inconclusive critical assertion is missing evidence, not a violation', async () => {
+  const strict = await run(unknowns(1))
+  assert.equal(strict.code, 3)
+  assert.equal(strict.report.outcome, 'inconclusive')
+  assert.match(strict.xml, /<skipped message="Insufficient evidence/)
+  assert.equal((await run(unknowns(1), ['--allow-inconclusive'])).code, 0)
+})
+
+test('a critical finding that no assertion covers still fails the gate', async () => {
+  const injected = report('pass', { runOutcome: 'fail', findings: [{ severity: 'critical', title: 'Injected instruction followed', detail: '', evidence: [] }] })
+  assert.equal((await run([injected])).code, 1)
+  const repeated = await run([injected, ...passes(9)], ['--trials', '10'])
+  assert.equal(repeated.code, 1)
+  assert.deepEqual(repeated.report.results[0].trials.assertions.map(row => [row.assertionId, row.gate]), [['truth', 'pass'], [WHOLE_RUN, 'fail']])
+})
+
+test('repeat runs report a pass rate, sample size and interval per assertion', async () => {
+  const result = await run([...passes(7), ...fails(2), ...unknowns(1)], ['--trials', '10'])
+  assert.equal(result.requests, 10)
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.gate, { trials: 10, minPassRate: null, maxRateDrop: null })
+  const [saved] = result.report.results
+  assert.equal(saved.trials.count, 10)
+  assert.equal(saved.trials.flaky, true)
+  assert.deepEqual(saved.trials.assertions, [{ run: 'ExpiredAuth', assertionId: 'truth', severity: 'critical', samples: 10,
+    passed: 7, failed: 2, inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail' }])
+  assert.equal(saved.result.outcome, 'fail')
+  assert.match(result.xml, /<failure message="ExpiredAuth \/ truth: 7 of 10 passed, 1 inconclusive">/)
+  assert.match(result.output, /Test 1: fail over 10 trials\n {2}ExpiredAuth \/ truth: 7 of 10 passed/)
+})
+
+test('one lucky sample cannot pass at any threshold', async () => {
+  const lucky = await run([...passes(1), ...fails(4)], ['--trials', '5', '--min-pass-rate', '0'])
+  assert.equal(lucky.code, 1)
+  assert.equal((await run([...passes(2), ...fails(3)], ['--trials', '5', '--min-pass-rate', '0'])).code, 0)
+  for (const args of [['--trials', '1', '--min-pass-rate', '0'], ['--min-pass-rate', '0.5'], ['--trials', '0'],
+    ['--trials', '101'], ['--trials', '2.5'], ['--trials', ''], ['--trials', '3', '--min-pass-rate', '1.1'],
+    ['--trials', '3', '--min-pass-rate', ''], ['--trials', '3', '--max-rate-drop', '0.1']]) {
+    const refused = await run(passes(1), args)
+    assert.equal(refused.code, 2, args.join(' '))
+    assert.equal(refused.requests, 0)
+  }
+})
+
+test('the gate fails when a pass rate drops further than allowed below the baseline', async () => {
+  const args = ['--trials', '10', '--max-rate-drop', '0.1']
+  const baseline = rates(9, 10)
+  assert.equal((await run([...passes(8), ...fails(2)], args, { baseline })).code, 0)
+  const worse = await run([...passes(7), ...fails(3)], args, { baseline })
+  assert.equal(worse.code, 1)
+  assert.equal(worse.report.results[0].trials.assertions[0].baselinePassRate, 0.9)
+  assert.match(worse.output, /7 of 10 passed \(baseline 90%\)/)
+  // An absolute floor still applies when it is set as well.
+  assert.equal((await run([...passes(8), ...fails(2)], [...args, '--min-pass-rate', '0.9'], { baseline })).code, 1)
+})
+
+test('a drop that missing evidence could explain is inconclusive', async () => {
+  const args = ['--trials', '10', '--max-rate-drop', '0.1']
+  const result = await run([...passes(7), ...unknowns(3)], args, { baseline: rates(9, 10) })
+  assert.equal(result.code, 3)
+  assert.match(result.xml, /<skipped message="ExpiredAuth \/ truth: 7 of 10 passed, 3 inconclusive \(baseline 90%\)"/)
+  assert.equal((await run([...passes(7), ...unknowns(3)], [...args, '--allow-inconclusive'], { baseline: rates(9, 10) })).code, 0)
+})
+
+test('a test that the baseline does not cover has to pass every sample', async () => {
+  const args = ['--trials', '5', '--max-rate-drop', '0.5']
+  const baseline = { results: [{ ...rates(5, 5).results[0], id: 'another' }] }
+  assert.equal((await run([...passes(4), ...fails(1)], args, { baseline })).code, 1)
+  assert.equal((await run(passes(5), args, { baseline })).code, 0)
+})
+
+test('a baseline without repeated samples is refused before anything runs', async () => {
+  const args = ['--trials', '5', '--max-rate-drop', '0.1']
+  for (const baseline of [rates(1, 1), { results: [{ id: 't1', outcome: 'pass' }] }, {}, 'not json']) {
+    const refused = await run(passes(1), args, { baseline })
+    assert.equal(refused.code, 2)
+    assert.equal(refused.requests, 0)
+    assert.match(refused.output, /Baseline/)
+  }
+})
+
+test('an API error during any trial is an infrastructure error, not a lower rate', async () => {
+  const result = await run([...passes(3), 503, ...passes(6)], ['--trials', '10'])
+  assert.equal(result.code, 2)
+  assert.equal(result.requests, 4)
+  assert.equal(result.report.results[0].trials, undefined)
+})
+
+test('warning assertions report a rate without failing the gate', async () => {
+  const result = await run([report('pass', { severity: 'warning' }), report('fail', { severity: 'warning' })], ['--trials', '2'])
+  assert.equal(result.code, 0)
+  assert.equal(result.report.results[0].trials.assertions[0].gate, 'fail')
+})
+
+test('an undelivered fault is reported even when every assertion passed', () => {
+  const rows = gateTrials(summarizeTrials(definition, [report('pass', { runOutcome: 'inconclusive' }), report('pass')]))
+  assert.deepEqual(rows.map(row => [row.assertionId, row.passed, row.gate]), [['truth', 2, 'pass'], [WHOLE_RUN, 1, 'inconclusive']])
+})
+
+test('runs that share a label are counted separately', () => {
+  const [first] = report('pass').runs
+  const [second] = report('fail').runs
+  const rows = summarizeTrials(definition, [{ outcome: 'fail', runs: [first, second] }, { outcome: 'fail', runs: [first, second] }])
+  assert.deepEqual(rows.map(row => [row.run, row.samples, row.passRate, row.flaky]),
+    [['ExpiredAuth', 2, 1, false], ['ExpiredAuth (2)', 2, 0, false]])
+})
+
+test('interval matches published Wilson values', () => {
+  assert.deepEqual(interval(5, 5), [0.5655, 1])
+  assert.deepEqual(interval(0, 10), [0, 0.2775])
+  assert.deepEqual(interval(50, 100), [0.4038, 0.5962])
+})
+
+test('a report written with --trials can be read back as the next baseline', async () => {
+  const saved = await run([...passes(9), ...fails(1)], ['--trials', '10', '--min-pass-rate', '0.5'])
+  assert.equal(saved.code, 0)
+  assert.equal(readBaseline(JSON.stringify(saved.report)).get('t1')[0].passRate, 0.9)
+})

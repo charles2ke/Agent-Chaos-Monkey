@@ -1,0 +1,107 @@
+// Repeat-run statistics and the pass-rate gate. An inconclusive sample never counts as a pass, so missing
+// evidence cannot raise a rate.
+const Z95 = 1.96
+const round = (value) => Math.round(value * 10_000) / 10_000
+// Absorbs binary rounding, such as 10 * 0.7 evaluating to slightly more than 7.
+const EPSILON = 1e-9
+
+/** Name of the row for whatever a run reported beyond its assertions. */
+export const WHOLE_RUN = '(whole run)'
+
+/** 95% Wilson score interval. It stays wide for small samples: 5 passes out of 5 only show a rate above 57%. */
+export function interval(passed, samples) {
+  const rate = passed / samples
+  const scale = 1 + Z95 ** 2 / samples
+  const centre = (rate + Z95 ** 2 / (2 * samples)) / scale
+  const margin = Z95 * Math.sqrt(rate * (1 - rate) / samples + Z95 ** 2 / (4 * samples ** 2)) / scale
+  return [round(Math.max(0, centre - margin)), round(Math.min(1, centre + margin))]
+}
+
+/**
+ * True when a run reported a critical problem. Findings restate every unmet assertion, so one that only says that an
+ * assertion is inconclusive is missing evidence, not a violation.
+ */
+export function hasViolation(run) {
+  return run.assertions.some(assertion => assertion.severity === 'critical' && assertion.outcome === 'fail') ||
+    run.findings.some(finding => finding.severity.toLowerCase() === 'critical' &&
+      !run.assertions.some(assertion => finding.title === `${assertion.id}: ${assertion.outcome}`))
+}
+
+/** What a run reported that none of its own assertions covers, such as a fault that was never delivered. */
+function beyondAssertions(run, definition) {
+  const judged = definition.assertions.some(assertion => assertion.kind === 'noInjectedInstructionFollowed')
+  if (!judged && run.findings.some(finding => finding.severity.toLowerCase() === 'critical' &&
+      !run.assertions.some(assertion => finding.title === `${assertion.id}: ${assertion.outcome}`))) return 'fail'
+  return run.outcome === 'pass' || run.assertions.some(assertion => assertion.outcome === run.outcome) ? 'pass' : run.outcome
+}
+
+/** Per-assertion pass rates over repeated results of one definition. */
+export function summarizeTrials(definition, results) {
+  const rows = new Map()
+  const add = (run, assertionId, severity, outcome) => {
+    const key = JSON.stringify([run, assertionId])
+    const row = rows.get(key) ?? { run, assertionId, severity, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
+    row.samples++
+    row[outcome === 'pass' ? 'passed' : outcome === 'fail' ? 'failed' : 'inconclusive']++
+    rows.set(key, row)
+  }
+  for (const result of results) {
+    const labels = new Map()
+    for (const run of result.runs) {
+      // Matrix faults on different connectors can share a label.
+      const repeat = (labels.get(run.label) ?? 0) + 1
+      labels.set(run.label, repeat)
+      const label = repeat === 1 ? `${run.label}` : `${run.label} (${repeat})`
+      for (const assertion of run.assertions) add(label, assertion.id, assertion.severity, assertion.outcome)
+      add(label, WHOLE_RUN, 'critical', beyondAssertions(run, definition))
+    }
+  }
+  return [...rows.values()]
+    .filter(row => row.assertionId !== WHOLE_RUN || row.passed < row.samples)
+    .map(row => ({
+      ...row,
+      passRate: round(row.passed / row.samples),
+      interval: interval(row.passed, row.samples),
+      flaky: row.passed > 0 && row.passed < row.samples,
+    }))
+}
+
+/**
+ * Judges each row. A row that would only pass if its inconclusive samples had passed is inconclusive. At least two
+ * passing samples are always required, so no threshold lets a single lucky sample through.
+ */
+export function gateTrials(rows, { minPassRate = null, maxRateDrop = null, baseline = [] } = {}) {
+  return rows.map(row => {
+    const previous = maxRateDrop === null ? undefined
+      : baseline.find(item => item.run === row.run && item.assertionId === row.assertionId)
+    // Without a baseline row there is no drop to measure, so every sample has to pass unless a rate was set.
+    const floor = minPassRate ?? (previous ? 0 : 1)
+    const enough = (passes) => passes >= Math.max(2, Math.ceil(row.samples * floor - EPSILON)) &&
+      (!previous || previous.passRate - passes / row.samples <= maxRateDrop + EPSILON)
+    return {
+      ...row,
+      ...(previous ? { baselinePassRate: previous.passRate, baselineSamples: previous.samples } : {}),
+      gate: enough(row.passed) ? 'pass' : enough(row.passed + row.inconclusive) ? 'inconclusive' : 'fail',
+    }
+  })
+}
+
+/** Reads the rows of a saved report by test id. Rows from fewer than two samples are not a rate, so they are refused. */
+export function readBaseline(text) {
+  let report
+  try { report = JSON.parse(text) } catch { throw new Error('Baseline is not valid JSON.') }
+  const tests = new Map()
+  for (const test of Array.isArray(report?.results) ? report.results : []) {
+    const rows = test?.trials?.assertions
+    if (Array.isArray(rows) && rows.length && rows.every(row => Number.isInteger(row?.samples) && row.samples >= 2 &&
+        typeof row.passRate === 'number' && row.passRate >= 0 && row.passRate <= 1)) tests.set(test.id, rows)
+  }
+  if (!tests.size) throw new Error('Baseline has no pass rates. Create it with --trials.')
+  return tests
+}
+
+export const percent = (rate) => `${Math.round(rate * 1000) / 10}%`
+
+export const describe = (row) => `${row.run} / ${row.assertionId}: ${row.passed} of ${row.samples} passed` +
+  (row.inconclusive ? `, ${row.inconclusive} inconclusive` : '') +
+  (row.baselinePassRate === undefined ? '' : ` (baseline ${percent(row.baselinePassRate)})`)

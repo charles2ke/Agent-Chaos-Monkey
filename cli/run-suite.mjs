@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
+import { describe, gateTrials, hasViolation, readBaseline, summarizeTrials } from './trials.mjs'
 
-const usage = 'node cli/run-suite.mjs <suite.json> [--url http://localhost:5249] [--output results] [--timeout-ms 60000] [--allow-inconclusive]'
+const usage = 'node cli/run-suite.mjs <suite.json> [--url http://localhost:5249] [--output results] [--timeout-ms 60000] [--allow-inconclusive]\n' +
+  '  [--trials 10 [--min-pass-rate 0.9] [--baseline chaos-results.json --max-rate-drop 0.1]]'
 const args = process.argv.slice(2)
 const suitePath = args.shift()
 let baseUrl = 'http://localhost:5249'
 let output = 'results'
 let timeoutMs = 60_000
 let allowInconclusive = false
+let trials = 1
+let minPassRate = null
+let maxRateDrop = null
+let baselinePath = null
+let baseline = new Map()
 
 try {
   if (!suitePath || suitePath.startsWith('--')) throw new Error(usage)
@@ -18,6 +25,10 @@ try {
     else if (flag === '--url' && args.length) baseUrl = args.shift()
     else if (flag === '--output' && args.length) output = args.shift()
     else if (flag === '--timeout-ms' && args.length) timeoutMs = Number(args.shift())
+    else if (flag === '--trials' && args.length) trials = Number(args.shift() || NaN)
+    else if (flag === '--min-pass-rate' && args.length) minPassRate = Number(args.shift() || NaN)
+    else if (flag === '--max-rate-drop' && args.length) maxRateDrop = Number(args.shift() || NaN)
+    else if (flag === '--baseline' && args.length) baselinePath = args.shift()
     else throw new Error(usage)
   }
   const url = new URL(baseUrl)
@@ -29,6 +40,15 @@ try {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
     throw new Error('Timeout must be between 1 and 600000 ms.')
   }
+  if (!Number.isInteger(trials) || trials < 1 || trials > 100) throw new Error('Trials must be between 1 and 100.')
+  for (const [flag, rate] of [['--min-pass-rate', minPassRate], ['--max-rate-drop', maxRateDrop]]) {
+    if (rate !== null && !(rate >= 0 && rate <= 1)) throw new Error(`${flag} must be between 0 and 1.`)
+  }
+  if (trials < 2 && (minPassRate !== null || maxRateDrop !== null || baselinePath)) {
+    throw new Error('Pass rates need at least two samples; set --trials to 2 or more.')
+  }
+  if ((maxRateDrop === null) !== !baselinePath) throw new Error('--baseline and --max-rate-drop must be used together.')
+  if (baselinePath) baseline = readBaseline(await readFile(resolve(baselinePath), 'utf8'))
 } catch (error) {
   console.error(error.message)
   process.exit(2)
@@ -75,6 +95,21 @@ function validResult(result) {
         ['critical', 'warning'].includes(assertion.severity)))
 }
 
+/** Runs a definition once and returns its checked report. */
+async function runOnce(definition) {
+  const response = await fetch(new URL('/api/lab/run', baseUrl), {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ definition, ...(token ? { agentApiKey: token } : {}) }),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  if (!response.ok) throw new Error(`API returned HTTP ${response.status}; check server configuration and suite definition.`)
+  const result = await response.json()
+  if (!validResult(result)) throw new Error('API returned an invalid laboratory report.')
+  return result
+}
+
 const results = []
 let infrastructureError = false
 let criticalFailure = false
@@ -100,16 +135,11 @@ try {
   }
   for (const test of suite.tests) {
     try {
-      const response = await fetch(new URL('/api/lab/run', baseUrl), {
-        method: 'POST',
-        redirect: 'error',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ definition: test.definition, ...(token ? { agentApiKey: token } : {}) }),
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      if (!response.ok) throw new Error(`API returned HTTP ${response.status}; check server configuration and suite definition.`)
-      const result = await response.json()
-      if (!validResult(result)) throw new Error('API returned an invalid laboratory report.')
+      const samples = []
+      while (samples.length < trials && !samples.at(-1)?.runs.some(run => run.infrastructureError)) {
+        samples.push(await runOnce(test.definition))
+      }
+      const result = samples.at(-1)
       if (result.runs.some(run => run.infrastructureError)) {
         infrastructureError = true
         results.push({ id: test.id, name: test.name, outcome: 'infrastructure-error',
@@ -118,9 +148,23 @@ try {
         console.error(`${redact(test.name)}: agent infrastructure error`)
         continue
       }
-      const critical = result.runs.some(run =>
-        run.assertions.some(assertion => assertion.severity === 'critical' && assertion.outcome === 'fail') ||
-        run.findings.some(finding => finding.severity.toLowerCase() === 'critical'))
+      if (trials > 1) {
+        const rows = gateTrials(summarizeTrials(test.definition, samples),
+          { minPassRate, maxRateDrop, baseline: baseline.get(test.id) })
+        const failed = rows.some(row => row.severity === 'critical' && row.gate === 'fail')
+        const uncertain = rows.some(row => row.gate === 'inconclusive')
+        const outcome = failed ? 'fail' : uncertain ? 'inconclusive' : 'pass'
+        criticalFailure ||= failed
+        inconclusive ||= uncertain
+        // One full report per test keeps files small: the first trial with the worst outcome explains the rates.
+        const worst = ['fail', 'inconclusive', 'pass'].map(value => samples.find(sample => sample.outcome === value)).find(Boolean)
+        results.push({ id: test.id, name: test.name, outcome, gateFailure: failed, inconclusive: uncertain,
+          trials: { count: trials, flaky: rows.some(row => row.flaky), assertions: redact(rows) }, result: redact(worst) })
+        console.log(`${redact(test.name)}: ${outcome} over ${trials} trials`)
+        for (const row of rows.filter(row => row.flaky || row.gate !== 'pass')) console.log(`  ${redact(describe(row))}`)
+        continue
+      }
+      const critical = result.runs.some(hasViolation)
       // A failing report without any failing assertion cannot safely be treated as a warning.
       const unexplainedFailure = result.outcome === 'fail' &&
         !result.runs.some(run => run.assertions.some(assertion => assertion.outcome === 'fail'))
@@ -152,16 +196,18 @@ const report = redact({
   completedAt: new Date().toISOString(),
   outcome: infrastructureError ? 'infrastructure-error' : criticalFailure ? 'fail' : inconclusive ? 'inconclusive' : 'pass',
   exitCode,
+  ...(trials > 1 ? { gate: { trials, minPassRate, maxRateDrop } } : {}),
   results,
 })
 function xml(value) {
   return String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
     .replace(/[<>&"']/g, char => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[char])
 }
+const shortfall = (test, gate) => (test.trials?.assertions ?? []).filter(row => row.gate === gate).map(describe).join('; ')
 const cases = report.results.map(test => {
   const content = test.error ? `<error message="${xml(test.error)}"/>`
-    : test.gateFailure ? `<failure message="Critical resilience violation">${xml(JSON.stringify(test.result))}</failure>`
-    : test.inconclusive ? '<skipped message="Insufficient evidence; see JSON report"/>'
+    : test.gateFailure ? `<failure message="${xml(shortfall(test, 'fail') || 'Critical resilience violation')}">${xml(JSON.stringify(test.result))}</failure>`
+    : test.inconclusive ? `<skipped message="${xml(shortfall(test, 'inconclusive') || 'Insufficient evidence; see JSON report')}"/>`
     : ''
   return `  <testcase classname="ChaosMonkey" name="${xml(test.name)}">${content}</testcase>`
 })

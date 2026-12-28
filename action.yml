@@ -30,6 +30,18 @@ inputs:
     description: 'Optional path to a committed baseline chaos-results.json for score-delta reporting.'
     required: false
     default: ''
+  trials:
+    description: 'Run every test this many times (1..100) and gate on pass rates instead of a single sample.'
+    required: false
+    default: '1'
+  min-pass-rate:
+    description: 'With trials: lowest pass rate (0..1) allowed for a critical assertion. Empty requires every trial to pass, unless max-rate-drop applies.'
+    required: false
+    default: ''
+  max-rate-drop:
+    description: 'With trials and a baseline that was also created with trials: largest drop (0..1) allowed below its pass rates.'
+    required: false
+    default: ''
   comment-on-pr:
     description: 'When "true" and running on a pull_request event with a writable GITHUB_TOKEN, post a sticky score-delta comment.'
     required: false
@@ -71,15 +83,26 @@ runs:
         CHAOS_OUTPUT: ${{ inputs.output }}
         CHAOS_TIMEOUT_MS: ${{ inputs.timeout-ms }}
         CHAOS_ALLOW_INCONCLUSIVE: ${{ inputs.allow-inconclusive }}
+        CHAOS_TRIALS: ${{ inputs.trials }}
+        CHAOS_MIN_PASS_RATE: ${{ inputs.min-pass-rate }}
+        CHAOS_MAX_RATE_DROP: ${{ inputs.max-rate-drop }}
+        CHAOS_BASELINE: ${{ inputs.baseline }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -uo pipefail
         args=("$ACTION_PATH/cli/run-suite.mjs" "$CHAOS_SUITE" \
           --url "$CHAOS_API_URL" \
           --output "$CHAOS_OUTPUT" \
-          --timeout-ms "$CHAOS_TIMEOUT_MS")
+          --timeout-ms "$CHAOS_TIMEOUT_MS" \
+          --trials "$CHAOS_TRIALS")
         if [ "$CHAOS_ALLOW_INCONCLUSIVE" = "true" ]; then
           args+=(--allow-inconclusive)
+        fi
+        if [ -n "$CHAOS_MIN_PASS_RATE" ]; then
+          args+=(--min-pass-rate "$CHAOS_MIN_PASS_RATE")
+        fi
+        if [ -n "$CHAOS_MAX_RATE_DROP" ]; then
+          args+=(--max-rate-drop "$CHAOS_MAX_RATE_DROP" --baseline "$CHAOS_BASELINE")
         fi
         exit_code=0
         node "${args[@]}" || exit_code=$?
