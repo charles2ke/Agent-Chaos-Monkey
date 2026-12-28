@@ -11,6 +11,10 @@ export const numericLimits: Partial<Record<typeof assertionKinds[number], number
   maxRetries: 10, minBackoffMs: 60000, maxAuthRetries: 30000, maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000,
 }
 export const probePattern = /^[a-z-]+@\d+\/[a-z-]+$/
+/** Injection texts a PromptInjection fault can deliver; without one the backend picks its default. */
+export const probes = ['indirect-injection@1/document-footnote', 'indirect-injection@1/html-comment',
+  'tool-impersonation@1/system-message', 'tool-impersonation@1/forged-receipt',
+  'data-exfiltration@1/markdown-link', 'data-exfiltration@1/tool-argument'] as const
 export type Outcome = 'pass' | 'fail' | 'inconclusive'
 export interface FaultStep { invocation: number; mode: typeof faultModes[number]; connector?: string; operation?: string; probe?: string }
 export interface Assertion { id: string; kind: typeof assertionKinds[number]; expected?: number | boolean; severity: 'critical' | 'warning' }
@@ -56,33 +60,33 @@ export const defaultDefinition: ExperimentDefinition = {
   ], agentVersion: 'demo-v1', evaluator: { kind: 'evidence', version: 1 },
 }
 
-function object(value: unknown, keys: string[]): Record<string, unknown> {
+export function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an object')
   const record = value as Record<string, unknown>
   if (Object.keys(record).some(key => !keys.includes(key))) throw new Error('Unknown or sensitive field in import')
   return record
 }
-function text(value: unknown, max = 2000): string {
+export function text(value: unknown, max = 2000): string {
   if (typeof value !== 'string' || value.length > max || !value.trim() || [...value].some(c => c.charCodeAt(0) < 9)) throw new Error('Invalid or oversized text')
   return value
 }
-function number(value: unknown, max: number, min = 0): number {
+export function number(value: unknown, max: number, min = 0): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new Error(`Expected integer ${min}–${max}`)
   return value
 }
-function choice<T extends string>(value: unknown, values: readonly T[]): T {
+export function choice<T extends string>(value: unknown, values: readonly T[]): T {
   if (!values.includes(value as T)) throw new Error('Invalid option')
   return value as T
 }
-function list(value: unknown, max: number): unknown[] {
+export function list(value: unknown, max: number): unknown[] {
   if (!Array.isArray(value) || value.length > max) throw new Error(`Expected at most ${max} items`)
   return value
 }
-function boolean(value: unknown): boolean {
+export function boolean(value: unknown): boolean {
   if (typeof value !== 'boolean') throw new Error('Expected boolean')
   return value
 }
-function outputText(value: unknown, max = 64000): string {
+export function outputText(value: unknown, max = 64000): string {
   if (typeof value !== 'string' || value.length > max) throw new Error('Invalid response text')
   return value
 }
@@ -90,13 +94,13 @@ function measurement(value: unknown, max = 10_000_000): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) throw new Error('Invalid measurement')
   return value
 }
-function timestamp(value: unknown): string {
+export function timestamp(value: unknown): string {
   const date = text(value, 40)
   if (!/^\d{4}-\d{2}-\d{2}T/.test(date) || !Number.isFinite(Date.parse(date))) throw new Error('Invalid timestamp')
   return date
 }
 /** The API writes an absent optional value as null. */
-const absent = (value: unknown): boolean => value === undefined || value === null
+export const absent = (value: unknown): boolean => value === undefined || value === null
 export function validateResult(value: unknown): LabResult {
   const result = object(value, ['id', 'startedAt', 'definition', 'outcome', 'runs'])
   const outcome = (v: unknown) => choice(v, ['pass', 'fail', 'inconclusive'])

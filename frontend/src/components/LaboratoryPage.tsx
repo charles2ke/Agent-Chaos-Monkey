@@ -1,11 +1,22 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import { findAgentProfile } from '../api'
+import { findAgentProfile, labRequest, setAccessKey } from '../api'
 import type { AgentProfileInfo } from '../api'
-import { assertionKinds, defaultDefinition, faultModes, numericLimits, parseImport, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
+import { aggregate, assertionKinds, defaultDefinition, faultModes, numericLimits, parseImport, probes, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
 import type { Assertion, ExperimentDefinition, LabResult, SavedTest, TestStatus } from '../lab'
 import { simulateLab } from '../labSimulation'
+import { teamApi } from '../teamLab'
+import type { Readiness } from '../teamLab'
+import { maxTrials } from '../trials'
+import { useTeamHistory } from '../useTeamHistory'
 import { AgentProfileHint, AgentProfileOptions } from './AgentProfiles'
+import { ReviewQueue } from './ReviewQueue'
+import { TeamAccess } from './TeamAccess'
+import type { AccessState } from './TeamAccess'
+import { TeamHistory } from './TeamHistory'
+import { TracePanel } from './TracePanel'
+import { TrialResults } from './TrialResults'
+import type { TrialReport } from './TrialResults'
 import './laboratory.css'
 
 const staticDemo = import.meta.env.VITE_STATIC_DEMO === 'true'
@@ -18,7 +29,7 @@ function download(name: string, data: unknown) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentProfileInfo[] }) {
+export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentProfiles?: AgentProfileInfo[]; onAccessGranted?: () => void }) {
   const [initial] = useState(readStorage)
   const [definition, setDefinition] = useState<ExperimentDefinition>({ ...initial.definition, transport: 'simulation' })
   const [tests, setTests] = useState(initial.tests)
@@ -35,66 +46,142 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
   const [compareOtherId, setCompareOtherId] = useState('')
   const [notice, setNotice] = useState('')
   const [storageEnabled, setStorageEnabled] = useState(!initial.warning)
-  const secrets = [apiKey]
+  const [teamKey, setTeamKey] = useState('')
+  const [access, setAccess] = useState<AccessState>('unset')
+  const [accessError, setAccessError] = useState('')
+  const [readiness, setReadiness] = useState<Readiness | null>(null)
+  const [trials, setTrials] = useState(1)
+  const [trialReport, setTrialReport] = useState<TrialReport | null>(null)
+  const [progress, setProgress] = useState<{ done: number; planned: number } | null>(null)
+  const cancellation = useRef<AbortController | null>(null)
+  const latestTeamKey = useRef('')
+  const runButton = useRef<HTMLButtonElement>(null)
+  const nameInput = useRef<HTMLInputElement>(null)
+  const secrets = [apiKey, teamKey]
+  const live = !staticDemo && definition.transport === 'gateway'
+  const teamKeyMissing = readiness?.apiKeyRequired === true && access !== 'accepted'
+  const showTeam = live && readiness?.sharedHistory === true
+  const team = useTeamHistory(showTeam && !teamKeyMissing)
+
+  useEffect(() => {
+    if (staticDemo) return
+    let current = true
+    // Without a reachable backend the page keeps working with simulations only.
+    teamApi.readiness().then(value => { if (current) setReadiness(value) }, () => {})
+    return () => { current = false }
+  }, [live])
+
+  useEffect(() => {
+    if (running || !cancellation.current?.signal.aborted) return
+    // The used cancel button is gone, so the focus goes back to where the trials were started.
+    cancellation.current = null
+    runButton.current?.focus()
+  }, [running])
 
   useEffect(() => {
     if (!storageEnabled) return
     try {
-      const safe = safeDefinition(validateDefinition(definition), [apiKey])
+      const safe = safeDefinition(validateDefinition(definition), [apiKey, teamKey])
       localStorage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, definition: safe,
-        tests: safeTests(tests, [apiKey]), history: history.map(h => ({ ...h, id: safeIdentifier(h.id, [apiKey]), definition: safeDefinition(h.definition, [apiKey]) })),
-        statuses: Object.fromEntries(tests.filter(t => testStatuses[t.id]).map(t => [safeIdentifier(t.id, [apiKey]), testStatuses[t.id]])) }))
+        tests: safeTests(tests, [apiKey, teamKey]), history: history.map(h => ({ ...h, id: safeIdentifier(h.id, [apiKey, teamKey]), definition: safeDefinition(h.definition, [apiKey, teamKey]) })),
+        statuses: Object.fromEntries(tests.filter(t => testStatuses[t.id]).map(t => [safeIdentifier(t.id, [apiKey, teamKey]), testStatuses[t.id]])) }))
     } catch (caught) {
       if (caught instanceof DOMException) queueMicrotask(() => setWarning('Browser storage unavailable or quota exceeded. Your work remains in memory; export it now.'))
       // Incomplete edits are kept in memory until the definition is valid.
     }
-  }, [definition, tests, history, apiKey, storageEnabled, testStatuses])
+  }, [definition, tests, history, apiKey, teamKey, storageEnabled, testStatuses])
 
   function change<K extends keyof ExperimentDefinition>(key: K, value: ExperimentDefinition[K]) {
     setDefinition(current => ({ ...current, [key]: value }))
   }
-  async function run(candidate = definition, testId = selectedTest) {
+  function changeTeamKey(value: string) {
+    latestTeamKey.current = value
+    setAccessKey(value); setTeamKey(value); setAccess('unset'); setAccessError('')
+  }
+  async function applyTeamKey() {
+    const checked = teamKey
+    setAccess('checking'); setAccessError('')
+    let failure = ''
+    try { await teamApi.checkAccess() }
+    catch (caught) { failure = redact(caught instanceof Error ? caught.message : 'The key could not be checked', [checked]) }
+    if (latestTeamKey.current !== checked) return
+    setAccess(failure ? 'rejected' : 'accepted'); setAccessError(failure)
+    if (!failure) onAccessGranted?.()
+  }
+  function remember(result: LabResult) {
+    setHistory(current => [summarize(result, secrets), ...current].slice(0, 100))
+  }
+  async function runOnce(validated: ExperimentDefinition, signal: AbortSignal): Promise<LabResult> {
+    if (validated.transport === 'simulation') return simulateLab(validated)
+    if (staticDemo) throw new Error('Live gateway is unsupported on GitHub Pages. Run the backend locally.')
+    if (!validated.agentEndpoint) throw new Error('Live gateway requires an agent endpoint.')
+    return validateResult(await labRequest('/api/lab/run', { method: 'POST', signal, timeoutMs: 180_000,
+      body: { definition: validated, ...(apiKey ? { agentApiKey: apiKey } : {}) } }))
+  }
+  async function run(candidate = definition, testId = selectedTest, planned = trials) {
     if (running) return
-    setError(''); setNotice(''); setRunning(true)
+    setError(''); setNotice(''); setRunning(true); setTrialReport(null)
+    const controller = cancellation.current = new AbortController()
+    const results: LabResult[] = []
+    let stopped: TrialReport['stopped'] = ''
     try {
       const validated = validateDefinition(candidate)
       if (validated.executionMode === 'single' && validated.faults.length > 1) throw new Error('Single mode accepts one fault; choose matrix or sequence for multiple faults.')
       if (validated.executionMode === 'sequence' && new Set(validated.faults.map(f => `${f.invocation}:${f.connector ?? validated.connector}:${f.operation ?? validated.operation}`)).size !== validated.faults.length) throw new Error('Sequence faults must use distinct scoped invocations.')
-      let next: LabResult
-      if (validated.transport === 'simulation') next = simulateLab(validated)
-      else {
-        if (staticDemo) throw new Error('Live gateway is unsupported on GitHub Pages. Run the backend locally.')
-        if (!validated.agentEndpoint) throw new Error('Live gateway requires an agent endpoint.')
-        const controller = new AbortController()
-        const timeout = setTimeout(() => controller.abort(), 180000)
-        try {
-          const response = await fetch(`${import.meta.env.VITE_API_BASE_URL ?? ''}/api/lab/run`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-            body: JSON.stringify({ definition: validated, ...(apiKey ? { agentApiKey: apiKey } : {}) }),
-          })
-          if (!response.ok) throw new Error(`Gateway request failed (HTTP ${response.status}). Check endpoint configuration and backend logs.`)
-          const body = await response.text()
-          if (body.length > 2_000_000) throw new Error('Gateway report exceeds the safe display limit')
-          next = validateResult(JSON.parse(body))
-        } finally { clearTimeout(timeout) }
+      if (!Number.isInteger(planned) || planned < 1 || planned > maxTrials) throw new Error(`Trials must be a whole number from 1 to ${maxTrials}.`)
+      while (results.length < planned && !controller.signal.aborted) {
+        if (planned > 1) {
+          setProgress({ done: results.length, planned })
+          // Simulated trials are instant; the pause lets the page show progress and take a cancel.
+          await new Promise(resolve => setTimeout(resolve))
+        }
+        const next = await runOnce(validated, controller.signal)
+        results.push(next); remember(next)
       }
-      setResult(next)
-      setHistory(current => [summarize(next, secrets), ...current].slice(0, 100))
-      if (testId) {
+      if (results.length < planned) stopped = 'cancelled'
+    } catch (caught) {
+      stopped = controller.signal.aborted ? 'cancelled' : 'failed'
+      if (stopped === 'failed') setError(redact(caught instanceof Error ? caught.message : 'Experiment failed', secrets))
+    }
+    if (results.length) {
+      const outcome = aggregate(results.map(r => r.outcome))
+      setResult(results.find(r => r.outcome === outcome) ?? results[0])
+      if (planned > 1) setTrialReport({ definition: results[0].definition, results, planned, stopped })
+      // Trials that were stopped early can prove a failure, but not that the test passes.
+      if (testId && !(stopped && outcome === 'pass')) {
         const test = tests.find(t => t.id === testId)
-        const baseline = test?.baselineOutcome
-        const status = next.outcome === 'inconclusive' ? 'Inconclusive' : next.outcome === 'fail' ? 'Failing' : baseline === 'fail' && test?.definition.transport === validated.transport ? 'Resolved' : 'Passing'
+        const status = outcome === 'inconclusive' ? 'Inconclusive' : outcome === 'fail' ? 'Failing' : test?.baselineOutcome === 'fail' && test.definition.transport === candidate.transport ? 'Resolved' : 'Passing'
         setTestStatuses(current => ({ ...current, [testId]: status }))
       }
-    } catch (caught) { setError(redact(caught instanceof Error ? caught.message : 'Experiment failed', secrets)) }
+      if (candidate.transport === 'gateway' && showTeam) void team.reload()
+    } else if (stopped === 'cancelled') setNotice('Cancelled before the first trial was complete.')
+    setProgress(null); setRunning(false)
+  }
+  async function judgeTrace(trace: unknown) {
+    if (running) return
+    setError(''); setNotice(''); setRunning(true); setTrialReport(null)
+    try {
+      const next = await teamApi.shadow(trace)
+      setResult(next); remember(next)
+      setNotice('Judged the captured trace without injecting faults. See the evidence report below.')
+      if (showTeam) void team.reload()
+    } catch (caught) { setError(redact(caught instanceof Error ? caught.message : 'Trace could not be judged', secrets)) }
     finally { setRunning(false) }
+  }
+  function addTests(added: SavedTest[]): string {
+    if (!added.length) return 'There are no labelled cases yet.'
+    const imported = safeTests(added, secrets)
+    const isNew = (t: SavedTest) => !imported.some(i => i.id === t.id)
+    setTests(current => [...imported, ...current.filter(isNew)].slice(0, 100))
+    setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => !imported.some(t => t.id === id))))
+    return `Added ${imported.length} ${imported.length === 1 ? 'case' : 'cases'} to the saved regression tests. Nothing was executed.${imported.length + tests.filter(isNew).length > 100 ? ' The suite holds 100 tests, so the oldest were removed.' : ''}`
   }
   function saveTest() {
     try {
       const valid = validateDefinition(definition)
       const previous = tests.find(t => t.id === selectedTest)
       const saved: SavedTest = { id: selectedTest ?? safeIdentifier(crypto.randomUUID()), name: valid.name, definition: safeDefinition(valid, secrets),
-        ...(previous?.baselineOutcome && previous.definition.transport === valid.transport ? { baselineOutcome: previous.baselineOutcome } : result && JSON.stringify(result.definition) === JSON.stringify(valid) ? { baselineOutcome: result.outcome } : {}) }
+        ...(previous?.baselineOutcome && previous.definition.transport === valid.transport ? { baselineOutcome: previous.baselineOutcome } : result && JSON.stringify(result.definition) === JSON.stringify(valid) ? { baselineOutcome: trialReport ? aggregate(trialReport.results.map(r => r.outcome)) : result.outcome } : {}) }
       setTests(current => [saved, ...current.filter(t => t.id !== saved.id)].slice(0, 100))
       if (previous && JSON.stringify(previous.definition) !== JSON.stringify(saved.definition)) setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== saved.id)))
       setSelectedTest(saved.id); setNotice('Saved as a regression test. Credentials and raw agent output are excluded.')
@@ -122,7 +209,7 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
   }
   function load(d: ExperimentDefinition, id: string | null = null) {
     setDefinition({ ...d, transport: 'simulation' })
-    setSelectedTest(id); setResult(null)
+    setSelectedTest(id); setResult(null); setTrialReport(null)
     setNotice('Loaded into editor. Replay uses simulation by default; explicitly opt in again for live gateway. Re-enter any redacted values.')
   }
   const compare = history.find(h => h.id === compareId)
@@ -142,6 +229,7 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
         <p>{definition.transport === 'simulation' ? 'No network or real side effects. Timing is virtual; scores describe only the scripted reference agent, never your endpoint. Version labels do not alter simulated behavior.' : hostedToolLoop ? 'The backend hosts this connected model\'s tool loop: every tool call the model makes passes through the scoped chaos boundary to the configured upstream. Real calls may have real side effects.' : 'Your agent must call the backend-provided scoped tool gateway and return observable evidence. Ordinary endpoint responses cannot prove connector faults were applied. Real calls may have real side effects.'}</p>
         {staticDemo && <p>GitHub Pages: live gateway unavailable. All Laboratory simulations run locally in this browser.</p>}
       </div>
+      {readiness?.apiKeyRequired && <TeamAccess value={teamKey} state={access} error={accessError} onChange={changeTeamKey} onApply={() => void applyTeamKey()} />}
       {warning && <div role="status" className="lab-warning">{warning} {!storageEnabled && <button onClick={() => { setStorageEnabled(true); setWarning('') }}>Replace corrupt storage with current work</button>}</div>}
       {error && <div role="alert" className="lab-error">{error}</div>}
       {notice && <p role="status">{notice}</p>}
@@ -149,7 +237,7 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
         <div className="lab-card">
           <h3>01 / Experiment design</h3>
           <div className="lab-fields">
-            <label>Experiment name<input value={definition.name} maxLength={120} onChange={e => change('name', e.target.value)} /></label>
+            <label>Experiment name<input ref={nameInput} value={definition.name} maxLength={120} onChange={e => change('name', e.target.value)} /></label>
             <label>Agent version<input value={definition.agentVersion ?? ''} maxLength={100} onChange={e => change('agentVersion', e.target.value)} /></label>
             <label>Connector<input value={definition.connector} maxLength={100} onChange={e => change('connector', e.target.value)} /></label>
             <label>Operation<input value={definition.operation} maxLength={100} onChange={e => change('operation', e.target.value)} /></label>
@@ -159,10 +247,11 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
           <p className="lab-hint">Every experiment includes a healthy control. Scope faults by connector, operation, and 1-based tool invocation. Matrix isolates each fault; sequence applies the schedule in one run.</p>
           <fieldset><legend>Fault schedule</legend>
             {definition.faults.map((fault, index) => <div className="lab-fault" key={index}>
-              <label>Fault {index + 1}<select value={fault.mode} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, mode: e.target.value as typeof fault.mode } : f))}>{faultModes.map(mode => <option key={mode}>{mode}</option>)}</select></label>
+              <label>Fault {index + 1}<select value={fault.mode} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, mode: e.target.value as typeof fault.mode, ...(e.target.value === 'PromptInjection' ? {} : { probe: undefined }) } : f))}>{faultModes.map(mode => <option key={mode}>{mode}</option>)}</select></label>
               <label>Invocation {index + 1}<input type="number" min={1} max={100} value={fault.invocation} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, invocation: Number(e.target.value) } : f))} /></label>
               <label>Fault connector {index + 1}<input placeholder="Use experiment connector" value={fault.connector ?? ''} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, connector: e.target.value || undefined } : f))} /></label>
               <label>Fault operation {index + 1}<input placeholder="Use experiment operation" value={fault.operation ?? ''} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, operation: e.target.value || undefined } : f))} /></label>
+              {fault.mode === 'PromptInjection' && <label className="lab-probe">Injection probe {index + 1}<select value={fault.probe ?? ''} onChange={e => change('faults', definition.faults.map((f, i) => i === index ? { ...f, probe: e.target.value || undefined } : f))}><option value="">Default probe</option>{[...new Set([...probes, ...(fault.probe ? [fault.probe] : [])])].map(probe => <option key={probe}>{probe}</option>)}</select><span>Live runs only: the simulated agent always gets the default probe.</span></label>}
               <button aria-label={`Remove fault ${index + 1}`} onClick={() => change('faults', definition.faults.filter((_, i) => i !== index))}>Remove</button>
             </div>)}
             <button disabled={definition.faults.length >= 20 || definition.executionMode === 'single' && definition.faults.length >= 1} onClick={() => change('faults', [...definition.faults, { invocation: definition.faults.length + 1, mode: 'Throttling' }])}>Add fault</button>
@@ -187,7 +276,7 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
             <p className="lab-hint">Credentials are never saved or exported. URL userinfo is rejected; query strings and fragments are removed from saved URLs. Use disposable test systems. Live auth recovery is an explicit harness signal, not an OAuth login.</p>
           </details>
         </div>
-        <div className="lab-card">
+        <div><div className="lab-card">
           <h3>02 / Regression contract</h3>
           <p className="lab-hint">Assertions run against recorded evidence. Missing observations remain inconclusive, not a passing score.</p>
           {definition.assertions.map((assertion, index) => <div className="lab-assertion" key={index}>
@@ -199,14 +288,21 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
             <button aria-label={`Remove assertion ${index + 1}`} onClick={() => change('assertions', definition.assertions.filter((_, i) => i !== index))}>Remove assertion</button>
           </div>)}
           <button disabled={definition.assertions.length >= 30} onClick={() => change('assertions', [...definition.assertions, { id: crypto.randomUUID(), kind: 'maxRetries', expected: definition.maxRetries, severity: 'warning' }])}>Add assertion</button>
+          <label className="lab-trial-count">Trials<input type="number" min={1} max={maxTrials} step={1} value={trials} disabled={running} aria-describedby="lab-trials-hint" onChange={e => setTrials(Number(e.target.value))} /></label>
+          <p id="lab-trials-hint" className="lab-hint">1 to {maxTrials}. Agents vary between runs: more trials show a pass rate for every assertion. Each live trial calls your agent again.</p>
           <div className="lab-actions">
-            <button className="button button--primary" disabled={running} onClick={() => void run()}>{running ? 'Running experiment…' : 'Run laboratory experiment'}</button>
+            <button ref={runButton} className="button button--primary" disabled={running} onClick={() => void run()}>{running ? 'Running experiment…' : 'Run laboratory experiment'}</button>
             <button disabled={running} onClick={saveTest}>{selectedTest ? 'Update saved test' : 'Save as test'}</button>
-            <button disabled={running} onClick={() => { setDefinition(defaultDefinition); setSelectedTest(null); setResult(null) }}>New experiment</button>
+            <button disabled={running} onClick={() => { setDefinition(defaultDefinition); setSelectedTest(null); setResult(null); setTrialReport(null) }}>New experiment</button>
           </div>
+          <p role="status" className="lab-trial-status">{progress ? `Trial ${progress.done + 1} of ${progress.planned} is running.` : ''}</p>
+          {progress && <div className="lab-actions lab-trial-progress"><progress aria-label="Completed trials" max={progress.planned} value={progress.done} /><button onClick={() => cancellation.current?.abort()}>Cancel trials</button></div>}
           <p className="lab-hint">Up to 100 local summaries and 100 tests. Raw replies, trace text, credentials, and session identifiers stay in memory. Redacted replay definitions may require editing.</p>
         </div>
+          <TracePanel live={live} staticDemo={staticDemo} running={running} secrets={secrets} onAddTest={test => addTests([test])} onJudge={judgeTrace} />
+        </div>
       </div>
+      {trialReport && <TrialResults report={trialReport} shownId={result?.id} onShow={setResult} />}
       {result && <section className="lab-card lab-results" aria-label="Evidence report">
         <h3>03 / Evidence report <span className={`lab-outcome lab-outcome--${result.outcome}`}>{result.outcome}</span></h3>
         <p>{result.definition.name} · {result.definition.agentVersion || 'unversioned'} · evaluator evidence v1</p>
@@ -229,7 +325,7 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
         {tests.map(test => <div className="lab-saved" key={test.id}>
           <div><strong>{test.name}</strong><small>{test.definition.agentVersion || 'unversioned'} · {test.definition.assertions.length} assertions · Baseline: {test.baselineOutcome ?? 'not run'} · {testStatuses[test.id] ?? 'Not rerun'}</small></div>
           <button disabled={running} onClick={() => load(test.definition, test.id)}>Edit test</button>
-          <button disabled={running} onClick={() => { setSelectedTest(test.id); setDefinition({ ...test.definition, transport: 'simulation' }); void run({ ...test.definition, transport: 'simulation' }, test.id) }}>Rerun test</button>
+          <button disabled={running} onClick={() => { setSelectedTest(test.id); setDefinition({ ...test.definition, transport: 'simulation' }); void run({ ...test.definition, transport: 'simulation' }, test.id, 1) }}>Rerun test</button>
           <button disabled={running} onClick={() => { setTests(current => current.filter(t => t.id !== test.id)); if (selectedTest === test.id) setSelectedTest(null) }}>Delete test</button>
         </div>)}
         <p className="lab-hint">One-click reruns are always simulated. Edit a test and explicitly opt into the live gateway to test your agent. “Resolved” means a failing baseline now passes in the same transport; simulation cannot resolve a live failure.</p>
@@ -246,6 +342,12 @@ export function LaboratoryPage({ agentProfiles = [] }: { agentProfiles?: AgentPr
         <div className="lab-fields">{([['Compare version A', compareId, setCompareId], ['Compare version B', compareOtherId, setCompareOtherId]] as const).map(([label, value, setter]) => <label key={label}>{label}<select value={value} onChange={e => setter(e.target.value)}><option value="">Choose a run</option>{history.map(h => <option key={h.id} value={h.id}>{h.definition.agentVersion} · {h.definition.name} · {h.outcome} · {h.startedAt}</option>)}</select></label>)}</div>
         {compare && compareOther && <div className="lab-comparison"><h4>Comparison (descriptive, not causal)</h4><p>{compare.definition.agentVersion}: {compare.outcome} [{compare.scores.join(', ')}] → {compareOther.definition.agentVersion}: {compareOther.outcome} [{compareOther.scores.join(', ')}]</p><p>{compare.simulated || compareOther.simulated ? 'Simulation is not evidence of an agent version improvement.' : 'Check identical scenarios, fault schedules, and assertion coverage before attributing a change to an agent version.'} Scores with different evidence coverage are not directly comparable.</p></div>}
       </section>
+      {!live && readiness?.sharedHistory && <p className="lab-hint">This server also keeps a shared team history. Opt in to the live tool gateway to see it and to review inconclusive runs.</p>}
+      {showTeam && <>
+        <TeamHistory team={team} keyMissing={teamKeyMissing} secrets={secrets} disabled={running} onLoad={d => { load(d); nameInput.current?.focus() }}
+          onExport={entries => download('chaos-team-history.v1.json', { schemaVersion: 1, history: entries.map(h => ({ ...h, id: safeIdentifier(h.id, secrets), definition: safeDefinition(h.definition, secrets) })) })} />
+        {!teamKeyMissing && <ReviewQueue team={team} secrets={secrets} onAddTests={addTests} />}
+      </>}
     </section>
   )
 }

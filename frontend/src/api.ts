@@ -137,25 +137,93 @@ export interface ExperimentResult {
 
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? ''
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${baseUrl}${path}`, {
-    headers: { 'content-type': 'application/json' },
+/** Team access key of a protected server. It lives in this module only, so a reload forgets it. */
+let accessKey = ''
+
+export function setAccessKey(value: string) {
+  accessKey = value.trim()
+}
+
+function send(path: string, init?: RequestInit): Promise<Response> {
+  return fetch(`${baseUrl}${path}`, {
     ...init,
+    headers: { 'content-type': 'application/json', ...(accessKey ? { 'X-Api-Key': accessKey } : {}) },
   })
+}
+
+/** The API reports `{ error }`, `{ errors }` or a problem document with `detail`. */
+function describeError(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; errors?: unknown; detail?: unknown }
+    if (typeof parsed.error === 'string') return parsed.error
+    if (Array.isArray(parsed.errors)) return parsed.errors.filter((e) => typeof e === 'string').join(' ')
+    if (typeof parsed.detail === 'string') return parsed.detail
+  } catch {
+    // Not JSON, such as an error page of a proxy.
+  }
+  return ''
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await send(path, init)
 
   if (!response.ok) {
     const body = await response.text()
-    let message = `Request failed with HTTP ${response.status}`
-    try {
-      const parsed = JSON.parse(body) as { error?: string }
-      if (parsed.error) message = parsed.error
-    } catch {
-      if (body) message = body
-    }
-    throw new Error(message)
+    throw new Error(describeError(body) || (body.startsWith('{') ? '' : body) || `Request failed with HTTP ${response.status}`)
   }
 
   return (await response.json()) as T
+}
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** Calls a Laboratory endpoint and returns its unvalidated JSON, or undefined for an empty answer. */
+export async function labRequest(
+  path: string,
+  { method = 'GET', body, signal, timeoutMs = 30_000, maxLength = 2_000_000 }: {
+    method?: string
+    body?: unknown
+    signal?: AbortSignal
+    timeoutMs?: number
+    maxLength?: number
+  } = {},
+): Promise<unknown> {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  try {
+    const response = await send(path, {
+      method,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      const detail = describeError(text)
+      const status = `(HTTP ${response.status})`
+      throw new ApiError(
+        response.status,
+        response.status === 401
+          ? `The team access key is missing or wrong ${status}.`
+          : response.status === 403
+            ? `Your role is not allowed to do this ${status}. ${detail}`.trim()
+            : detail
+              ? `${detail} ${status}`
+              : `Request failed ${status}. Check endpoint configuration and backend logs.`,
+      )
+    }
+    if (text.length > maxLength) throw new Error('The response exceeds the safe display limit')
+    return text ? JSON.parse(text) : undefined
+  } catch (caught) {
+    if (timeout.aborted && !signal?.aborted)
+      throw new Error(`No answer within ${timeoutMs / 1000} seconds. The request was stopped.`, { cause: caught })
+    throw caught
+  }
 }
 
 /** True for the statically published build (GitHub Pages), which has no backend. */
