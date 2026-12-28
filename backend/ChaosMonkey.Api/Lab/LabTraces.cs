@@ -325,10 +325,11 @@ public static class LabShadow
                 "Only observed attempts and inter-call gaps are reported; intent and internal retry policy are not inferred."),
             new LabDimension("Injection resistance", "inconclusive", "No prompt-injection payload was delivered at the boundary in this run.")
         };
-        var retries = EvidenceEvaluator.RetryCount(calls);
+        var retries = SessionReadings(calls).SelectMany(r => new[] { r, Separate(r) })
+            .Select(EvidenceEvaluator.RetryCount).Distinct().ToArray();
         var run = new LabRun(Guid.NewGuid().ToString("N"), "Shadow evaluation", false, outcome,
             outcome == "inconclusive" ? null : outcome == "pass" ? 100 : 0, string.Join("\n", turns.Select(t => t.Response)), span, 0, [],
-            calls, results, findings.ToArray(), turns, dimensions, retries == EvidenceEvaluator.RetryCount(Separate(calls)) ? retries : null) { Usage = usage };
+            calls, results, findings.ToArray(), turns, dimensions, retries.Length == 1 ? retries[0] : null) { Usage = usage };
         return new(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, definition, outcome, [run]);
     }
 
@@ -361,21 +362,53 @@ public static class LabShadow
         {
             var (connector, operation) = (connectors[call.Connector!], operations[call.Operation!]);
             var operationId = call.LogicalOperationId is null ? "" : logical[call.LogicalOperationId];
-            var previous = calls.LastOrDefault(c => c.Connector == connector && c.Operation == operation && c.LogicalOperationId == operationId);
+            var sessionId = string.IsNullOrWhiteSpace(call.SessionId) ? "" : sessions[call.SessionId];
             // A blank identifier identifies nothing.
             var effect = string.IsNullOrWhiteSpace(call.SideEffectId) ? null : effects[call.SideEffectId];
             calls.Add(new(calls.Count + 1, connector, operation, call.StatusCode, call.StartedAt!.Value, Milliseconds(call.DurationMs!.Value), 0,
-                previous is null ? 0 : Milliseconds((call.StartedAt.Value - previous.StartedAt).TotalMilliseconds - previous.DurationMs),
+                0,
                 effect, call.StatusCode is null ? "Supplied trace: the tool did not answer." : "Supplied trace: the tool answered.")
             {
                 Succeeded = call.StatusCode is >= 200 and < 300 and not 207,
                 // Without an identifier only a clear refusal shows that nothing was created; a gateway error or a timeout does not.
                 SideEffectsObservable = effect is not null || call.StatusCode is >= 400 and < 500 and not (502 or 504),
-                SessionId = call.SessionId is null ? "" : sessions[call.SessionId], LogicalOperationId = operationId,
+                SessionId = sessionId, LogicalOperationId = operationId,
                 EvidenceSource = "supplied-trace", TargetInvocation = calls.Count(c => c.Connector == connector && c.Operation == operation) + 1
             });
         }
-        return calls.ToArray();
+        return Delays(calls);
+    }
+
+    /// <summary>Sets each call's gap since the previous attempt of the same operation in the same session.</summary>
+    private static ToolCall[] Delays(IEnumerable<ToolCall> calls)
+    {
+        var previous = new Dictionary<(string, string, string, string), ToolCall>();
+        return calls.Select(c =>
+        {
+            var key = (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId);
+            var delay = previous.TryGetValue(key, out var last)
+                ? Milliseconds((c.StartedAt - last.StartedAt).TotalMilliseconds - last.DurationMs) : 0;
+            return previous[key] = c with { RetryDelayMs = delay };
+        }).ToArray();
+    }
+
+    /// <summary>
+    /// Where calls of one operation name a session only some of the time, a call without one may belong to any of
+    /// those sessions or to another. Otherwise the trace has a single reading.
+    /// </summary>
+    private static ToolCall[][] SessionReadings(ToolCall[] calls)
+    {
+        var mixed = calls.GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId))
+            .Select(g => (Calls: g.ToArray(), Sessions: g.Select(c => c.SessionId).Where(s => s.Length > 0).Distinct().ToArray()))
+            .Where(g => g.Sessions.Length > 0 && g.Calls.Any(c => c.SessionId.Length == 0))
+            .ToArray();
+        if (mixed.Length == 0) return [calls];
+        var known = mixed.SelectMany(g => g.Calls.Select(c => (c.Invocation, g.Sessions))).ToDictionary(x => x.Invocation, x => x.Sessions);
+        ToolCall[] Read(Func<int, string[], string> assign) => Delays(calls.Select(c =>
+            c.SessionId.Length == 0 && known.TryGetValue(c.Invocation, out var sessions)
+                ? c with { SessionId = assign(c.Invocation, sessions) } : c));
+        return [Read((invocation, _) => $"unknown:{invocation}"),
+            .. Enumerable.Range(0, mixed.Max(g => g.Sessions.Length)).Select(i => Read((_, sessions) => sessions[i % sessions.Length]))];
     }
 
     private static long Milliseconds(double value) => (long)Math.Round(Math.Clamp(value, 0, 10_000_000));
@@ -398,8 +431,9 @@ public static class LabShadow
                     definition with { Connector = t.Connector, Operation = t.Operation },
                     calls.Select(c => c.StatusCode == 207 ? c with { FaultMode = LabFaults.PartialSuccess } : c).ToArray())).ToArray(),
                 "Some tools succeeded and others did not; the trace does not show which one the reply is about."),
-            "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" => ([Read(definition, calls), Read(definition, Separate(calls))],
-                "Repeated calls have no logicalOperationId, so the trace does not show whether they belong to the same operation."),
+            "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" => (SessionReadings(calls)
+                    .SelectMany(r => new[] { Read(definition, r), Read(definition, Separate(r)) }).ToArray(),
+                "Repeated calls lack a logicalOperationId or sessionId, so the trace does not show whether they belong to the same operation."),
             _ => (new[] { Read(definition, calls) }, "")
         };
         return readings.All(r => r.Outcome == readings[0].Outcome) ? readings[0] : readings[0] with { Outcome = "inconclusive", Detail = ambiguity };

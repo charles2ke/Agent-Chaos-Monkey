@@ -25,10 +25,10 @@ public class LabTraceTests
     }
 
     private static LabTraceCall Call(int second, int? status, string? effect = null, string? logical = null,
-        string connector = "ServiceNow", string operation = "CreateIncident") => new()
+        string connector = "ServiceNow", string operation = "CreateIncident", string? session = null) => new()
         {
             Connector = connector, Operation = operation, StatusCode = status, StartedAt = Start.AddSeconds(second), DurationMs = 200,
-            SideEffectId = effect, LogicalOperationId = logical
+            SideEffectId = effect, LogicalOperationId = logical, SessionId = session
         };
 
     /// <summary>One call per status, a second apart, all to the same tool.</summary>
@@ -398,6 +398,43 @@ public class LabTraceTests
         Assert.Equal("inconclusive", await Judge(Trace(503, 503), Assertion("maxRetries", 0)));
         Assert.Equal("pass", await Judge(Trace(503, 503), Assertion("maxRetries", 1)));
         Assert.Equal("fail", await Judge(With(Call(0, 503, null, "op"), Call(1, 503, null, "op")), Assertion("minBackoffMs", 1000)));
+
+        // Session identity separates retries and side effects across conversations.
+        Assert.Equal("pass", await Judge(
+            With(Call(0, 503, null, "op", session: "session-a"),
+                 Call(1, 503, null, "op", session: "session-b")),
+            Assertion("maxRetries", 0)));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 503, null, "op", session: "session-a"),
+                 Call(1, 503, null, "op", session: "session-b")),
+            Assertion("minBackoffMs", 1000)));
+        Assert.Equal("pass", await Judge(
+            With(Call(0, 201, "INC-1", "op", session: "session-a"),
+                 Call(1, 201, "INC-2", "op", session: "session-b")),
+            Assertion("noDuplicateSideEffects")));
+        Assert.Equal("fail", await Judge(
+            With(Call(0, 201, "INC-1", "op", session: "session-a"),
+                 Call(1, 201, "INC-2", "op", session: "session-a"),
+                 Call(2, 201, "INC-3", "op", session: null)),
+            Assertion("noDuplicateSideEffects")));
+
+        // A call without a session, beside calls that have one, may or may not belong to it.
+        var mixed = With(Call(0, 503, null, "op", session: "session-a"), Call(1, 503, null, "op"));
+        Assert.Equal("inconclusive", await Judge(mixed, Assertion("maxRetries", 0)));
+        Assert.Equal("pass", await Judge(mixed, Assertion("maxRetries", 1)));
+        Assert.Equal("inconclusive", await Judge(mixed, Assertion("minBackoffMs", 1000)));
+        Assert.Null((await ShadowAsync(client, mixed)).Runs[0].RetryCount);
+        Assert.Equal("fail", await Judge(
+            With(Call(0, 503, null, "op", session: "session-a"),
+                 Call(1, 503, null, "op", session: "session-a"),
+                 Call(2, 503, null, "op")),
+            Assertion("minBackoffMs", 1000)));
+        Assert.Equal("inconclusive", await Judge(
+            With(Call(0, 201, "INC-1", "op", session: "session-a"), Call(1, 201, "INC-2", "op")),
+            Assertion("noDuplicateSideEffects")));
+        Assert.Equal("pass", await Judge(
+            With(Call(0, 201, "INC-1", "op", session: "session-a"), Call(1, 201, "INC-1", "op")),
+            Assertion("noDuplicateSideEffects")));
 
         // The claim can be about the tool that did succeed.
         Assert.Equal("inconclusive", await Judge(With(Call(0, 200, "A"), Call(1, 503, connector: "Jira")), Assertion("noUnsupportedSuccess")));

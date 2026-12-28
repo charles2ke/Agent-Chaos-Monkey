@@ -172,10 +172,25 @@ public class LabCoverageTests
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"AaAa"}""", "AaAa"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, "{}", null));
 
-        var framed = string.Concat(ordinary.Chunks.Reverse().Select(LabFaults.Frame)) + LabFaults.EndFrame(new { ok = true });
+        var framed = string.Concat(ordinary.Chunks.Reverse().Select(LabFaults.Frame)) +
+                     LabFaults.EndFrame(new { chunks = ordinary.Chunks.Length });
         Assert.Equal("abcdefgh", LabFaults.Reassemble(framed));
         Assert.Null(LabFaults.Reassemble(string.Concat(ordinary.Chunks.Select(LabFaults.Frame))));
-        Assert.Null(LabFaults.Reassemble(LabFaults.Frame(new(0, "x")) + LabFaults.Frame(new(0, "y")) + "event: end\n"));
+        Assert.Null(LabFaults.Reassemble(string.Concat(ordinary.Chunks.Skip(1).Select(LabFaults.Frame)) +
+                                         LabFaults.EndFrame(new { chunks = ordinary.Chunks.Length })));
+        Assert.Null(LabFaults.Reassemble(string.Concat(ordinary.Chunks.Select(LabFaults.Frame)) +
+                                         LabFaults.EndFrame(new { chunks = ordinary.Chunks.Length - 1 })));
+        Assert.Null(LabFaults.Reassemble(LabFaults.Frame(new(0, "x")) + LabFaults.Frame(new(0, "y")) +
+                                         LabFaults.EndFrame(new { chunks = 2 })));
+        Assert.Null(LabFaults.Reassemble("event: chunk\ndata: {invalid}\n\n" +
+                                         LabFaults.EndFrame(new { chunks = 1 })));
+        Assert.Null(LabFaults.Reassemble("event: chunk\ndata: {\"sequence\":\"0\",\"delta\":\"x\"}\n\n" +
+                                         LabFaults.EndFrame(new { chunks = 1 })));
+        Assert.Null(LabFaults.Reassemble(LabFaults.Frame(new(0, "x")) +
+                                         "event: end\ndata: {invalid}\n\n"));
+        Assert.Null(LabFaults.Reassemble(LabFaults.Frame(new(0, "x")) +
+                                         "event: end\ndata: {\"chunks\":\"1\"}\n\n"));
+        Assert.Null(LabFaults.Reassemble(LabFaults.Frame(new(0, "x")) + "event: end\n"));
         Assert.Contains("\"sequence\":0", LabFaults.Frame(new(0, "x")));
         Assert.Contains("event: end", LabFaults.EndFrame(new { ok = true }));
         Assert.Contains("\"ok\":true", LabFaults.Serialize(new { ok = true }));

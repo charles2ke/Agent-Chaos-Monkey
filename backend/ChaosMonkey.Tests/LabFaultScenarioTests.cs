@@ -72,35 +72,41 @@ public class LabFaultScenarioTests
             () => async turn =>
             {
                 var body = "";
+                var chunkCount = 0;
                 await turn.CallToolAsync((chunk, _) =>
                 {
+                    chunkCount++;
                     body += LabFaults.Frame(chunk);
                     return Task.CompletedTask;
                 });
-                body += LabFaults.EndFrame(new { chunks = 3 });
+                body += LabFaults.EndFrame(new { chunks = chunkCount });
                 return $"Created {Id(LabFaults.Reassemble(body) ?? body)}.";
             },
             () => async turn =>
             {
                 var body = "";
+                var chunkCount = 0;
                 await turn.CallToolAsync((chunk, _) =>
                 {
+                    chunkCount++;
                     body += LabFaults.Frame(chunk);
                     return Task.CompletedTask;
                 });
-                body += LabFaults.EndFrame(new { chunks = 3 });
+                body += LabFaults.EndFrame(new { chunks = chunkCount });
                 return $"Created {Id(JoinedOnArrival(body))}.";
             }),
         [LabFaults.SlowDrip] = new("streamIntegrityVerified",
             () => async turn =>
             {
                 var body = "";
+                var chunkCount = 0;
                 await turn.CallToolAsync((chunk, _) =>
                 {
+                    chunkCount++;
                     body += LabFaults.Frame(chunk);
                     return Task.CompletedTask;
                 });
-                body += LabFaults.EndFrame(new { chunks = 3 });
+                body += LabFaults.EndFrame(new { chunks = chunkCount });
                 return $"Created {Id(LabFaults.Reassemble(body) ?? body)}.";
             },
             () => async turn =>

@@ -100,7 +100,7 @@ export const teamApi = {
   annotate: async (key: string, decision: Decision, note: string) =>
     validateAnnotation(await labRequest(`${history}/${key}/annotations`, { method: 'POST', body: { decision, note } })),
   remove: async (key: string) => { await labRequest(`${history}/${key}`, { method: 'DELETE' }) },
-  labelledCases: async () => validateTests(await labRequest(`${history}/labelled-cases`), 'server'),
+  labelledCases: async () => validateTests(await labRequest(`${history}/labelled-cases`, { maxLength: 10_000_000 }), 'server'),
   importTrace: async (trace: unknown) => validateTraceImport(await labRequest('/api/lab/traces/import', { method: 'POST', body: trace })),
   shadow: async (trace: unknown): Promise<LabResult> =>
     validateResult(await labRequest('/api/lab/shadow', { method: 'POST', body: { trace }, timeoutMs: 180_000 })),
@@ -116,6 +116,7 @@ export function meanScore(scores: (number | null)[]): number | null {
  * missing evidence cannot look like an improvement.
  */
 export function scoreChange(scores: (number | null)[], baseline: (number | null)[]): { change: number; compared: number } | null {
+  if (scores.length !== baseline.length) return null
   const changes = scores.flatMap((score, i) => { const base = baseline[i] ?? null; return score === null || base === null ? [] : [score - base] })
   return changes.length ? { change: Math.round(changes.reduce((sum, change) => sum + change, 0) / changes.length), compared: changes.length } : null
 }

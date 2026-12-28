@@ -1,8 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Enterprise;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -48,7 +50,7 @@ public static class LabHistoryRedactor
     private const RegexOptions AnyCase = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     private static readonly Regex Url = new($@"https?://[^{Space}""'<>]+", AnyCase);
     private static readonly Regex UrlParts = new(
-        @"\A(https?)://(?:[^/?#\\]*@)?((?:(?-i:[^/?#@\\:\[\]\u0080-\uffff]+)|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?)(/[^?#]*)?(?:[?#].*)?\z",
+        @"\A(https?)://(?:[^/?#\\]*@)?((?:(?-i:[^/?#@\\:\[\]]+)|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?)(/[^?#]*)?(?:[?#].*)?\z",
         AnyCase | RegexOptions.Singleline);
     private static readonly Regex PathToken = new("[A-Za-z0-9_=-]{24,}");
     private static readonly Regex Scheme = new($"{Edge}(bearer|basic)[{Space}]+[^{Space}]+", AnyCase);
@@ -63,9 +65,14 @@ public static class LabHistoryRedactor
     public static string Redact(string value, params string[] secrets)
     {
         foreach (var secret in secrets) value = value.Replace(secret, Mask, StringComparison.Ordinal);
-        value = Url.Replace(value, match => UrlParts.Match(match.Value) is { Success: true, Groups: var parts }
-            ? $"{parts[1].Value}://{parts[2].Value}".ToLowerInvariant() + PathToken.Replace(parts[3].Success ? parts[3].Value : "/", Mask)
-            : "[REDACTED URL]");
+        value = Url.Replace(value, match =>
+        {
+            if (UrlParts.Match(match.Value) is not { Success: true, Groups: var parts }) return "[REDACTED URL]";
+            if (!Uri.TryCreate(match.Value, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return "[REDACTED URL]";
+            return $"{parts[1].Value}://{parts[2].Value}".ToLowerInvariant() +
+                PathToken.Replace(parts[3].Success ? parts[3].Value : "/", Mask);
+        });
         value = Scheme.Replace(value, "$1 " + Mask);
         value = Assignment.Replace(value, "$1=" + Mask);
         return Token.Replace(Prefixed.Replace(value, Mask), Mask);
@@ -120,10 +127,13 @@ public sealed class LabHistory
     private readonly ILogger<LabHistory> _logger;
     private readonly string _folder = "";
     private readonly string[] _secrets = [];
+    private readonly LabGatewayOptions _gateway;
 
-    public LabHistory(IOptions<LabHistoryOptions> options, IOptions<EnterpriseOptions> access, ILogger<LabHistory> logger)
+    public LabHistory(IOptions<LabHistoryOptions> options, IOptions<EnterpriseOptions> access, ILogger<LabHistory> logger,
+        IOptions<LabGatewayOptions>? gateway = null)
     {
         (_options, _logger) = (options.Value, logger);
+        _gateway = gateway?.Value ?? new LabGatewayOptions();
         if (!Enabled) return;
         if (!access.Value.RequiresApiKey)
             throw new InvalidOperationException("LabHistory:Path needs Enterprise:ApiKey or Enterprise:Users, because anyone could read the stored results otherwise.");
@@ -137,6 +147,16 @@ public sealed class LabHistory
     }
 
     public bool Enabled => !string.IsNullOrWhiteSpace(_options.Path);
+
+    private string[] Secrets() => _secrets.Cast<string?>()
+        .Concat(_gateway.Operations.Select(o => o.BearerToken))
+        .Append(_gateway.DirectLine.Secret)
+        .Concat(AgentProtocols.Secrets(_gateway))
+        .Concat(_gateway.Agents.SelectMany(a => a.Headers.Values))
+        .Where(s => !string.IsNullOrEmpty(s))
+        .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
+            JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) })
+        .Distinct(StringComparer.Ordinal).OrderByDescending(s => s.Length).ToArray();
 
     /// <summary>Records a finished result and returns it unchanged. A full or unreachable disk never costs the caller the result.</summary>
     public LabResult Record(LabResult result, EnterpriseCaller caller, string source = "run")
@@ -213,7 +233,7 @@ public sealed class LabHistory
         using var historyLock = AcquireLock();
         if (Find(record.Key) is null) return null;
         var annotation = new LabAnnotation(Guid.NewGuid().ToString("n"), request.Decision,
-            LabHistoryRedactor.Prose(request.Note ?? "", _secrets), caller.Name, DateTimeOffset.UtcNow);
+            LabHistoryRedactor.Prose(request.Note ?? "", Secrets()), caller.Name, DateTimeOffset.UtcNow);
         Write($"n-{record.Key}-{annotation.Id}.json", annotation);
         return annotation;
     }
@@ -229,28 +249,34 @@ public sealed class LabHistory
     }
 
     /// <summary>Reviewed inconclusive results as a suite: the latest pass or fail decision per experiment is its expected outcome.</summary>
-    public object LabelledCases() => new
+    public object LabelledCases()
     {
-        schemaVersion = 1,
-        tests = Files("n-*.json").ToLookup(Owner)
-            .SelectMany(files => Annotations(files).TakeLast(1).Select(review => (Record: Find(files.Key), Review: review)))
-            .Where(x => x.Record is not null && x.Review.Decision != "unclear")
-            .GroupBy(x => x.Record!.Experiment).Select(g => g.MaxBy(x => x.Review.CreatedAt))
-            .OrderByDescending(x => x.Review.CreatedAt).Take(100).Select(x => new
-            {
-                id = $"labelled-{x.Record!.Key[..12]}",
-                name = Cut(x.Record.Entry.Definition.Name, 120),
-                definition = x.Record.Entry.Definition,
-                baselineOutcome = x.Review.Decision,
-                baselineExecutionSource = x.Record.Source == "run" ? x.Record.Entry.Definition.Transport switch
+        var records = Files("r-*.json").Where(f => ValidCursor(Path.GetFileName(f)))
+            .ToLookup(f => Path.GetFileNameWithoutExtension(f)[^32..]);
+        return new
+        {
+            schemaVersion = 1,
+            tests = Files("n-*.json").ToLookup(Owner)
+                .SelectMany(files => Annotations(files).TakeLast(1).Select(review =>
+                    (Record: records[files.Key].Select(Read<LabHistoryRecord>).FirstOrDefault(), Review: review)))
+                .Where(x => x.Record is not null && x.Review.Decision != "unclear")
+                .GroupBy(x => x.Record!.Experiment).Select(g => g.MaxBy(x => x.Review.CreatedAt))
+                .OrderByDescending(x => x.Review.CreatedAt).Take(100).Select(x => new
                 {
-                    "simulation" => "backend-simulation",
-                    "gateway" => "gateway",
-                    "directline" => "directline",
-                    _ => null
-                } : null
-            }).ToArray()
-    };
+                    id = $"labelled-{x.Record!.Experiment}",
+                    name = Cut(x.Record.Entry.Definition.Name, 120),
+                    definition = x.Record.Entry.Definition,
+                    baselineOutcome = x.Review.Decision,
+                    baselineExecutionSource = x.Record.Source == "run" ? x.Record.Entry.Definition.Transport switch
+                    {
+                        "simulation" => "backend-simulation",
+                        "gateway" => "gateway",
+                        "directline" => "directline",
+                        _ => null
+                    } : null
+                }).ToArray()
+        };
+    }
 
     public LabHistoryRecord? Find(string key) => Files($"r-*-{key}.json").Select(Read<LabHistoryRecord>).FirstOrDefault();
 
@@ -258,7 +284,8 @@ public sealed class LabHistory
     {
         if (!Enabled) return false;
         using var historyLock = AcquireLock();
-        entry = entry with { Id = LabHistoryRedactor.Identifier(entry.Id, _secrets), Definition = LabHistoryRedactor.Definition(entry.Definition, _secrets) };
+        var secrets = Secrets();
+        entry = entry with { Id = LabHistoryRedactor.Identifier(entry.Id, secrets), Definition = LabHistoryRedactor.Definition(entry.Definition, secrets) };
         // The same result gets the same key whether this server ran it or a browser exported it.
         var key = Hash($"{entry.Id}|{entry.StartedAt.UtcDateTime:O}");
         var name = $"r-{entry.StartedAt.UtcTicks:x16}-{key}.json";
@@ -272,12 +299,13 @@ public sealed class LabHistory
     private LabReview Review(LabResult result)
     {
         var runs = result.Runs.Where(r => r.Outcome == "inconclusive").ToArray();
-        var response = _options.ReviewExcerpts ? LabHistoryRedactor.Prose(string.Join("\n\n", runs.Select(r => r.AgentResponse)), _secrets) : "";
+        var secrets = Secrets();
+        var response = _options.ReviewExcerpts ? LabHistoryRedactor.Prose(string.Join("\n\n", runs.Select(r => r.AgentResponse)), secrets) : "";
         return new(Cut(response, ExcerptLength), runs.SelectMany(run =>
             run.Assertions.Where(a => a.Outcome == "inconclusive").Select(a => (Id: a.Id, a.Detail))
                 .Concat(run.Faults.Where(f => f.State == "skipped" && !f.Detail.StartsWith("Not selected", StringComparison.Ordinal)).Select(f => (Id: f.Mode, f.Detail)))
-                .Select(x => new LabUndecided(LabHistoryRedactor.Identifier(x.Id, _secrets),
-                    LabHistoryRedactor.Prose(runs.Length > 1 ? $"{run.Label}: {x.Detail}" : x.Detail, _secrets)))).Take(100).ToArray());
+                .Select(x => new LabUndecided(LabHistoryRedactor.Identifier(x.Id, secrets),
+                    LabHistoryRedactor.Prose(runs.Length > 1 ? $"{run.Label}: {x.Detail}" : x.Detail, secrets)))).Take(100).ToArray());
     }
 
     private static List<string> Errors(LabHistoryEntry? entry)

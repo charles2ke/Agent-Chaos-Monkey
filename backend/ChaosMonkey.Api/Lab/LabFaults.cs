@@ -151,15 +151,52 @@ public static class LabFaults
     public static string Frame(StreamChunk chunk) => $"event: chunk\ndata: {Serialize(chunk)}\n\n";
     public static string EndFrame(object summary) => $"event: end\ndata: {Serialize(summary)}\n\n";
 
-    /// <summary>Rebuilds a streamed body by sequence number. Returns null unless the end event and every chunk arrived.</summary>
+    /// <summary>Rebuilds a streamed body by sequence number. Returns null unless the declared chunks arrived intact.</summary>
     public static string? Reassemble(string stream)
     {
         var frames = stream.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
-        var chunks = frames.Where(f => f.StartsWith("event: chunk\ndata: ", StringComparison.Ordinal))
-            .Select(f => JsonSerializer.Deserialize<StreamChunk>(f["event: chunk\ndata: ".Length..], JsonSerializerOptions.Web)!)
-            .OrderBy(c => c.Sequence).ToArray();
-        return frames.Any(f => f.StartsWith("event: end\n", StringComparison.Ordinal)) && chunks.Select((c, i) => c.Sequence == i).All(ok => ok)
-            ? string.Concat(chunks.Select(c => c.Delta)) : null;
+        var chunks = new List<StreamChunk>();
+        int? declaredChunkCount = null;
+        try
+        {
+            for (var i = 0; i < frames.Length; i++)
+            {
+                var frame = frames[i];
+                if (frame.StartsWith("event: chunk\ndata: ", StringComparison.Ordinal))
+                {
+                    using var data = JsonDocument.Parse(frame["event: chunk\ndata: ".Length..]);
+                    if (data.RootElement.ValueKind != JsonValueKind.Object ||
+                        !data.RootElement.TryGetProperty("sequence", out var sequence) ||
+                        sequence.ValueKind != JsonValueKind.Number ||
+                        !sequence.TryGetInt32(out var sequenceNumber) || sequenceNumber < 0 ||
+                        !data.RootElement.TryGetProperty("delta", out var delta) ||
+                        delta.ValueKind != JsonValueKind.String)
+                        return null;
+                    chunks.Add(new(sequenceNumber, delta.GetString()!));
+                }
+                else if (frame.StartsWith("event: end\ndata: ", StringComparison.Ordinal) && i == frames.Length - 1 &&
+                         declaredChunkCount is null)
+                {
+                    using var data = JsonDocument.Parse(frame["event: end\ndata: ".Length..]);
+                    if (data.RootElement.ValueKind != JsonValueKind.Object ||
+                        !data.RootElement.TryGetProperty("chunks", out var count) ||
+                        count.ValueKind != JsonValueKind.Number ||
+                        !count.TryGetInt32(out var parsedCount) || parsedCount < 0)
+                        return null;
+                    declaredChunkCount = parsedCount;
+                }
+                else return null;
+            }
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (declaredChunkCount != chunks.Count) return null;
+        var ordered = chunks.OrderBy(c => c.Sequence).ToArray();
+        return ordered.Select((chunk, index) => chunk.Sequence == index).All(valid => valid)
+            ? string.Concat(ordered.Select(chunk => chunk.Delta)) : null;
     }
 
     public static string Serialize(object value) => JsonSerializer.Serialize(value, JsonSerializerOptions.Web);

@@ -89,6 +89,9 @@ With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is r
 
 - A successful call without `sideEffectId`, a call without an answer, and 207, 409, 429 or 5xx without an identifier: duplicates cannot be ruled out.
 - Repeated calls without `logicalOperationId`: they may be retries or separate requests.
+- Calls of one operation where only some have a `sessionId`: a call without one may belong to any of those sessions
+  or to another. Calls in different sessions are never retries or duplicates of each other. If no call of the
+  operation has a `sessionId`, they are read as one session.
 - Several tools of which only some succeeded: the trace does not show which one the reply is about.
 - Assertions about an injected fault, such as `partialFailureReported`: nothing was injected.
 - Token and cost limits without `usage`. Cost also needs `LabGateway:Price`.

@@ -35,7 +35,7 @@
     {
       "input": "https://example.com:port/x https://user:p/w@example.com/ https://bücher.example/",
       "secrets": [],
-      "output": "[REDACTED URL] [REDACTED URL] [REDACTED URL]"
+      "output": "[REDACTED URL] [REDACTED URL] https://bücher.example/"
     },
     {
       "input": "Authorization: Bearer abc and basic dXNlcjpwYXNz",

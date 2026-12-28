@@ -37,7 +37,7 @@ export function TrialResults({ report, shownId, onShow, secrets = [] }: { report
         </tr>)}</tbody>
       </table></div>}
       {rows.some(row => row.wholeRun) && <p className="lab-hint">“{wholeRun}” counts what a run reported outside its assertions, such as a fault that was never delivered.</p>}
-      <p className="lab-hint">An inconclusive sample never counts as a pass. “Flaky” means that some samples passed and others did not. {definition.transport === 'simulation' ? 'The simulated agent is deterministic, so its trials always agree. Only live trials show how much your agent varies.' : 'Few samples leave a wide interval; run more trials before you trust a rate.'}</p>
+      <p className="lab-hint">An inconclusive sample never counts as a pass. “Flaky” means that some samples passed and others did not. {definition.transport === 'simulation' ? 'Scripted offline trials are deterministic; backend model runs can vary. Review the execution source before comparing rates.' : 'Few samples leave a wide interval; run more trials before you trust a rate.'}</p>
       <label>Evidence report shown below<select value={shownId ?? ''} onChange={event => { const next = results.find(result => result.id === event.target.value); if (next) onShow(next) }}>
         {results.map((result, index) => <option key={result.id} value={result.id}>Trial {index + 1} · {result.outcome}</option>)}
       </select></label>

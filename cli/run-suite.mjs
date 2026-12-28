@@ -155,7 +155,7 @@ try {
         const rows = gateTrials(summarizeTrials(test.definition, samples),
           { minPassRate, maxRateDrop, baseline: baseline.get(test.id) })
         const failed = rows.some(row => row.severity === 'critical' && row.gate === 'fail')
-        const uncertain = rows.some(row => row.gate === 'inconclusive')
+        const uncertain = rows.some(row => row.severity === 'critical' && row.gate === 'inconclusive')
         const outcome = failed ? 'fail' : uncertain ? 'inconclusive' : 'pass'
         criticalFailure ||= failed
         inconclusive ||= uncertain
@@ -180,11 +180,13 @@ try {
       console.log(`${redact(test.name)}: ${result.outcome}`)
     } catch (error) {
       infrastructureError = true
-      const message = ['TimeoutError', 'AbortError'].includes(error.name)
-        ? `Experiment exceeded the ${timeoutMs} ms runner timeout; no resilience conclusion was made.`
-        : 'Experiment could not complete. Check API availability, CHAOS_API_KEY, configuration, and the suite schema.'
+      const knownValidation = error.message === 'Matrix result does not identify which configured probe ran.'
+      const message = knownValidation ? error.message
+        : ['TimeoutError', 'AbortError'].includes(error.name)
+          ? `Experiment exceeded the ${timeoutMs} ms runner timeout; no resilience conclusion was made.`
+          : 'Experiment could not complete. Check API availability, CHAOS_API_KEY, configuration, and the suite schema.'
       results.push({ id: test.id, name: test.name, outcome: 'infrastructure-error', error: message })
-      console.error(`${redact(test.name)}: ${message}`)
+      console.error(`${redact(test.name)}: ${redact(message)}`)
     }
   }
 } catch (error) {

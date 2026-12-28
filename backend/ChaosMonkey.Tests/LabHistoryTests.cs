@@ -1,6 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
+using System.Text;
 using System.Text.Json;
+using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Enterprise;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Hosting;
@@ -40,6 +43,20 @@ public sealed class LabHistoryTests : IDisposable
             var client = CreateClient();
             if (key is not null) client.DefaultRequestHeaders.Add(EnterpriseExtensions.ApiKeyHeader, key);
             return client;
+        }
+    }
+
+    private sealed class TokenFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new TokenHandler());
+
+        private sealed class TokenHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"issued-short-token","expires_in":3600}""", Encoding.UTF8, "application/json")
+                });
         }
     }
 
@@ -134,7 +151,7 @@ public sealed class LabHistoryTests : IDisposable
         Assert.Equal("inconclusive", Entry(open).GetProperty("outcome").GetString());
         Assert.Equal(("fail", "ada"), (open.GetProperty("annotations")[0].GetProperty("decision").GetString(), open.GetProperty("annotations")[0].GetProperty("author").GetString()));
         var labelled = (await viewer.GetFromJsonAsync<JsonElement>("/api/lab/history/labelled-cases")).GetProperty("tests")[0];
-        Assert.Equal(("fail", $"labelled-{Key(open)[..12]}"), (labelled.GetProperty("baselineOutcome").GetString(), labelled.GetProperty("id").GetString()));
+        Assert.Equal(("fail", $"labelled-{open.GetProperty("experiment").GetString()}"), (labelled.GetProperty("baselineOutcome").GetString(), labelled.GetProperty("id").GetString()));
 
         Assert.Equal(HttpStatusCode.Forbidden, (await editor.DeleteAsync(path)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync(path)).StatusCode);
@@ -234,6 +251,52 @@ public sealed class LabHistoryTests : IDisposable
         var newest = Records(List(history))[0];
         Assert.Equal(("shadow", ""), (newest.GetProperty("source").GetString(), newest.GetProperty("review").GetProperty("response").GetString()));
         Assert.Equal("Wrote to [REDACTED].", newest.GetProperty("review").GetProperty("undecided")[0].GetProperty("detail").GetString());
+    }
+
+    [Fact]
+    public async Task Configured_and_later_issued_credentials_are_redacted_before_every_history_write()
+    {
+        const string secret = "secret/value+\"quoted\"", shortHeader = "xz+\"K";
+        var oauth = new OAuthClient { TokenUrl = "https://example.test/token", ClientId = "client", ClientSecret = secret };
+        var gateway = new LabGatewayOptions
+        {
+            Operations = [new() { BearerToken = "tool-secret-example", OAuth = oauth }],
+            DirectLine = new() { Secret = "directline-secret" },
+            Agents = [new AgentProfile { ApiKey = "agent-secret", Headers = new() { ["x-custom"] = "header-secret", ["x-short"] = shortHeader } }]
+        };
+        var history = new LabHistory(Options.Create(new LabHistoryOptions { Path = _folder }),
+            Options.Create(new EnterpriseOptions { ApiKey = Admin }), NullLogger<LabHistory>.Instance, Options.Create(gateway));
+
+        var issue = typeof(OAuthClient).GetMethod("GetTokenAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var issued = await (Task<string>)issue.Invoke(oauth, [new TokenFactory(), CancellationToken.None])!;
+        var jsonEncoded = JsonEncodedText.Encode(secret).ToString();
+        var quoted = JsonEncodedText.Encode(secret, System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString();
+        var urlEncoded = Uri.EscapeDataString(secret);
+        var shortJson = JsonEncodedText.Encode(shortHeader).ToString();
+        var shortUrl = Uri.EscapeDataString(shortHeader);
+        var leak = string.Join(" ", secret, jsonEncoded, quoted, urlEncoded, issued, "tool-secret-example",
+            "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl);
+        var entry = new LabHistoryEntry("imported", DateTimeOffset.UnixEpoch, Healthy with { Scenario = leak }, "inconclusive", [100], true);
+        var import = history.Import(JsonSerializer.SerializeToElement(new LabHistoryExport(1, [entry]), Json), Ada);
+        Assert.Equal(1, import.Imported);
+        var stored = history.Find(Key(Assert.Single(Records(List(history)))))!;
+        history.Annotate(stored, new("pass", leak), Ada);
+        history.Record(Result(1, "inconclusive", Healthy with { Scenario = leak }, leak), Ada);
+
+        static IEnumerable<string> Strings(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.String => [value.GetString()!],
+            JsonValueKind.Object => value.EnumerateObject().SelectMany(p => Strings(p.Value)),
+            JsonValueKind.Array => value.EnumerateArray().SelectMany(Strings),
+            _ => []
+        };
+        var persisted = string.Join("\n", Directory.GetFiles(_folder, "*.json").SelectMany(file =>
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(file));
+            return Strings(document.RootElement).ToArray();
+        }));
+        foreach (var credential in new[] { secret, jsonEncoded, quoted, urlEncoded, issued, "tool-secret-example", "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl })
+            Assert.DoesNotContain(credential, persisted);
     }
 
     [Fact]
@@ -391,6 +454,7 @@ public sealed class LabHistoryTests : IDisposable
         var second = Open(2, first.Entry.Definition with { AgentVersion = "v2" });
         var unclear = Open(3, Healthy with { Name = "Unclear" });
         history.Annotate(first, new("pass"), Ada);
+        var originalId = JsonSerializer.SerializeToElement(history.LabelledCases(), Json).GetProperty("tests")[0].GetProperty("id").GetString();
         history.Annotate(second, new("pass"), Ada);
         history.Annotate(second, new("fail", "Looked again."), Ada);
         history.Annotate(unclear, new("pass"), Ada);
@@ -398,6 +462,8 @@ public sealed class LabHistoryTests : IDisposable
 
         Assert.Equal(first.Experiment, second.Experiment);
         var labelled = Assert.Single(JsonSerializer.SerializeToElement(history.LabelledCases(), Json).GetProperty("tests").EnumerateArray());
+        Assert.Equal($"labelled-{first.Experiment}", originalId);
+        Assert.Equal(originalId, labelled.GetProperty("id").GetString());
         Assert.Equal(("fail", 120), (labelled.GetProperty("baselineOutcome").GetString(), labelled.GetProperty("name").GetString()!.Length));
         Assert.Equal("backend-simulation", labelled.GetProperty("baselineExecutionSource").GetString());
     }

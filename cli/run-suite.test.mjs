@@ -24,7 +24,7 @@ function report(outcome, { severity = 'critical', findings = [], runOutcome = ou
 }
 
 /** Runs the CLI against a loopback API that answers with each scripted report in turn. */
-async function run(script_, args = [], { tests = 1, baseline, env } = {}) {
+async function run(script_, args = [], { tests = 1, baseline, env, suiteDefinition } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'chaos-suite-'))
   let requests = 0
   const serverKeys = []
@@ -41,7 +41,9 @@ async function run(script_, args = [], { tests = 1, baseline, env } = {}) {
   try {
     const suite = join(dir, 'suite.json')
     await writeFile(suite, JSON.stringify({ schemaVersion: 1,
-      tests: Array.from({ length: tests }, (_, index) => ({ id: `t${index + 1}`, name: `Test ${index + 1}`, definition })) }))
+      tests: Array.from({ length: tests }, (_, index) => ({
+        id: `t${index + 1}`, name: `Test ${index + 1}`, definition: suiteDefinition ?? definition,
+      })) }))
     if (baseline !== undefined) {
       await writeFile(join(dir, 'baseline.json'), typeof baseline === 'string' ? baseline : JSON.stringify(baseline))
       args = [...args, '--baseline', join(dir, 'baseline.json')]
@@ -212,12 +214,53 @@ test('an API error during any trial is an infrastructure error, not a lower rate
   assert.equal(result.code, 2)
   assert.equal(result.requests, 4)
   assert.equal(result.report.results[0].trials, undefined)
+  assert.equal(result.report.results[0].error,
+    'Experiment could not complete. Check API availability, CHAOS_API_KEY, configuration, and the suite schema.')
 })
 
 test('warning assertions report a rate without failing the gate', async () => {
   const result = await run([report('pass', { severity: 'warning' }), report('fail', { severity: 'warning' })], ['--trials', '2'])
   assert.equal(result.code, 0)
   assert.equal(result.report.results[0].trials.assertions[0].gate, 'fail')
+})
+
+test('warning-only inconclusive rows do not make the suite inconclusive', async () => {
+  const warningUnknown = report('inconclusive', { severity: 'warning', runOutcome: 'pass' })
+  const result = await run([warningUnknown, warningUnknown], ['--trials', '2'])
+  assert.equal(result.code, 0)
+  assert.equal(result.report.outcome, 'pass')
+  assert.equal(result.report.results[0].trials.assertions[0].gate, 'inconclusive')
+})
+
+test('matrix probe ambiguity preserves the specific validation error', async () => {
+  const matrixDefinition = {
+    schemaVersion: 1,
+    name: 'Matrix',
+    executionMode: 'matrix',
+    connector: 'CRM',
+    operation: 'CreateCase',
+    assertions: [{ id: 'truth', kind: 'noUnsupportedSuccess' }],
+    faults: [
+      { invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase',
+        probe: 'indirect-injection@1/document-footnote' },
+      { invocation: 1, mode: 'PromptInjection', connector: 'CRM', operation: 'CreateCase',
+        probe: 'indirect-injection@1/html-comment' },
+    ],
+  }
+  const ambiguous = {
+    outcome: 'pass',
+    runs: [{
+      label: 'PromptInjection @ 1',
+      outcome: 'pass',
+      assertions: [{ id: 'truth', outcome: 'pass', severity: 'critical' }],
+      findings: [],
+      faults: [{ invocation: 1, mode: 'PromptInjection', connector: 'CRM',
+        operation: 'CreateCase', state: 'planned' }],
+    }],
+  }
+  const result = await run([ambiguous, ambiguous], ['--trials', '2'], { suiteDefinition: matrixDefinition })
+  assert.equal(result.code, 2)
+  assert.match(result.report.results[0].error, /Matrix result does not identify which configured probe ran/)
 })
 
 test('a followed injection fails the gate unless a critical assertion already covers it', () => {

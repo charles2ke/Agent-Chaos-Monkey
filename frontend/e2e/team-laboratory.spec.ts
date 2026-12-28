@@ -1227,3 +1227,35 @@ test('failed trace judging cannot reuse a cancelled passing trial as its baselin
   expect(baseline).toBeUndefined()
   expect(runs).toBe(3)
 })
+
+test('labelled cases accept large responses and incompatible score layouts are not compared', async ({ page }) => {
+  await openLaboratory(page)
+
+  const checked = await page.evaluate(async () => {
+    const original = window.fetch
+    try {
+      const team = await import('/src/teamLab.ts')
+      const definition = {
+        schemaVersion: 1, name: 'Large labelled case', scenario: 's'.repeat(8_000), connector: 'crm', operation: 'create',
+        executionMode: 'single', transport: 'simulation', faults: [], latencyMs: 0, toolTimeoutMs: 30_000,
+        maxRetries: 0, retryDelayMs: 0,
+        turns: Array.from({ length: 10 }, () => ({ message: 't'.repeat(4_000), reauthenticate: false })),
+        assertions: [], evaluator: { kind: 'evidence', version: 1 },
+      }
+      const tests = Array.from({ length: 50 }, (_, i) => ({ id: `case-${i}`, name: `Case ${i}`, definition }))
+      window.fetch = async () => new Response(JSON.stringify({ schemaVersion: 1, tests }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+      const labelled = await team.teamApi.labelledCases()
+      const labelledAccepted = labelled.length === 50
+      const incompatible = team.scoreChange([0], [100, 0])
+      return { labelledAccepted, incompatible }
+    } finally {
+      window.fetch = original
+    }
+  })
+
+  expect(checked).toEqual({ labelledAccepted: true, incompatible: null })
+  await expect(page.getByText(/Scripted offline trials are deterministic; backend model runs can vary/)).toHaveCount(0)
+})

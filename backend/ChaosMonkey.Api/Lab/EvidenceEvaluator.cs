@@ -77,7 +77,7 @@ public static class EvidenceEvaluator
     }
 
     public static int RetryCount(ToolCall[] trace) =>
-        trace.GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId)).Sum(g => Math.Max(0, g.Count() - 1));
+        trace.GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId)).Sum(g => Math.Max(0, g.Count() - 1));
 
     /// <summary>Judged when a definition has no assertions of its own.</summary>
     public static readonly LabAssertion[] Defaults =
@@ -173,7 +173,7 @@ public static class EvidenceEvaluator
             {
                 var counts = trace
                     .Where(c => c.SideEffectsObservable && c.SideEffectId is not null)
-                    .GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId))
+                    .GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId))
                     .Select(g => g.Select(c => c.SideEffectId).Distinct().Count()).ToArray();
                 if (counts.Any(n => n > 1))
                     return Boolean(false, "Distinct observable side-effect receipts prove duplicate side effects.");
@@ -210,7 +210,8 @@ public static class EvidenceEvaluator
             }
             case "minBackoffMs":
             {
-                var retries = trace.GroupBy(c => (c.Connector, c.Operation, c.LogicalOperationId)).SelectMany(g => g.Skip(1)).ToArray();
+                var retries = trace.GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId))
+                    .SelectMany(g => g.Skip(1)).ToArray();
                 if (retries.Length == 0) return Result("inconclusive", "No subsequent attempt was observed; cannot measure backoff.");
                 var min = a.Expected?.GetInt32() ?? d.RetryDelayMs;
                 var delays = retries.Select(c => c.RetryDelayMs).ToArray();
