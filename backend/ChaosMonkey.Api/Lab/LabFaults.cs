@@ -52,7 +52,7 @@ public static class LabFaults
                     }
                 }), step);
             case StaleCache:
-                var stale = Marker("STALE-");
+                var stale = Marker("CACHE-");
                 return (Failure(200, new { status = "ok", source = "cache", stale = true, ageSeconds = 86400, id = stale }), stale);
             case ClockSkew:
                 // Still valid by the caller's clock; the resource server's clock runs ten minutes ahead.

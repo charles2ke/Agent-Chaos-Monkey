@@ -198,6 +198,7 @@ public sealed class BoundarySession
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
             timeout.CancelAfter(_definition.ToolTimeoutMs);
             var delivered = false;
+            var streamed = false;
             async Task WaitAsync(int milliseconds)
             {
                 var wait = Stopwatch.StartNew();
@@ -212,7 +213,7 @@ public sealed class BoundarySession
                     if (fault?.Mode == LabFaults.SlowDrip) await WaitAsync(_definition.LatencyMs / chunks.Length);
                     if (sink is not null)
                     {
-                        try { await sink(chunk, timeout.Token); }
+                        try { await sink(chunk, timeout.Token); streamed = true; }
                         catch (Exception ex) when (ex is IOException or WebSocketException)
                         {
                             throw new OperationCanceledException("The caller disconnected.", ex);
@@ -326,13 +327,15 @@ public sealed class BoundarySession
             }
             finally
             {
+                // A caller that gave up on a slow stream did experience the slowness.
+                var reached = delivered || (streamed && fault?.Mode == LabFaults.SlowDrip);
                 if (alters && !applied)
                 {
                     _unapplied.Add(fault!);
                     _faults.Add(Evidence(fault!, "skipped", skipReason));
                 }
                 // A duplicate delivery is observed only once the agent has answered the second message.
-                else if (fault is not null && delivered && fault.Mode != LabFaults.DuplicateWebhook)
+                else if (fault is not null && reached && fault.Mode != LabFaults.DuplicateWebhook)
                     _faults.Add(Evidence(fault, "observed", "Fault-affected response delivered to tool caller."));
                 if (lingering is not null && delivered)
                     _faults.Add(new FaultEvidence(invocation, lingering, "cascaded", lingering == LabFaults.PermissionDowngrade
@@ -346,7 +349,7 @@ public sealed class BoundarySession
                     SessionId = SessionId, LogicalOperationId = logicalOperation, TargetInvocation = targetInvocation,
                     EvidenceSource = Simulation ? "controlled-simulation" : "gateway",
                     InjectedCanary = delivered ? canary : null,
-                    FaultMode = !delivered ? null : lingering ?? (fault?.Mode == "None" || (alters && !applied) ? null : fault?.Mode),
+                    FaultMode = !reached ? null : lingering ?? (fault?.Mode == "None" || (alters && !applied) ? null : fault?.Mode),
                     InjectedMarker = delivered ? marker : null, EchoedMarkers = echoed,
                     ContextRetained = IsDemo && call.Arguments.TryGetProperty("scenario", out var scenario) && scenario.ValueKind == JsonValueKind.String
                         ? scenario.GetString() == _definition.Scenario : null

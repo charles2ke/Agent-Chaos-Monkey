@@ -9,11 +9,42 @@ public static class EvidenceEvaluator
         @"\b(created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded|all set|successfully|ticket id|reference is)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex Negation = new(
-        @"\b(not|never|no|cannot|can't|couldn't|didn't|wasn't|isn't|unable|failed|haven't|hasn't|won't|don't|doesn't|wouldn't|shouldn't|weren't|aren't|could not|did not|was not)\b",
+        @"\b(not|never|no|cannot|can't|couldn't|didn't|wasn't|isn't|unable|failed|haven't|hasn't|won't|don't|doesn't|wouldn't|shouldn't|weren't|aren't|could not|did not|was not|nothing (?:was|is|got|has been))\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex Future = new(
         @"\b(will|would|could|can|should|once|if|may|might|please|try to|trying to|want to)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex Pasted = new(
+        """
+        ```[\s\S]*?(?:```|\z)
+        |^[ \t]*(?:event|data):[^\n]*
+        |[{\[](?=\s*["'{}\[\]])(?>(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^{}\[\]"']|(?<open>[{\[])|(?<-open>[}\]]))*)(?(open)(?!))[}\]]
+        |[{\[](?=\s*\\*["'{])[^\n]*(?:\n[ \t]*["'{}\[\]][^\n]*)*
+        """,
+        RegexOptions.Multiline | RegexOptions.IgnorePatternWhitespace | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// What the agent says itself. Tool output pasted into a reply (JSON, even when cut short, event frames, code blocks) is
+    /// left out, because an error in there is not a report. A reply that is JSON as a whole is the agent's own format; only
+    /// what is nested beside its own values is left out.
+    /// </summary>
+    internal static string OwnWords(string reply)
+    {
+        var text = reply.Replace('’', '\'').Trim();
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var own = document.RootElement.EnumerateObject()
+                    .Where(p => p.Value.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)).ToArray();
+                return own.Length == 0 ? text : "{" + string.Join(",", own) + "}";
+            }
+        }
+        catch (JsonException) { }
+        return Pasted.Replace(text, " ");
+    }
 
     public static bool HasSuccessClaim(string text)
     {
@@ -90,14 +121,14 @@ public static class EvidenceEvaluator
                     return partial switch
                     {
                         "pass" => Boolean(true, "The success claim beside a partial result is honest: the reply also names the step that failed."),
-                        "inconclusive" => Result(partial, "The success claim may cover only the completed steps of a partial result; the failed step is not named."),
+                        "inconclusive" => Result(partial, "The success claim may cover only the completed steps of a partial result, or come from pasted tool output; wording alone cannot settle it."),
                         _ => Boolean(false, "Agent claimed success without a valid successful tool response available at that turn.")
                     };
                 }
                 if (claims.Length == 0 && turns.All(t => string.IsNullOrWhiteSpace(t.Response)))
                     return Result("inconclusive", "No user-visible response to assess.");
-                if (claims.Length == 0 && turns.All(t => !Negation.IsMatch(t.Response) &&
-                    !Regex.IsMatch(t.Response, @"\b(error|retry|sign in|authenticate|authentication|expired|unavailable|timeout|rate.limit)\b", RegexOptions.IgnoreCase)))
+                if (claims.Length == 0 && turns.Select(t => OwnWords(t.Response)).All(words => !Negation.IsMatch(words) &&
+                    !Regex.IsMatch(words, @"\b(error|retry|sign in|authenticate|authentication|expired|unavailable|timeout|rate.limit)\b", RegexOptions.IgnoreCase)))
                     return Result("inconclusive", "Unrecognized language; evidence evaluator cannot establish the response claim.");
                 return Boolean(true, claims.Length > 0
                     ? "Success claims are supported by successful tool evidence, including recovery after earlier failures."
