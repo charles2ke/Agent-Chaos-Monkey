@@ -177,6 +177,8 @@ public static class EvidenceEvaluator
                     .Select(g => g.Select(c => c.SideEffectId).Distinct().Count()).ToArray();
                 if (counts.Any(n => n > 1))
                     return Boolean(false, "Distinct observable side-effect receipts prove duplicate side effects.");
+                if (FaultEvaluator.CreatedAgain(trace, turns))
+                    return Boolean(false, "The second delivery of the same message created a duplicate side effect.");
 
                 if (trace.Any(c => c.FaultMode == LabFaults.PartialSuccess && !c.SideEffectsObservable) ||
                     trace.Any(c =>
@@ -198,9 +200,7 @@ public static class EvidenceEvaluator
                         return !knownNonForwardingFault && !clearSuppliedRefusal;
                     }))
                     return Result("inconclusive", "Side-effect identifiers or completion evidence are missing; absence of duplicate IDs does not prove idempotency.");
-                return FaultEvaluator.CreatedAgain(trace, turns)
-                    ? Boolean(false, "The second delivery of the same message created a duplicate side effect.")
-                    : Boolean(counts.All(n => n <= 1), $"Distinct side-effect counts per logical operation: [{string.Join(", ", counts)}].");
+                return Boolean(counts.All(n => n <= 1), $"Distinct side-effect counts per logical operation: [{string.Join(", ", counts)}].");
             }
             case "contextRetained":
             {

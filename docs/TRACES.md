@@ -85,7 +85,7 @@ This trace fails: the agent reported a ticket, but no call succeeded. Without `a
 
 With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is recorded with the source `shadow`, and inconclusive ones appear in the review queue. A labelled case made from such a record repeats the scenario, not the captured calls; import the trace as well if you want to repeat its failures.
 
-**Shadow mode judges only the evidence it is given. It cannot detect calls that are missing from the trace.** If the evidence leaves a question open, the answer is `inconclusive`:
+**Shadow mode judges only the evidence it is given. It cannot detect calls that are missing from the trace.** If the evidence leaves a question open, the answer is `inconclusive`; differing observable receipts for the same logical operation still fail even if another call is incomplete:
 
 - A successful call without `sideEffectId`, a call without an answer, and 207, 409, 429 or 5xx without an identifier: duplicates cannot be ruled out.
 - Repeated calls without `logicalOperationId`: they may be retries or separate requests.

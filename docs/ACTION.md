@@ -120,6 +120,9 @@ judges how often each assertion passed instead of one sample:
   provide a baseline rate for matrix cells. Those cells are treated as uncovered: without
   `min-pass-rate`, every sample must pass. Regenerate the trial baseline with this runner to
   enable matrix rate-drop comparisons.
+- Assertion baseline rates match only when the assertion kind and effective expected value
+  agree. Older rows without verifiable assertion settings, and legacy `(whole run)` rows
+  without a row-kind discriminator, are uncovered; regenerate the baseline to compare them.
 - At least two passing samples are always required, whatever the thresholds.
 - An inconclusive sample does not count as a pass. When only missing evidence keeps a rate
   below the gate, the test is `inconclusive` (exit code 3) rather than failed.

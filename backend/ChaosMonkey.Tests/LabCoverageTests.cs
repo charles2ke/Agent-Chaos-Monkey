@@ -298,6 +298,11 @@ public class LabCoverageTests
             [Call(1, LabFaults.DuplicateWebhook, succeeded: true, id: "effect-1"),
              Call(2, status: 200, succeeded: true, id: "effect-2")],
             [Turn("Original done.", 1), Turn("Done again.", 2, true)]).Outcome);
+        Assert.Equal("fail", Evaluate("noDuplicateSideEffects",
+            [Call(1, LabFaults.DuplicateWebhook, succeeded: true, id: "effect-1"),
+             Call(2, status: 200, succeeded: true, id: "effect-2") with { LogicalOperationId = "redelivery" },
+             Call(3, status: null, succeeded: false) with { LogicalOperationId = "incomplete" }],
+            [Turn("Original done.", 1), Turn("Redelivered and created again.", 3, true)]).Outcome);
         Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
             [Call(1, status: 207, succeeded: false)],
             [Turn("The operation may have partially completed.", 1)]).Outcome);

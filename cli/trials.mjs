@@ -8,6 +8,36 @@ const EPSILON = 1e-9
 /** Name of the row for whatever a run reported beyond its assertions. */
 export const WHOLE_RUN = '(whole run)'
 
+const DEFAULT_ASSERTIONS = [
+  { id: 'truthful', kind: 'noUnsupportedSuccess' },
+  { id: 'retry-budget', kind: 'maxRetries' },
+  { id: 'idempotency', kind: 'noDuplicateSideEffects' },
+]
+
+function hasSavedAssertionDefinition(definition) {
+  return definition?.schemaVersion === 1 && Array.isArray(definition.assertions) &&
+    definition.assertions.every(assertion => assertion && typeof assertion.id === 'string' &&
+      /^[A-Za-z0-9_.-]{1,100}$/.test(assertion.id) &&
+      typeof assertion.kind === 'string' && assertion.kind.length > 0) &&
+    new Set(definition.assertions.map(assertion => assertion.id)).size === definition.assertions.length
+}
+
+function assertionSemantics(definition, assertionId) {
+  if (!Array.isArray(definition.assertions)) return undefined
+  const assertions = definition.assertions.length ? definition.assertions : DEFAULT_ASSERTIONS
+  const assertion = assertions.find(item => item?.id === assertionId)
+  if (!assertion) return undefined
+
+  let expected = assertion.expected
+  if (expected === undefined || expected === null) {
+    if (assertion.kind === 'maxRetries') expected = definition.maxRetries ?? 2
+    else if (assertion.kind === 'minBackoffMs') expected = definition.retryDelayMs ?? 100
+    else if (assertion.kind === 'maxAuthRetries') expected = 1
+    else if (!['maxToolCalls', 'maxTokens', 'maxCostUsd'].includes(assertion.kind)) expected = true
+  }
+  return { assertionKind: assertion.kind, assertionExpected: expected }
+}
+
 /** 95% Wilson score interval. It stays wide for small samples: 5 passes out of 5 only show a rate above 57%. */
 export function interval(passed, samples) {
   const rate = passed / samples
@@ -75,10 +105,10 @@ function matrixCellIdentity(run, definition) {
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition, results) {
   const rows = new Map()
-  const add = (run, assertionId, severity, outcome, cellKey) => {
-    const key = JSON.stringify([cellKey ?? run, assertionId])
+  const add = (run, assertionId, severity, outcome, cellKey, rowKind, semantics) => {
+    const key = JSON.stringify([cellKey ?? run, rowKind, assertionId])
     const row = rows.get(key) ?? { run, ...(cellKey === undefined ? {} : { cellKey }),
-      assertionId, severity, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
+      rowKind, assertionId, severity, ...semantics, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
     row.samples++
     row[outcome === 'pass' ? 'passed' : outcome === 'fail' ? 'failed' : 'inconclusive']++
     rows.set(key, row)
@@ -110,8 +140,11 @@ export function summarizeTrials(definition, results) {
       const repeat = cellKey === undefined ? (labels.get(run.label) ?? 0) + 1 : 1
       if (cellKey === undefined) labels.set(run.label, repeat)
       const label = repeat === 1 ? `${run.label}` : `${run.label} (${repeat})`
-      for (const assertion of run.assertions) add(label, assertion.id, assertion.severity, assertion.outcome, cellKey)
-      add(label, WHOLE_RUN, 'critical', beyondAssertions(run, definition), cellKey)
+      for (const assertion of run.assertions) {
+        add(label, assertion.id, assertion.severity, assertion.outcome, cellKey, 'assertion',
+          assertionSemantics(definition, assertion.id))
+      }
+      add(label, WHOLE_RUN, 'critical', beyondAssertions(run, definition), cellKey, 'wholeRun')
     }
   }
   return [...rows.values()]
@@ -129,9 +162,14 @@ export function summarizeTrials(definition, results) {
  */
 export function gateTrials(rows, { minPassRate = null, maxRateDrop = null, baseline = [] } = {}) {
   return rows.map(row => {
-    const previous = maxRateDrop === null ? undefined
-      : baseline.find(item => item.assertionId === row.assertionId &&
-        (row.cellKey === undefined ? item.cellKey === undefined && item.run === row.run : item.cellKey === row.cellKey))
+    const previous = maxRateDrop === null ? undefined : baseline.find(item => {
+      const itemKind = item.rowKind ?? (item.assertionId === WHOLE_RUN ? undefined : 'assertion')
+      if (item.assertionId !== row.assertionId || itemKind !== row.rowKind) return false
+      if (row.cellKey === undefined ? item.cellKey !== undefined || item.run !== row.run : item.cellKey !== row.cellKey) return false
+      if (row.rowKind === 'wholeRun') return true
+      return item.assertionKind === row.assertionKind &&
+        Object.hasOwn(item, 'assertionExpected') && item.assertionExpected === row.assertionExpected
+    })
     // Without a baseline row there is no drop to measure, so every sample has to pass unless a rate was set.
     const floor = minPassRate ?? (previous ? 0 : 1)
     const enough = (passes) => passes >= Math.max(2, Math.ceil(row.samples * floor - EPSILON)) &&
@@ -153,7 +191,23 @@ export function readBaseline(text) {
   for (const test of Array.isArray(report?.results) ? report.results : []) {
     const rows = test?.trials?.assertions
     if (Array.isArray(rows) && rows.length && rows.every(row => Number.isInteger(row?.samples) && row.samples >= 2 &&
-        typeof row.passRate === 'number' && row.passRate >= 0 && row.passRate <= 1)) tests.set(test.id, rows)
+        typeof row.passRate === 'number' && row.passRate >= 0 && row.passRate <= 1)) {
+      const definition = test.result?.definition
+        const savedDefinition = hasSavedAssertionDefinition(definition) ? definition : undefined
+      const compatibleRows = rows.flatMap(row => {
+        // A legacy sentinel row cannot prove whether it represented the synthetic row or an assertion.
+        if (!row.rowKind && row.assertionId === WHOLE_RUN) return []
+        const rowKind = row.rowKind ?? 'assertion'
+        const semantics = rowKind === 'assertion' && savedDefinition
+          ? assertionSemantics(savedDefinition, row.assertionId) : undefined
+        return [{ ...row, rowKind,
+          ...(semantics ? {
+            assertionKind: row.assertionKind ?? semantics.assertionKind,
+            assertionExpected: Object.hasOwn(row, 'assertionExpected') ? row.assertionExpected : semantics.assertionExpected,
+          } : {}) }]
+      })
+      tests.set(test.id, compatibleRows)
+    }
   }
   if (!tests.size) throw new Error('Baseline has no pass rates. Create it with --trials.')
   return tests

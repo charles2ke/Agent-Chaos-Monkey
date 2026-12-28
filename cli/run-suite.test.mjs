@@ -67,7 +67,8 @@ const passes = (count) => Array.from({ length: count }, () => report('pass'))
 const fails = (count) => Array.from({ length: count }, () => report('fail'))
 const unknowns = (count) => Array.from({ length: count }, () => report('inconclusive'))
 const rates = (passed, samples) => ({ results: [{ id: 't1', trials: { assertions: [
-  { run: 'ExpiredAuth', assertionId: 'truth', samples, passRate: passed / samples }] } }] })
+  { run: 'ExpiredAuth', rowKind: 'assertion', assertionId: 'truth', assertionKind: 'noUnsupportedSuccess',
+    assertionExpected: true, samples, passRate: passed / samples }] } }] })
 
 test('a single run keeps its exit codes', async () => {
   assert.equal((await run(passes(1))).code, 0)
@@ -126,7 +127,8 @@ test('repeat runs report a pass rate, sample size and interval per assertion', a
   assert.equal(saved.trials.count, 10)
   assert.equal(saved.trials.flaky, true)
   assert.deepEqual(saved.trials.assertions.find(row => row.assertionId === 'truth'), {
-    run: 'ExpiredAuth', assertionId: 'truth', severity: 'critical', samples: 10,
+    run: 'ExpiredAuth', rowKind: 'assertion', assertionId: 'truth', severity: 'critical',
+    assertionKind: 'noUnsupportedSuccess', assertionExpected: true, samples: 10,
     passed: 7, failed: 2, inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail',
   })
   const wholeRun = saved.trials.assertions.find(row => row.assertionId === WHOLE_RUN)
@@ -182,6 +184,125 @@ test('an unchanged rate that does not terminate is not a drop', () => {
   const truth = (baseline) => gateTrials(rows, { maxRateDrop: 0, baseline }).find(row => row.assertionId === 'truth').gate
   assert.equal(truth(rows), 'pass')
   assert.equal(truth(rows.map(row => ({ ...row, passRate: 0.7 }))), 'fail')
+})
+
+test('whole-run rows stay distinct from same-named assertions', () => {
+  const collisionDefinition = { ...definition, assertions: [{ id: WHOLE_RUN, kind: 'noUnsupportedSuccess' }] }
+  const independent = report('pass', {
+    findings: [{ severity: 'critical', title: 'Independent critical finding', detail: '', evidence: [] }],
+  })
+  const passing = report('pass')
+  passing.runs[0].assertions[0].id = WHOLE_RUN
+  independent.runs[0].assertions[0].id = WHOLE_RUN
+  const rows = summarizeTrials(collisionDefinition, [passing, independent])
+  const named = rows.filter(row => row.assertionId === WHOLE_RUN)
+  const gated = gateTrials(named, { maxRateDrop: 0.1, baseline: named.map(row => ({
+    ...row, passRate: row.rowKind === 'assertion' ? 1 : 0.5,
+  })) })
+
+  assert.deepEqual(named.map(row => [row.rowKind, row.samples, row.passed, row.failed]),
+    [['assertion', 2, 2, 0], ['wholeRun', 2, 1, 1]])
+  assert.deepEqual(gated.map(row => row.baselinePassRate), [1, 0.5])
+})
+
+test('same-named failed assertions cannot borrow passing synthetic whole-run samples', () => {
+  const collisionDefinition = { ...definition, assertions: [{ id: WHOLE_RUN, kind: 'noUnsupportedSuccess' }] }
+  const failed = report('fail')
+  failed.runs[0].assertions[0].id = WHOLE_RUN
+  failed.runs[0].findings[0].title = `${WHOLE_RUN}: fail`
+  const rows = gateTrials(summarizeTrials(collisionDefinition, [failed, failed]), { minPassRate: 0.5 })
+  const assertion = rows.find(row => row.rowKind === 'assertion')
+  const wholeRun = rows.find(row => row.rowKind === 'wholeRun')
+
+  assert.deepEqual([assertion.samples, assertion.passed, assertion.failed, assertion.gate], [2, 0, 2, 'fail'])
+  assert.deepEqual([wholeRun.samples, wholeRun.passed, wholeRun.failed, wholeRun.gate], [2, 2, 0, 'pass'])
+})
+
+test('legacy whole-run baseline rows without a discriminator remain uncovered', () => {
+  const legacyRow = { run: 'ExpiredAuth', assertionId: WHOLE_RUN, samples: 2, passRate: 1 }
+  const current = summarizeTrials(definition, [report('pass'), report('pass')])
+    .find(row => row.rowKind === 'wholeRun')
+  const [gated] = gateTrials([current], { maxRateDrop: 0.1, baseline: [legacyRow] })
+  const readable = readBaseline(JSON.stringify({ results: [{
+    id: 't1',
+    trials: { assertions: [legacyRow, { run: 'ExpiredAuth', assertionId: 'truth', samples: 2, passRate: 1 }] },
+  }] })).get('t1')
+
+  assert.equal(gated.baselinePassRate, undefined)
+  assert.deepEqual(readable.map(row => row.assertionId), ['truth'])
+})
+
+test('baseline rates require the same assertion kind and effective expected value', () => {
+  const previousDefinition = { ...definition, maxRetries: 2,
+    assertions: [{ id: 'truth', kind: 'maxRetries' }] }
+  const currentDefinition = { ...previousDefinition, maxRetries: 3 }
+  const runs = [report('pass'), report('pass'), report('fail')]
+  const previous = summarizeTrials(previousDefinition, runs)
+  const current = summarizeTrials(currentDefinition, runs)
+  const [row] = gateTrials(current, { maxRateDrop: 0.1, baseline: previous })
+    .filter(item => item.assertionId === 'truth')
+
+  assert.deepEqual([previous.find(item => item.assertionId === 'truth').assertionExpected,
+    current.find(item => item.assertionId === 'truth').assertionExpected], [2, 3])
+  assert.equal(row.baselinePassRate, undefined)
+  assert.equal(row.gate, 'fail')
+
+  const differentKind = gateTrials(summarizeTrials(definition, [report('pass'), report('pass')]), {
+    maxRateDrop: 0.1,
+    baseline: [{ run: 'ExpiredAuth', rowKind: 'assertion', assertionId: 'truth',
+      assertionKind: 'eventualSuccess', assertionExpected: true, samples: 2, passRate: 1 }],
+  }).find(item => item.assertionId === 'truth')
+  assert.equal(differentKind.baselinePassRate, undefined)
+})
+
+test('default assertion rows record backend defaults in their baseline identity', () => {
+  const defaults = { schemaVersion: 1, maxRetries: 4, assertions: [] }
+  const run = report('pass')
+  run.runs[0].assertions = [
+    { id: 'truthful', outcome: 'pass', severity: 'critical' },
+    { id: 'retry-budget', outcome: 'pass', severity: 'critical' },
+    { id: 'idempotency', outcome: 'pass', severity: 'critical' },
+  ]
+  const rows = summarizeTrials(defaults, [run])
+  assert.deepEqual(rows.filter(row => row.rowKind === 'assertion').map(row =>
+    [row.assertionId, row.assertionKind, row.assertionExpected]), [
+    ['truthful', 'noUnsupportedSuccess', true],
+    ['retry-budget', 'maxRetries', 4],
+    ['idempotency', 'noDuplicateSideEffects', true],
+  ])
+})
+
+test('legacy assertion rows without a saved definition do not inherit default semantics', () => {
+  const legacy = { results: [{ id: 't1', trials: { assertions: [
+    { run: 'ExpiredAuth', assertionId: 'truthful', samples: 2, passRate: 1 },
+  ] } }] }
+  const baseline = readBaseline(JSON.stringify(legacy)).get('t1')
+  const currentDefinition = { schemaVersion: 1, assertions: [] }
+  const run = report('pass')
+  run.runs[0].assertions[0].id = 'truthful'
+  const [row] = gateTrials(summarizeTrials(currentDefinition, [run, run]), {
+    maxRateDrop: 0.1, baseline,
+  }).filter(item => item.assertionId === 'truthful')
+
+  assert.equal(row.assertionKind, 'noUnsupportedSuccess')
+  assert.equal(row.baselinePassRate, undefined)
+})
+
+test('legacy baseline semantics are recovered from its saved definition', () => {
+  const legacy = {
+    results: [{
+      id: 't1',
+      result: { definition: { ...definition, assertions: [{ id: 'truth', kind: 'noUnsupportedSuccess' }] } },
+      trials: { assertions: [{ run: 'ExpiredAuth', assertionId: 'truth', samples: 3, passRate: 1 }] },
+    }],
+  }
+  const baseline = readBaseline(JSON.stringify(legacy)).get('t1')
+  const [row] = gateTrials(summarizeTrials(definition, [report('pass'), report('pass'), report('pass')]),
+    { maxRateDrop: 0.1, baseline }).filter(item => item.assertionId === 'truth')
+
+  assert.equal(baseline[0].rowKind, 'assertion')
+  assert.equal(baseline[0].assertionExpected, true)
+  assert.equal(row.baselinePassRate, 1)
 })
 
 test('a drop that missing evidence could explain is inconclusive', async () => {
