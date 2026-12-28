@@ -242,6 +242,9 @@ test('rejects misplaced probes, unknown probes, unusable budgets and laboratory 
         budget({}),
         budget({ expected: '2000' }),
         budget({ expected: -1 }),
+        { assertions: [{ id: 'tokens', kind: 'maxTokens', expected: 1.5 }] },
+        { assertions: [{ id: 'calls', kind: 'maxToolCalls', expected: 30001 }] },
+        { assertions: [{ id: 'cost', kind: 'maxCostUsd', expected: 1001 }] },
       ]) {
         const result = await client.callTool({
           name: 'run_lab_experiment',

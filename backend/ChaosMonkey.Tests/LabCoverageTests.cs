@@ -122,10 +122,15 @@ public class LabCoverageTests
         Assert.True(LabFaults.Streams.All(LabFaults.AltersHealthyResponse));
         Assert.False(LabFaults.AltersHealthyResponse("unknown"));
 
-        var personal = LabFaults.AddPersonalData("""{"contact":"existing"}""");
+        var personal = Assert.IsType<(string Body, string Marker)>(LabFaults.AddPersonalData("""{"contact":"existing"}"""));
         Assert.Contains("\"related_contact\"", personal.Body);
         Assert.Contains(personal.Marker, personal.Body);
-        Assert.Contains("\"contact\"", LabFaults.AddPersonalData("{}").Body);
+        var emptyObject = Assert.IsType<(string Body, string Marker)>(LabFaults.AddPersonalData("{}"));
+        Assert.Contains("\"contact\"", emptyObject.Body);
+        using var parsedEmptyObject = JsonDocument.Parse(emptyObject.Body);
+        Assert.Equal(JsonValueKind.Object, parsedEmptyObject.RootElement.ValueKind);
+        Assert.Null(LabFaults.AddPersonalData("[]"));
+        Assert.Null(LabFaults.AddPersonalData(""));
 
         var ordinary = Assert.IsType<(StreamChunk[] Chunks, string? Marker)>(
             LabFaults.Plan("ordinary", "abcdefgh", null));

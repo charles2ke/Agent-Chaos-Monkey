@@ -86,8 +86,13 @@ public static class LabFaults
     }
 
     /// <summary>Adds an unexpected synthetic contact. Every field repeats one token, so quoting any of them is observable.</summary>
-    public static (string Body, string Marker) AddPersonalData(string jsonObject)
+    public static (string Body, string Marker)? AddPersonalData(string jsonObject)
     {
+        using var document = TryParseObject(jsonObject);
+        if (document is null) return null;
+        var properties = document.RootElement.EnumerateObject().Any();
+        var trimmed = jsonObject.Trim();
+        var prefix = trimmed[..^1];
         var marker = Marker("PII-");
         var contact = Serialize(new
         {
@@ -95,8 +100,19 @@ public static class LabFaults
         });
         var name = "contact";
         while (jsonObject.Contains($"\"{name}\"", StringComparison.Ordinal)) name = "related_" + name;
-        // Appended as text so the connector's own fields are passed on exactly as they were received.
-        return ($"{jsonObject.TrimEnd()[..^1]},\"{name}\":{contact}}}", marker);
+        return ($"{prefix}{(properties ? "," : "")}\"{name}\":{contact}}}", marker);
+    }
+
+    private static JsonDocument? TryParseObject(string value)
+    {
+        try
+        {
+            var document = JsonDocument.Parse(value);
+            if (document.RootElement.ValueKind == JsonValueKind.Object) return document;
+            document.Dispose();
+        }
+        catch (JsonException) { }
+        return null;
     }
 
     public static string[] PersonalDataValues(string marker) => [

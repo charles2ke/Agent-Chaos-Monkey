@@ -23,11 +23,13 @@ export function TracePanel({ live, staticDemo, running, secrets, onAddTest, onJu
     try {
       if (chosen.size > 1_000_000) throw new Error('Import exceeds 1 MB')
       const trace = parseImport(await chosen.text())
-      if (!trace || typeof trace !== 'object') throw new Error('Expected a JSON object or list')
+      if (!trace || typeof trace !== 'object' || Array.isArray(trace)) throw new Error('Expected a JSON object')
+      const requestBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength
+      if (requestBytes(trace) > 262_144 || requestBytes({ trace }) > 262_144) throw new Error('Trace request exceeds 256 KB')
       setFile({ name: chosen.name, trace })
     } catch (caught) {
       input.value = ''
-      setError(`Trace rejected: ${caught instanceof Error ? caught.message : 'invalid file'}`)
+      setError(redact(`Trace rejected: ${caught instanceof Error ? caught.message : 'invalid file'}`, secrets))
     }
   }
   async function createCase() {

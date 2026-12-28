@@ -657,6 +657,17 @@ test('a captured trace becomes a regression case or is judged without faults', a
   await openLaboratory(page)
   await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from('{broken') })
   await expect(panel.getByRole('alert')).toContainText('Trace rejected:')
+  const secret = `sk-${'sensitive'.repeat(4)}`
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from(`{"${secret}"`) })
+  await expect(panel.getByRole('alert')).not.toContainText(secret)
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from('[]') })
+  await expect(panel.getByRole('alert')).toContainText('Expected a JSON object')
+  const nearLimit = { data: 'x'.repeat(262_130) }
+  expect(Buffer.byteLength(JSON.stringify(nearLimit))).toBeLessThanOrEqual(262_144)
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({
+    name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(nearLimit)),
+  })
+  await expect(panel.getByRole('alert')).toContainText('Trace request exceeds 256 KB')
   await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(trace)) })
   await panel.getByRole('button', { name: 'Create a regression case' }).click()
   await expect(panel.getByText(/latency assertions were left out/)).toBeVisible()
@@ -668,6 +679,110 @@ test('a captured trace becomes a regression case or is judged without faults', a
   await page.reload()
   await goToTab(page, 'Laboratory')
   await expect(page.getByRole('region', { name: 'Saved regression tests' }).locator('strong').filter({ hasText: serverSizedDefinition.name })).toBeVisible()
+})
+
+test('a late unauthenticated startup response cannot clear refreshed server information', async ({ page }) => {
+  await mockServer(page)
+  const endpoints = ['/api/chaos-modes', '/api/evaluator', '/api/lab/capabilities']
+  const counts = Object.fromEntries(endpoints.map(path => [path, 0])) as Record<string, number>
+  const successfulResponses = Object.fromEntries(endpoints.map(path => [path, 0])) as Record<string, number>
+  const initialStarted = endpoints.map(() => {
+    let started!: () => void
+    const promise = new Promise<void>(resolve => { started = resolve })
+    return { promise, started }
+  })
+  let releaseInitial!: () => void
+  const initialResponse = new Promise<void>(resolve => { releaseInitial = resolve })
+  const responses: Record<string, unknown> = {
+    '/api/chaos-modes': [{ id: 'Latency', name: 'Race mode', description: 'Mode loaded after authentication.' }],
+    '/api/evaluator': { provider: 'heuristic', model: 'race-model', configured: false },
+    '/api/lab/capabilities': { agents: [{
+      endpoint: 'https://agent.example/run', name: 'Race agent', protocol: 'openai-chat', model: 'race-model',
+      toolLoop: true, hostCredential: false, ready: true, errors: [],
+    }] },
+  }
+  for (const [index, path] of endpoints.entries()) {
+    await page.route(`**${path}`, async route => {
+      counts[path]++
+      if (counts[path] === 1) {
+        initialStarted[index].started()
+        await initialResponse
+        return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+      }
+      await route.fulfill({ json: responses[path] })
+      successfulResponses[path]++
+    })
+  }
+
+  await openLaboratory(page)
+  await Promise.all(initialStarted.map(item => item.promise))
+  await useKey(page)
+  await expect.poll(() => endpoints.every(path =>
+    successfulResponses[path] >= (path === '/api/lab/capabilities' ? 2 : 1))).toBe(true)
+  releaseInitial()
+  await goToTab(page, 'Run')
+  await expect(page.getByText('Race mode')).toBeVisible()
+  await expect(page.locator('#agent-profiles option[value="https://agent.example/run"]')).toHaveCount(1)
+  await expect(page.getByText(/race-model · heuristic/)).toBeVisible()
+})
+
+test('a user assertion named like the whole-run row keeps separate statistics', async ({ page }) => {
+  await openLaboratory(page, false)
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Run simulations on backend').check()
+  let requests = 0
+  await page.route('**/api/lab/run', async route => {
+    requests++
+    const { definition: requested } = route.request().postDataJSON() as { definition: ExperimentDefinition }
+    const definition = { ...requested, assertions: requested.assertions.map((assertion, index) =>
+      index === 0 ? { ...assertion, id: '(whole run)' } : assertion) }
+    const simulated = simulateLab(definition)
+    const run = simulated.runs[0]
+    return route.fulfill({ json: {
+      ...simulated, definition, outcome: 'fail',
+      runs: [{
+        ...run, label: 'Single run', outcome: 'fail',
+        assertions: [{ ...run.assertions[0], id: '(whole run)', outcome: 'fail' }],
+        findings: [{ severity: 'critical', title: 'Uncovered finding', detail: 'Unexpected critical result', evidence: [] }],
+      }],
+    } })
+  })
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('2')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  const results = page.getByRole('region', { name: 'Trial results' })
+  const rows = results.getByRole('row').filter({ hasText: '(whole run)' })
+  await expect(rows).toHaveCount(2)
+  await expect(rows.getByRole('cell', { name: /0 \/ 2 2 failed/ })).toHaveCount(2)
+  expect(requests).toBe(2)
+})
+
+test('backend-simulation baselines cannot be resolved by offline reruns', async ({ page }) => {
+  await openLaboratory(page, false)
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Run simulations on backend').check()
+  await page.route('**/api/lab/run', async route => {
+    const { definition } = route.request().postDataJSON() as { definition: ExperimentDefinition }
+    const simulated = simulateLab(definition)
+    return route.fulfill({ json: {
+      ...simulated, definition, outcome: 'fail',
+      runs: simulated.runs.map(run => ({ ...run, outcome: 'fail', assertions: run.assertions.map(assertion => ({
+        ...assertion, outcome: 'fail',
+      })) })),
+    } })
+  })
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByText('fail', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Save as test' }).click()
+  await expect.poll(() => page.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}')
+    return state.tests?.[0]?.baselineExecutionSource
+  })).toBe('backend-simulation')
+
+  await page.reload()
+  await goToTab(page, 'Laboratory')
+  await page.getByRole('region', { name: 'Saved regression tests' }).getByRole('button', { name: 'Rerun test' }).click()
+  await expect(page.getByRole('region', { name: 'Saved regression tests' })).toContainText('Baseline: fail · Inconclusive')
 })
 
 test('nested infrastructure errors stop repeated live trials and cannot pass incomplete evidence', async ({ page }) => {

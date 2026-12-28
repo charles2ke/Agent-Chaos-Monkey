@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Amazon.Runtime;
 using ChaosMonkey.Api.Evaluation;
 using ChaosMonkey.Api.Models;
 using Microsoft.AspNetCore.Builder;
@@ -196,12 +197,38 @@ public class LiveSmokeTests
             var aws = await host.Services.GetRequiredService<IAwsEvaluatorCredential>().GetCredentialsAsync(default);
             return [aws.AccessKey, aws.SecretKey, aws.Token];
         }
+        catch (AmazonClientException ex) when (IsMissingAwsCredentialResolution(ex, HasConfiguredAwsCredentials()))
+        {
+            throw SkipException.ForSkip("Not verified live. AWS credentials could not be resolved.");
+        }
         catch (Exception ex)
         {
             // Only the type: the message can't be redacted before the credentials are known.
             throw new XunitException($"The default AWS credential chain returned no credentials ({ex.GetType().Name}); the live provider was not called.");
         }
     }
+
+    internal static bool IsMissingAwsCredentialResolution(Exception error, bool configuredCredentials) =>
+        !configuredCredentials && error is AmazonClientException &&
+        error.Message.StartsWith("Failed to resolve AWS credentials.", StringComparison.Ordinal);
+
+    private static bool HasConfiguredAwsCredentials()
+    {
+        var names = new[]
+        {
+            "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+            "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"
+        };
+        var environment = names.Select(Environment.GetEnvironmentVariable);
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var filesExist = File.Exists(Path.Combine(home, ".aws", "credentials")) ||
+            File.Exists(Path.Combine(home, ".aws", "config"));
+        return HasConfiguredAwsCredentials(environment, filesExist);
+    }
+
+    internal static bool HasConfiguredAwsCredentials(IEnumerable<string?> environment, bool profileFilesExist) =>
+        profileFilesExist || environment.Any(value => !string.IsNullOrWhiteSpace(value));
 
     private sealed class LiveHost((string Key, string Value)[] settings) : WebApplicationFactory<Program>
     {
@@ -261,6 +288,21 @@ public class LiveSmokeHarnessTests
     [Fact]
     public void The_suite_runs_only_when_every_variable_is_set() =>
         Assert.Null(Reason(("LIVE_X_URL", "https://x.example"), ("LIVE_X_KEY", "key")));
+
+    [Fact]
+    public void Only_an_unresolved_default_credential_chain_is_skipped()
+    {
+        Assert.True(LiveSmokeTests.IsMissingAwsCredentialResolution(
+            new AmazonClientException("Failed to resolve AWS credentials. No providers returned credentials."), false));
+        Assert.False(LiveSmokeTests.IsMissingAwsCredentialResolution(
+            new AmazonClientException("Failed to resolve AWS credentials. No providers returned credentials."), true));
+        Assert.False(LiveSmokeTests.IsMissingAwsCredentialResolution(
+            new AmazonClientException("Invalid configured credential profile."), false));
+        Assert.False(LiveSmokeTests.IsMissingAwsCredentialResolution(new XunitException("Invalid live provider credentials."), false));
+        Assert.False(LiveSmokeTests.HasConfiguredAwsCredentials([], false));
+        Assert.True(LiveSmokeTests.HasConfiguredAwsCredentials(["profile"], false));
+        Assert.True(LiveSmokeTests.HasConfiguredAwsCredentials([], true));
+    }
 
     [Fact]
     public void Every_live_test_is_gated_on_live_variables_only()

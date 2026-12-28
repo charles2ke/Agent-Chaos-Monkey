@@ -25,7 +25,11 @@ export interface ExperimentDefinition {
   turns: { message: string; reauthenticate: boolean }[]; assertions: Assertion[]
   agentEndpoint?: string; agentVersion?: string; evaluator: { kind: 'evidence'; version: 1 }
 }
-export interface SavedTest { id: string; name: string; definition: ExperimentDefinition; baselineOutcome?: Outcome }
+export type ExecutionSource = 'offline-simulation' | 'backend-simulation' | 'gateway' | 'directline'
+export interface SavedTest {
+  id: string; name: string; definition: ExperimentDefinition; baselineOutcome?: Outcome
+  baselineExecutionSource?: ExecutionSource
+}
 export interface ToolCall {
   invocation: number; connector: string; operation: string; statusCode: number | null; startedAt: string
   durationMs: number; injectedDelayMs: number; retryDelayMs: number; sideEffectId: string | null; detail: string
@@ -227,9 +231,11 @@ export function validateTests(value: unknown, limitSet: DefinitionLimitSet = 'ed
   const suite = object(value, ['schemaVersion', 'tests'])
   if (suite.schemaVersion !== 1) throw new Error('Unsupported suite version')
   const tests = list(suite.tests, 100).map(value => {
-    const t = object(value, ['id', 'name', 'definition', 'baselineOutcome'])
+    const t = object(value, ['id', 'name', 'definition', 'baselineOutcome', 'baselineExecutionSource'])
     return { id: text(t.id, 100), name: text(t.name, limitSet === 'server' ? 200 : 120), definition: validateDefinition(t.definition, limitSet),
-      ...(t.baselineOutcome === undefined ? {} : { baselineOutcome: choice(t.baselineOutcome, ['pass', 'fail', 'inconclusive']) }) }
+      ...(t.baselineOutcome === undefined ? {} : { baselineOutcome: choice(t.baselineOutcome, ['pass', 'fail', 'inconclusive']) }),
+      ...(t.baselineExecutionSource === undefined ? {} : { baselineExecutionSource: choice(t.baselineExecutionSource,
+        ['offline-simulation', 'backend-simulation', 'gateway', 'directline']) }) }
   })
   if (new Set(tests.map(t => t.id)).size !== tests.length) throw new Error('Duplicate test IDs')
   return tests
@@ -274,7 +280,9 @@ export function safeIdentifier(id: string, secrets: string[] = []): string {
   return `redacted-id-${(hash >>> 0).toString(16)}`
 }
 export function safeTests(tests: SavedTest[], secrets: string[] = []): SavedTest[] {
-  return tests.map(t => ({ id: safeIdentifier(t.id, secrets), name: redact(t.name, secrets), definition: safeDefinition(t.definition, secrets), ...(t.baselineOutcome ? { baselineOutcome: t.baselineOutcome } : {}) }))
+  return tests.map(t => ({ id: safeIdentifier(t.id, secrets), name: redact(t.name, secrets), definition: safeDefinition(t.definition, secrets),
+    ...(t.baselineOutcome ? { baselineOutcome: t.baselineOutcome } : {}),
+    ...(t.baselineExecutionSource ? { baselineExecutionSource: t.baselineExecutionSource } : {}) }))
 }
 export function validateHistory(value: unknown): HistoryEntry[] {
   const h = object(value, ['schemaVersion', 'history'])

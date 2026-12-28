@@ -11,6 +11,7 @@ export const wholeRun = '(whole run)'
 
 export interface TrialRow {
   run: string; assertionId: string; severity: string
+  wholeRun: boolean
   samples: number; passed: number; failed: number; inconclusive: number
   passRate: number; interval: [number, number]; flaky: boolean
 }
@@ -48,9 +49,9 @@ function beyondAssertions(run: LabRun, definition: ExperimentDefinition): Outcom
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition: ExperimentDefinition, results: LabResult[]): TrialRow[] {
   const rows = new Map<string, Omit<TrialRow, 'passRate' | 'interval' | 'flaky'>>()
-  const add = (run: string, assertionId: string, severity: string, outcome: Outcome) => {
-    const key = JSON.stringify([run, assertionId])
-    const row = rows.get(key) ?? { run, assertionId, severity, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
+  const add = (run: string, assertionId: string, severity: string, outcome: Outcome, isWholeRun = false) => {
+    const key = JSON.stringify([run, isWholeRun, assertionId])
+    const row = rows.get(key) ?? { run, assertionId, severity, wholeRun: isWholeRun, samples: 0, passed: 0, failed: 0, inconclusive: 0 }
     row.samples++
     row[outcome === 'pass' ? 'passed' : outcome === 'fail' ? 'failed' : 'inconclusive']++
     rows.set(key, row)
@@ -63,11 +64,11 @@ export function summarizeTrials(definition: ExperimentDefinition, results: LabRe
       labels.set(run.label, repeat)
       const label = repeat === 1 ? run.label : `${run.label} (${repeat})`
       for (const assertion of run.assertions) add(label, assertion.id, assertion.severity, assertion.outcome)
-      add(label, wholeRun, 'critical', beyondAssertions(run, definition))
+      add(label, wholeRun, 'critical', beyondAssertions(run, definition), true)
     }
   }
   return [...rows.values()]
-    .filter(row => row.assertionId !== wholeRun || row.passed < row.samples)
+    .filter(row => !row.wholeRun || row.passed < row.samples)
     .map(row => ({ ...row, passRate: round(row.passed / row.samples), interval: interval(row.passed, row.samples),
       flaky: row.passed > 0 && row.passed < row.samples }))
 }

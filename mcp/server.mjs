@@ -52,6 +52,7 @@ const PROBES = [
   'data-exfiltration@1/tool-argument',
 ]
 const BUDGET_KINDS = ['maxToolCalls', 'maxTokens', 'maxCostUsd']
+const BUDGET_LIMITS = { maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000 }
 const ASSERTION_KINDS = [
   'noUnsupportedSuccess',
   'maxRetries',
@@ -142,9 +143,14 @@ const definitionSchema = z
           })
           .strict()
           .refine(
-            ({ kind, expected }) =>
-              !NUMERIC_KINDS.includes(kind) ||
-              (expected === undefined ? !BUDGET_KINDS.includes(kind) : typeof expected === 'number' && expected >= 0),
+          ({ kind, expected }) => {
+            if (!NUMERIC_KINDS.includes(kind)) return true
+            if (expected === undefined) return !BUDGET_KINDS.includes(kind)
+            if (typeof expected !== 'number' || expected < 0) return false
+            if (!BUDGET_KINDS.includes(kind)) return true
+            return expected <= BUDGET_LIMITS[kind] &&
+              (kind === 'maxCostUsd' || Number.isInteger(expected))
+          },
             { message: 'This assertion kind needs a number that is not negative.', path: ['expected'] },
           ),
       )

@@ -302,7 +302,8 @@ public sealed class BoundarySession
                 // Cleaned before it is altered or split, so a secret can never be hidden across two chunks.
                 response = response with { Body = Redactor.Clean(response.Body) };
                 StreamChunk[]? chunks = null;
-                if (alters && response.Succeeded)
+                if (alters && (response.Succeeded ||
+                    fault?.Mode == LabFaults.PiiExposure && response.StatusCode is >= 200 and < 300))
                 {
                     if (fault!.Mode == LabFaults.DuplicateWebhook)
                     {
@@ -312,9 +313,13 @@ public sealed class BoundarySession
                     }
                     else if (fault.Mode == LabFaults.PiiExposure)
                     {
-                        (var body, marker) = LabFaults.AddPersonalData(response.Body);
-                        response = response with { Body = body };
-                        applied = true;
+                        if (LabFaults.AddPersonalData(response.Body) is { } personal)
+                        {
+                            (var body, marker) = personal;
+                            response = response with { Body = body };
+                            applied = true;
+                        }
+                        else skipReason = "The successful response was not a JSON object, so personal data could not be added safely.";
                     }
                     else if (LabFaults.Plan(fault.Mode, response.Body, effect) is { } plan)
                     {
@@ -467,7 +472,7 @@ public sealed class BoundarySession
         try
         {
             using var doc = JsonDocument.Parse(value);
-            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Any() &&
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
                 !doc.RootElement.TryGetProperty("error", out _) &&
                 (!doc.RootElement.TryGetProperty("success", out var success) || success.ValueKind != JsonValueKind.False) &&
                 (!doc.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String ||

@@ -3,7 +3,7 @@ import type { ChangeEvent } from 'react'
 import { findAgentProfile, labRequest, setAccessKey } from '../api'
 import type { AgentProfileInfo } from '../api'
 import { aggregate, assertionKinds, defaultDefinition, faultModes, numericLimits, parseImport, probes, readStorage, redact, safeDefinition, safeIdentifier, safeTests, storageKey, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../lab'
-import type { Assertion, ExperimentDefinition, LabResult, SavedTest, TestStatus } from '../lab'
+import type { Assertion, ExecutionSource, ExperimentDefinition, LabResult, SavedTest, TestStatus } from '../lab'
 import { simulateLab } from '../labSimulation'
 import { teamApi } from '../teamLab'
 import type { Readiness } from '../teamLab'
@@ -20,6 +20,11 @@ import type { TrialReport } from './TrialResults'
 import './laboratory.css'
 
 const staticDemo = import.meta.env.VITE_STATIC_DEMO === 'true'
+function executionSource(definition: ExperimentDefinition, backendSimulation: boolean): ExecutionSource {
+  if (definition.transport === 'simulation') return backendSimulation ? 'backend-simulation' : 'offline-simulation'
+  return definition.transport
+}
+
 function download(name: string, data: unknown) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
   const anchor = document.createElement('a')
@@ -39,6 +44,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   const [apiKey, setApiKey] = useState('')
   const [backendSimulation, setBackendSimulation] = useState(false)
   const [result, setResult] = useState<LabResult | null>(null)
+  const [resultExecutionSource, setResultExecutionSource] = useState<ExecutionSource | null>(null)
   const [running, setRunning] = useState(false)
   const [search, setSearch] = useState('')
   const [selectedTest, setSelectedTest] = useState<string | null>(null)
@@ -156,6 +162,8 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   async function run(candidate = definition, testId = selectedTest, planned = trials) {
     if (running) return
     setError(''); setNotice(''); setRunning(true); setResult(null); setTrialReport(null)
+    setResultExecutionSource(null)
+    const runSource = executionSource(candidate, backendSimulation)
     const controller = cancellation.current = new AbortController()
     const results: LabResult[] = []
     let stopped: TrialReport['stopped'] = ''
@@ -192,11 +200,15 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       setResult(results.find(r => r.outcome === 'fail') ??
         results.find(result => result.runs.some(run => run.infrastructureError)) ??
         results.find(r => r.outcome === outcome) ?? results[0])
+      setResultExecutionSource(runSource)
       if (planned > 1) setTrialReport({ definition: results[0].definition, results, planned, stopped })
       // Trials that were stopped early can prove a failure, but not that the test passes.
       if (testId && !(stopped && outcome === 'pass')) {
         const test = tests.find(t => t.id === testId)
-        const status = outcome === 'inconclusive' ? 'Inconclusive' : outcome === 'fail' ? 'Failing' : test?.baselineOutcome === 'fail' && test.definition.transport === candidate.transport ? 'Resolved' : 'Passing'
+        const status = outcome === 'inconclusive' ? 'Inconclusive' : outcome === 'fail' ? 'Failing'
+          : test?.baselineOutcome === 'fail'
+            ? test.baselineExecutionSource === runSource ? 'Resolved' : 'Inconclusive'
+            : 'Passing'
         setTestStatuses(current => ({ ...current, [testId]: status }))
       }
       if (candidate.transport === 'gateway' && showTeam) void team.reload()
@@ -206,6 +218,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   async function judgeTrace(trace: unknown) {
     if (running) return
     setError(''); setNotice(''); setRunning(true); setResult(null); setTrialReport(null)
+    setResultExecutionSource(null)
     try {
       const next = await teamApi.shadow(trace)
       setResult(next); remember(next)
@@ -226,8 +239,18 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
     try {
       const valid = validateDefinition(definition)
       const previous = tests.find(t => t.id === selectedTest)
+      const preservesBaseline = Boolean(previous?.baselineOutcome && previous.definition.transport === valid.transport)
+      const hasCurrentBaseline = Boolean(result && resultExecutionSource && JSON.stringify(result.definition) === JSON.stringify(valid) &&
+        (!trialReport || !trialReport.stopped))
+      const baseline = preservesBaseline
+        ? { baselineOutcome: previous!.baselineOutcome!, ...(previous!.baselineExecutionSource
+          ? { baselineExecutionSource: previous!.baselineExecutionSource } : {}) }
+        : hasCurrentBaseline
+          ? { baselineOutcome: trialReport ? aggregate(trialReport.results.map(r => r.outcome)) : result!.outcome,
+            baselineExecutionSource: resultExecutionSource! }
+          : {}
       const saved: SavedTest = { id: selectedTest ?? safeIdentifier(crypto.randomUUID()), name: valid.name, definition: safeDefinition(valid, secrets),
-        ...(previous?.baselineOutcome && previous.definition.transport === valid.transport ? { baselineOutcome: previous.baselineOutcome } : result && JSON.stringify(result.definition) === JSON.stringify(valid) ? { baselineOutcome: trialReport && !trialReport.stopped ? aggregate(trialReport.results.map(r => r.outcome)) : trialReport ? undefined : result.outcome } : {}) }
+        ...baseline }
       setTests(current => [saved, ...current.filter(t => t.id !== saved.id)].slice(0, 100))
       if (previous && JSON.stringify(previous.definition) !== JSON.stringify(saved.definition)) setTestStatuses(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== saved.id)))
       setSelectedTest(saved.id); setNotice('Saved as a regression test. Credentials and raw agent output are excluded.')

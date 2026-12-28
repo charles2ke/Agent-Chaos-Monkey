@@ -221,6 +221,62 @@ public class LabStreamingTests
             f.Detail.Contains("Streaming delivery", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("")]
+    public async Task Pii_exposure_preserves_non_object_upstream_bodies_and_skips_the_fault(string body)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLab(builder.Configuration);
+        builder.Services.AddSingleton<IHttpClientFactory>(new FixedClientFactory(body));
+        await using var app = builder.Build();
+        app.MapLab();
+        await app.StartAsync();
+        var options = app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value;
+        options.Enabled = true;
+        options.PublicBaseUrl = "https://lab.example";
+        options.Operations = [new() { Connector = "CRM", Operation = "Write", Url = "https://upstream.example/write" }];
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = gateway.Open(Definition with { AgentEndpoint = "https://agent.example", Transport = "gateway" },
+            [new(1, LabFaults.PiiExposure)], [], null, default);
+
+        var response = await session.CallAsync(Call(session), default);
+        await gateway.CloseAsync(session);
+
+        Assert.Equal(body, response.Body);
+        Assert.Contains(session.Faults, f => f.State == "skipped" && f.Mode == LabFaults.PiiExposure &&
+            f.Detail == "The successful response was not a JSON object, so personal data could not be added safely.");
+        Assert.DoesNotContain("PII-", response.Body);
+    }
+
+    [Fact]
+    public async Task Pii_exposure_adds_personal_data_to_an_empty_json_object()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLab(builder.Configuration);
+        builder.Services.AddSingleton<IHttpClientFactory>(new FixedClientFactory("{}"));
+        await using var app = builder.Build();
+        app.MapLab();
+        await app.StartAsync();
+        var options = app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value;
+        options.Enabled = true;
+        options.PublicBaseUrl = "https://lab.example";
+        options.Operations = [new() { Connector = "CRM", Operation = "Write", Url = "https://upstream.example/write" }];
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = gateway.Open(Definition with { AgentEndpoint = "https://agent.example", Transport = "gateway" },
+            [new(1, LabFaults.PiiExposure)], [], null, default);
+
+        var response = await session.CallAsync(Call(session), default);
+        await gateway.CloseAsync(session);
+
+        Assert.True(response.Succeeded);
+        using var parsed = JsonDocument.Parse(response.Body);
+        Assert.True(parsed.RootElement.TryGetProperty("contact", out _));
+        Assert.Contains(session.Faults, f => f.State == "observed" && f.Mode == LabFaults.PiiExposure);
+    }
+
     [Fact]
     public async Task Slow_drip_timeout_before_first_chunk_is_skipped()
     {
