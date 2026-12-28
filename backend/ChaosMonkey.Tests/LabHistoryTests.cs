@@ -298,6 +298,23 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public void Pruning_reserves_a_recent_unprotected_record_when_baselines_fill_the_limit()
+    {
+        var history = Store(maxRecords: 1);
+        history.Record(Result(1), Ada);
+        var baseline = Key(Assert.Single(Records(List(history))));
+        Assert.True(history.SetBaseline(baseline, Ada));
+        history.Record(Result(2), Ada);
+        var first = Key(Records(List(history))[0]);
+        Assert.NotNull(history.Find(first));
+        history.Record(Result(3), Ada);
+        var records = Records(List(history));
+        Assert.Equal(2, records.Length);
+        Assert.Null(history.Find(first));
+        Assert.Equal(baseline, Key(records[1]));
+    }
+
+    [Fact]
     public async Task Cross_replica_protection_writes_and_pruning_share_a_lock()
     {
         var writer = Store(maxRecords: 1);

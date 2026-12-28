@@ -13,7 +13,7 @@ namespace ChaosMonkey.Api.Lab;
 public sealed class LabHistoryOptions
 {
     public string? Path { get; set; }
-    /// <summary>The oldest records are removed beyond this number, except baselines and reviewed records.</summary>
+    /// <summary>The oldest records are removed beyond this number, except baselines, reviewed records and the newest unprotected record.</summary>
     public int MaxRecords { get; set; } = 1000;
     /// <summary>Keep a redacted excerpt of the reply with inconclusive results, so that a reviewer can judge them.</summary>
     public bool ReviewExcerpts { get; set; } = true;
@@ -293,15 +293,16 @@ public sealed class LabHistory
         return errors;
     }
 
-    /// <summary>Drops the oldest records beyond the limit. Baselines and reviewed records stay, because people chose them.</summary>
+    /// <summary>Drops the oldest records beyond the limit while preserving protected records and one recent unprotected record.</summary>
     private void Prune()
     {
         var files = Files("r-*.json");
         if (files.Length <= _options.MaxRecords) return;
         var kept = Baselines();
         kept.UnionWith(Files("n-*.json").Select(Owner));
-        foreach (var file in files.Order(StringComparer.Ordinal).Where(f => !kept.Contains(Path.GetFileNameWithoutExtension(f)[^32..]))
-            .Take(files.Length - _options.MaxRecords)) File.Delete(file);
+        var unprotected = files.Order(StringComparer.Ordinal).Where(f => !kept.Contains(Path.GetFileNameWithoutExtension(f)[^32..])).ToArray();
+        foreach (var file in unprotected.Take(Math.Min(files.Length - _options.MaxRecords, Math.Max(0, unprotected.Length - 1))))
+            File.Delete(file);
     }
 
     private HashSet<string> Baselines() => Files("b-*.json").Select(Read<LabBaseline>).OfType<LabBaseline>().Select(b => b.Key).ToHashSet();

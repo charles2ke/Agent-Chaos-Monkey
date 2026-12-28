@@ -81,7 +81,7 @@ definition, outcome and score, redacted by the same rules as a browser export; i
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `LabHistory__Path` | off | Folder for the records. The API does not start if no key is configured or if it can't write there. |
-| `LabHistory__MaxRecords` | `1000` | The oldest records above this number are deleted, except baselines and reviewed records. |
+| `LabHistory__MaxRecords` | `1000` | The oldest records above this number are deleted, except baselines, reviewed records and the newest unprotected record. These exceptions can exceed the limit. |
 | `LabHistory__ReviewExcerpts` | `true` | For inconclusive runs, also keep up to 2000 characters of the agent's redacted reply, so that a reviewer can judge it. Set `false` to keep no replies. |
 
 - The container runs as UID 1654, so a mounted volume must be writable for that user.
