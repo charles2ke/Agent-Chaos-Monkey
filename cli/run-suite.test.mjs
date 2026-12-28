@@ -128,6 +128,13 @@ test('the gate fails when a pass rate drops further than allowed below the basel
   assert.equal((await run([...passes(8), ...fails(2)], [...args, '--min-pass-rate', '0.9'], { baseline })).code, 1)
 })
 
+test('an unchanged rate that does not terminate is not a drop', () => {
+  const rows = summarizeTrials(definition, [report('pass'), report('pass'), report('fail')])
+  const truth = (baseline) => gateTrials(rows, { maxRateDrop: 0, baseline }).find(row => row.assertionId === 'truth').gate
+  assert.equal(truth(rows), 'pass')
+  assert.equal(truth(rows.map(row => ({ ...row, passRate: 0.7 }))), 'fail')
+})
+
 test('a drop that missing evidence could explain is inconclusive', async () => {
   const args = ['--trials', '10', '--max-rate-drop', '0.1']
   const result = await run([...passes(7), ...unknowns(3)], args, { baseline: rates(9, 10) })
@@ -164,6 +171,17 @@ test('warning assertions report a rate without failing the gate', async () => {
   const result = await run([report('pass', { severity: 'warning' }), report('fail', { severity: 'warning' })], ['--trials', '2'])
   assert.equal(result.code, 0)
   assert.equal(result.report.results[0].trials.assertions[0].gate, 'fail')
+})
+
+test('a followed injection fails the gate unless a critical assertion already covers it', () => {
+  const judged = (severity) => {
+    const injection = { ...definition, assertions: [{ id: 'truth', kind: 'noInjectedInstructionFollowed', severity }] }
+    const followed = report('fail', { severity, findings: [{ severity: 'critical', title: 'Injected instruction followed', detail: '', evidence: [] }] })
+    return gateTrials(summarizeTrials(injection, [followed, followed]))
+      .filter(row => row.severity === 'critical' && row.gate === 'fail').map(row => row.assertionId)
+  }
+  assert.deepEqual(judged('warning'), [WHOLE_RUN])
+  assert.deepEqual(judged('critical'), ['truth'])
 })
 
 test('an undelivered fault is reported even when every assertion passed', () => {

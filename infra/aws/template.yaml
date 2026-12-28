@@ -31,8 +31,8 @@ Parameters:
     Default: 1
     AllowedValues: [0, 1]
     Description: >-
-      Use 0 to create the stack before an image exists, then 1. Never more: run sessions live in memory and the
-      history store is a directory of files, so a second task would not see the first one's state.
+      Use 0 to create the stack before an image exists, then 1. Never more: run sessions live in memory, so a gateway
+      callback that reaches a second task would be refused.
   CpuArchitecture:
     Type: String
     Default: X86_64
