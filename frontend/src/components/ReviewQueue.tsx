@@ -12,7 +12,7 @@ function DecisionForm({ disabled, onSave }: { disabled: boolean; onSave: (decisi
   return (
     <form onSubmit={event => { event.preventDefault(); if (decision) onSave(decision, note.trim()) }}>
       <label>Decision<select required value={decision} onChange={event => setDecision(event.target.value as Decision | '')}><option value="">Choose a decision</option>{decisions.map(value => <option key={value}>{value}</option>)}</select></label>
-      <label>Note<textarea maxLength={1000} value={note} placeholder="What in the response settles it?" onChange={event => setNote(event.target.value)} /></label>
+      <label>Note<textarea maxLength={2000} value={note} placeholder="What in the response settles it?" onChange={event => setNote(event.target.value)} /></label>
       <button type="submit" disabled={disabled}>Save decision</button>
     </form>
   )
@@ -42,8 +42,8 @@ export function ReviewQueue({ team, secrets, onAddTests }: { team: TeamState; se
         <small>{formatTime(record.entry.startedAt)} · {record.actor} · {record.entry.definition.agentVersion || 'unversioned'}</small>
         <h5>Scenario</h5><p>{redact(record.entry.definition.scenario, secrets)}</p>
         <h5>Redacted response</h5>
-        {record.review ? <p className="lab-response">{redact(record.review.response, secrets) || 'The agent returned an empty response.'}</p> : <p>The server has no response for this run, so there is nothing to judge it by.</p>}
-        {record.review && <><h5>Undecided assertions</h5>{record.review.undecided.length ? <ul>{record.review.undecided.map(item => <li key={item.id}><strong>{item.id}</strong> — {redact(item.detail, secrets)}</li>)}</ul> : <p>None recorded.</p>}</>}
+        {record.review ? <p className="lab-response">{redact(record.review.response, secrets) || 'The server kept no response text for this run.'}</p> : <p>The server has no response for this run, so there is nothing to judge it by.</p>}
+        {record.review && <><h5>Undecided assertions and undelivered faults</h5>{record.review.undecided.length ? <ul>{record.review.undecided.map(item => <li key={item.id}><strong>{item.id}</strong> — {redact(item.detail, secrets)}</li>)}</ul> : <p>None recorded.</p>}</>}
         {canEdit(caller.role) && <DecisionForm disabled={busy} onSave={(decision, note) => void act(async () => { await teamApi.annotate(record.key, decision, note); return `Saved “${decision}” for ${title(record)}.` })} />}
       </article>)}</div>
       {reviewed.length > 0 && <><h4>Reviewed</h4>{reviewed.map(record => <div className="lab-saved" key={record.key}><div>

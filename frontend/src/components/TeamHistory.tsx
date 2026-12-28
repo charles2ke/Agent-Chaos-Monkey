@@ -28,7 +28,7 @@ function Trend({ records }: { records: TeamRecord[] }) {
         <path className="lab-trend__line" d={path} />
         {runs.map((run, i) => run.score !== null && <circle key={run.key} cx={x(i)} cy={y(run.score)} r="3" />)}
       </svg>
-      <figcaption>Scores of the last {runs.length} runs, oldest first: {runs.map(run => run.score ?? 'not scored').join(', ')}.{baselineScore !== null && ` Dashed line: baseline ${baselineScore}.`}</figcaption>
+      <figcaption>Scores (0 to 100) of the last {runs.length} runs, oldest first: {runs.map(run => run.score ?? 'not scored').join(', ')}.{baselineScore !== null && ` Dashed line: baseline ${baselineScore}.`}</figcaption>
     </figure>
   )
 }

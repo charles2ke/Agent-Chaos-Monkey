@@ -1,0 +1,231 @@
+import { expect, test } from '@playwright/test'
+import type { Page, Request } from '@playwright/test'
+import { goToTab } from '../e2e-support/nav'
+import { defaultDefinition, summarize, validateHistory } from '../src/lab'
+import type { ExperimentDefinition, LabResult, Outcome } from '../src/lab'
+import { simulateLab } from '../src/labSimulation'
+
+const screenshots = 'e2e/screenshots'
+const teamKey = 'team-access-example'
+const hex = (value: number) => value.toString(16).padStart(32, '0')
+const refund = { ...defaultDefinition, name: 'Refund flow', scenario: 'Refund order 1001 once', transport: 'gateway' as const, agentEndpoint: 'https://agent.example/run' }
+
+function record(id: number, scores: (number | null)[], more: Record<string, unknown> = {}, definition: ExperimentDefinition = refund, outcome: Outcome = 'pass') {
+  const startedAt = new Date(Date.UTC(2026, 11, 20 + id, 9, 30)).toISOString()
+  return {
+    key: hex(id), experiment: hex(definition.name.length), actor: 'dana', recordedAt: startedAt, source: 'run', review: null, baseline: false, annotations: [] as unknown[],
+    entry: { ...summarize(simulateLab(definition)), id: `run-${id}`, startedAt, outcome, simulated: false, scores }, ...more,
+  }
+}
+type TeamRecord = ReturnType<typeof record>
+const undecided = { ...refund, name: 'Ticket wording', scenario: 'Create one ticket and tell the customer the truth' }
+const review = { response: 'I think the ticket was created, but I got no confirmation.', undecided: [{ id: 'no-duplicate', detail: 'The gateway saw no idempotency key.' }] }
+const teamRecords = () => [
+  record(5, [100, 40], {}, undecided, 'inconclusive'),
+  record(4, [100, 62]),
+  record(3, [100, 90], { actor: 'lee', baseline: true }),
+  record(2, [100, null], { actor: 'lee', source: 'import' }),
+  record(1, [80, 70]),
+].map(item => item.key === hex(5) ? { ...item, review } : item)
+
+/** A server with the shared history of the contract, kept in memory. */
+async function mockServer(page: Page, { role = 'admin', records = teamRecords() as (TeamRecord | object)[], protectedServer = true } = {}) {
+  const server = { records, requests: [] as Request[], imported: null as unknown }
+  await page.route('**/api/health/ready', route => route.fulfill({ json: { status: 'ready', apiKeyRequired: protectedServer, sharedHistory: true } }))
+  await page.route(/\/api\/(lab|chaos-modes|evaluator)/, route => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    server.requests.push(request)
+    if (protectedServer && request.headers()['x-api-key'] !== teamKey) return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+    const target = server.records.find(item => 'key' in item && path.includes(item.key as string)) as TeamRecord | undefined
+    if (path.endsWith('/capabilities')) return route.fulfill({ json: { agents: [] } })
+    if (path.endsWith('/evaluator')) return route.fulfill({ json: { provider: 'heuristic', model: 'rule-based', configured: false } })
+    if (path.endsWith('/baseline') && target) {
+      for (const item of server.records as TeamRecord[]) if (item.experiment === target.experiment) item.baseline = item === target
+      return route.fulfill({ status: 204 })
+    }
+    if (path.endsWith('/annotations') && target) {
+      const annotation = { id: 'note-1', ...request.postDataJSON(), author: 'dana', createdAt: '2026-12-26T10:00:00Z' }
+      target.annotations.push(annotation)
+      return route.fulfill({ status: 201, json: annotation })
+    }
+    if (path.endsWith('/labelled-cases')) return route.fulfill({ json: { schemaVersion: 1, tests: [{ id: 'labelled-1', name: 'Labelled ticket wording', definition: undecided, baselineOutcome: 'fail' }] } })
+    if (path.endsWith('/history/import')) { server.imported = request.postDataJSON(); return route.fulfill({ json: { imported: 1, skipped: 0 } }) }
+    if (request.method() === 'DELETE' && target) { server.records = server.records.filter(item => item !== target); return route.fulfill({ status: 204 }) }
+    if (path.endsWith('/lab/history')) return route.fulfill({ json: { schemaVersion: 1, caller: { name: 'dana', role }, total: server.records.length, records: server.records } })
+    return route.fulfill({ json: [] })
+  })
+  return server
+}
+async function openLaboratory(page: Page, live = true) {
+  await page.goto('/')
+  await goToTab(page, 'Laboratory')
+  if (!live) return
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Opt in to live tool gateway').check()
+}
+async function useKey(page: Page, key = teamKey) {
+  await page.getByLabel('Team access key (memory only)').fill(key)
+  await page.getByRole('button', { name: 'Use key' }).click()
+}
+const team = (page: Page) => page.getByRole('region', { name: 'Team history' })
+const queue = (page: Page) => page.getByRole('region', { name: 'Review queue' })
+
+test('the team access key is sent as a header and stays in memory', async ({ page }) => {
+  const server = await mockServer(page)
+  await openLaboratory(page)
+  await expect(team(page).getByText(/Enter the team access key/)).toBeVisible()
+  await useKey(page, 'wrong-key')
+  await expect(page.getByRole('alert')).toContainText('The team access key is missing or wrong (HTTP 401).')
+
+  server.requests.length = 0
+  await useKey(page)
+  await expect(page.getByText('Key accepted.')).toBeVisible()
+  await expect(team(page).getByText(/Signed in as dana \(admin\)/)).toBeVisible()
+  await expect.poll(() => new Set(server.requests.map(r => new URL(r.url()).pathname)).size).toBeGreaterThanOrEqual(4)
+  for (const request of server.requests) {
+    expect(request.headers()['x-api-key']).toBe(teamKey)
+    expect(request.url()).not.toContain(teamKey)
+  }
+  await page.getByLabel('Experiment name', { exact: true }).fill(`Pasted ${teamKey}`)
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('chaos-monkey.laboratory.v1'))).toContain('Pasted [REDACTED]')
+  expect(await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href]))).not.toContain(teamKey)
+  await page.reload()
+  await goToTab(page, 'Laboratory')
+  await expect(page.getByLabel('Team access key (memory only)')).toHaveValue('')
+})
+
+test('team history compares runs with their baseline and offers actions by role', async ({ page }) => {
+  const server = await mockServer(page, { records: [...teamRecords(), { ...record(6, [1]), surprise: true }] })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(team(page).getByText(/Showing 5 of 6 records/)).toBeVisible()
+  await expect(team(page).getByText(/^1 record cannot be shown/)).toBeVisible()
+  await expect(team(page).getByText('−14 against the baseline')).toBeVisible()
+  await expect(team(page).getByText(/0 against the baseline \(1 of 2 runs scored in both\)/)).toBeVisible()
+  await expect(team(page).getByText(/oldest first: 75, 100, 95, 81\. Dashed line: baseline 95\./)).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 2150 })
+  await team(page).evaluate(section => section.scrollIntoView())
+  await page.screenshot({ path: `${screenshots}/15-laboratory-team-history.png` })
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  const top = await team(page).evaluate(section => section.getBoundingClientRect().top + window.scrollY)
+  const bottom = await queue(page).evaluate(section => section.getBoundingClientRect().bottom + window.scrollY)
+  await page.screenshot({ path: `${screenshots}/16-laboratory-team-history-mobile.png`, fullPage: true, clip: { x: 0, y: top, width: 390, height: bottom - top } })
+  await page.setViewportSize({ width: 1440, height: 900 })
+
+  await team(page).getByRole('button', { name: /^Set as baseline: Refund flow/ }).first().click()
+  await expect(team(page).getByText(/is now the baseline of Refund flow/)).toBeVisible()
+  await expect(team(page).getByText('+14 against the baseline')).toBeVisible()
+  await expect(team(page).getByRole('heading', { name: '06 / Team history' })).toBeFocused()
+
+  const downloading = page.waitForEvent('download')
+  await team(page).getByRole('button', { name: 'Export team history' }).click()
+  const chunks = []
+  for await (const chunk of (await (await downloading).createReadStream())!) chunks.push(chunk)
+  const exported = Buffer.concat(chunks)
+  expect(validateHistory(JSON.parse(exported.toString()))).toHaveLength(5)
+  await team(page).getByLabel('Import into team history').setInputFiles({ name: 'history.json', mimeType: 'application/json', buffer: exported })
+  await expect(team(page).getByText('Imported 1 records into the team history, skipped 0.')).toBeVisible()
+  expect(validateHistory(server.imported)).toHaveLength(5)
+
+  await team(page).getByRole('button', { name: /^Delete record: Refund flow/ }).first().click()
+  expect(server.records).toHaveLength(6)
+  await team(page).getByRole('button', { name: /^Delete for the whole team/ }).click()
+  await expect(team(page).getByText(/Showing 4 of 5 records/)).toBeVisible()
+
+  await team(page).getByRole('button', { name: /^Load into editor: Refund flow/ }).first().click()
+  await expect(page.getByLabel('Experiment name', { exact: true })).toHaveValue('Refund flow')
+  await expect(page.getByLabel('Experiment name', { exact: true })).toBeFocused()
+})
+
+test('a viewer reads the team history without buttons that the server would refuse', async ({ page }) => {
+  await mockServer(page, { role: 'viewer', protectedServer: false })
+  await openLaboratory(page, false)
+  await expect(page.getByText(/This server also keeps a shared team history/)).toBeVisible()
+  await expect(page.getByLabel('Team access key (memory only)')).toHaveCount(0)
+  await openLaboratory(page)
+  await expect(team(page).getByRole('button', { name: /^Load into editor/ })).toHaveCount(5)
+  await expect(team(page).getByRole('button', { name: /baseline|Delete/ })).toHaveCount(0)
+  await expect(team(page).getByLabel('Import into team history')).toHaveCount(0)
+  await expect(queue(page).getByText(/I got no confirmation/)).toBeVisible()
+  await expect(queue(page).getByRole('button', { name: 'Save decision' })).toHaveCount(0)
+})
+
+test('a decision leaves the review queue and becomes a local regression case', async ({ page }) => {
+  await mockServer(page, { role: 'editor' })
+  await openLaboratory(page)
+  await useKey(page)
+  await expect(queue(page).getByText('1 waiting for review')).toBeVisible()
+  await expect(queue(page).getByText(undecided.scenario)).toBeVisible()
+  await expect(queue(page).getByText('The gateway saw no idempotency key.')).toBeVisible()
+  await queue(page).getByLabel('Decision').selectOption('fail')
+  await queue(page).getByLabel('Note').fill('It claims a ticket without evidence.')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+  await expect(queue(page).getByText('0 waiting for review')).toBeVisible()
+  await expect(queue(page).getByText('It claims a ticket without evidence.')).toBeVisible()
+  await expect(queue(page).getByText(/^dana · Dec 26, 2026/)).toBeVisible()
+  await queue(page).getByRole('button', { name: 'Add labelled cases to the local suite' }).click()
+  await expect(queue(page).getByText('Added 1 case to the saved regression tests. Nothing was executed.')).toBeVisible()
+  const saved = page.getByRole('region', { name: 'Saved regression tests' })
+  await expect(saved.getByText('Labelled ticket wording')).toBeVisible()
+  await expect(saved.getByText(/Baseline: fail · Not rerun/)).toBeVisible()
+})
+
+test('a captured trace becomes a regression case or is judged without faults', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  const trace = { spans: [{ name: 'execute_tool' }] }
+  const posted: Record<string, unknown> = {}
+  await page.route('**/api/lab/traces/import', route => {
+    posted.import = route.request().postDataJSON()
+    return route.fulfill({ json: { test: { id: 'trace-1', name: 'Captured refund', definition: { ...refund, transport: 'simulation' } }, notes: ['The trace has no timing, so latency assertions were left out.'] } })
+  })
+  await page.route('**/api/lab/shadow', route => {
+    posted.shadow = route.request().postDataJSON()
+    return route.fulfill({ json: { ...simulateLab({ ...refund, transport: 'simulation', name: 'Shadow refund' }), id: 'shadow-1' } })
+  })
+  await openLaboratory(page, false)
+  const panel = page.getByRole('region', { name: 'Captured trace' })
+  await expect(panel.getByText(/Live mode only/)).toBeVisible()
+  await expect(panel.getByLabel('Trace file (JSON)')).toBeDisabled()
+  await openLaboratory(page)
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from('{broken') })
+  await expect(panel.getByRole('alert')).toContainText('Trace rejected:')
+  await panel.getByLabel('Trace file (JSON)').setInputFiles({ name: 'trace.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(trace)) })
+  await panel.getByRole('button', { name: 'Create a regression case' }).click()
+  await expect(panel.getByText(/latency assertions were left out/)).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Saved regression tests' }).getByText('Captured refund')).toBeVisible()
+  await panel.getByRole('button', { name: 'Judge without injecting faults' }).click()
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByText(/Shadow refund/)).toBeVisible()
+  expect(posted).toEqual({ import: trace, shadow: { trace } })
+})
+
+test('live trials show progress, and cancelling keeps the finished samples', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  const outcomes: Outcome[] = ['pass', 'inconclusive']
+  let runs = 0
+  await page.route('**/api/lab/run', async route => {
+    const outcome = outcomes[runs++]
+    if (!outcome) return // The third trial never answers.
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: { ...result, outcome, runs: result.runs.map(run => ({ ...run, simulation: false, outcome, assertions: run.assertions.map(a => ({ ...a, outcome })) })) } })
+  })
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('4')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+  await expect(page.getByText('Trial 3 of 4 is running.')).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel trials' }).click()
+  const results = page.getByRole('region', { name: 'Trial results' })
+  await expect(results.getByText(/2 of 4 trials completed, then cancelled\. Whole trials: 1 passed, 0 failed, 1 inconclusive/)).toBeVisible()
+  await expect(results.getByRole('cell', { name: /^1 \/ 2 0 failed · 1 inconclusive/ }).first()).toBeVisible()
+  await expect(results.getByRole('cell', { name: /^50% of 2 samples/ }).first()).toBeVisible()
+  await expect(results.getByText('flaky', { exact: true }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Run laboratory experiment' })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 1400 })
+  await results.screenshot({ path: `${screenshots}/18-laboratory-live-trials.png` })
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect(runs).toBe(3)
+})

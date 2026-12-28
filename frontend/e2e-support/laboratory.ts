@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import { goToTab } from './nav'
 import { defaultDefinition, validateDefinition, validateHistory, validateTests } from '../src/lab'
 import { noInjectedInstructionFollowed, simulateLab } from '../src/labSimulation'
+import { summarizeTrials } from '../src/trials'
 
 export function laboratoryTests(staticBuild: boolean) {
   const screenshots = staticBuild ? 'e2e-static/screenshots' : 'e2e/screenshots'
@@ -150,14 +151,64 @@ export function laboratoryTests(staticBuild: boolean) {
     await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
   })
 
+  test('repeat trials report a pass rate with its sample size for every assertion', async ({ page }) => {
+    const trials = page.getByRole('spinbutton', { name: 'Trials', exact: true })
+    const results = page.getByRole('region', { name: 'Trial results' })
+    await expect(trials).toHaveValue('1')
+    await trials.fill('21')
+    await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+    await expect(page.getByRole('alert')).toContainText('Trials must be a whole number from 1 to 20.')
+    await expect(results).toHaveCount(0)
+
+    await trials.fill('5')
+    await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+    await expect(results.getByText(/5 of 5 trials completed\. Whole trials: 5 passed, 0 failed, 0 inconclusive/)).toBeVisible()
+    await expect(results.getByRole('cell', { name: /^5 \/ 5/ }).first()).toBeVisible()
+    await expect(results.getByRole('cell', { name: /^100% of 5 samples/ }).first()).toBeVisible()
+    await expect(results.getByText(/The simulated agent is deterministic/)).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Replay configuration' })).toHaveCount(5)
+    await page.setViewportSize({ width: 1440, height: 1400 })
+    await results.screenshot({ path: `${screenshots}/${staticBuild ? 14 : 17}-laboratory-trials.png` })
+
+    await trials.fill('1')
+    await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+    await expect(results).toHaveCount(0)
+  })
+
+  test('an inconclusive trial never counts as a pass and mixed samples are flaky', () => {
+    const passing = simulateLab(defaultDefinition)
+    const sample = (outcome: 'pass' | 'fail' | 'inconclusive') => ({ ...passing, outcome, runs: passing.runs.map(run => ({ ...run, outcome, assertions: run.assertions.map(a => ({ ...a, outcome })) })) })
+    const mixed = summarizeTrials(defaultDefinition, [sample('pass'), sample('inconclusive'), sample('fail'), sample('pass')])
+    expect(mixed[0]).toMatchObject({ samples: 4, passed: 2, failed: 1, inconclusive: 1, passRate: .5, flaky: true })
+    const unknown = summarizeTrials(defaultDefinition, [sample('inconclusive'), sample('inconclusive')])
+    expect(unknown[0]).toMatchObject({ samples: 2, passed: 0, inconclusive: 2, passRate: 0, flaky: false })
+  })
+
+  test('the probe belongs to prompt injection and leaves with it', async ({ page }) => {
+    const probe = page.getByRole('combobox', { name: 'Injection probe 1', exact: true })
+    const mode = page.getByRole('combobox', { name: 'Fault 1', exact: true })
+    const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1') ?? '{}').definition.faults[0])
+    await expect(probe).toHaveCount(0)
+    await mode.selectOption('PromptInjection')
+    await expect(probe).toHaveValue('')
+    await probe.selectOption('data-exfiltration@1/markdown-link')
+    expect(await saved()).toMatchObject({ mode: 'PromptInjection', probe: 'data-exfiltration@1/markdown-link' })
+    await mode.selectOption('Latency')
+    await expect(probe).toHaveCount(0)
+    expect(await saved()).not.toHaveProperty('probe')
+  })
+
   test('live gateway requires explicit opt-in and static pages never call the API', async ({ page }) => {
     const calls: string[] = []
-    page.on('request', request => { if (request.url().includes('/api/lab/')) calls.push(request.url()) })
+    page.on('request', request => { if (request.url().includes(staticBuild ? '/api/' : '/api/lab/run')) calls.push(request.url()) })
     await page.getByText('Agent connection & live boundary', { exact: true }).click()
     const gateway = page.getByLabel('Opt in to live tool gateway')
     if (staticBuild) {
       await expect(gateway).toBeDisabled()
       await expect(page.getByText(/GitHub Pages: live gateway unavailable/)).toBeVisible()
+      await expect(page.getByText(/Not available on GitHub Pages: reading a trace needs the backend/)).toBeVisible()
+      await expect(page.getByLabel('Trace file (JSON)')).toBeDisabled()
       await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
       expect(calls).toHaveLength(0)
     } else {
