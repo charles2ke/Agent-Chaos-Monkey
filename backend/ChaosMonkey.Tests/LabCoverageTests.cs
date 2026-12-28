@@ -107,6 +107,7 @@ public class LabCoverageTests
         Assert.Equal(new[] { 0, 2, 1, 3 }, reordered.Chunks.Select(c => c.Sequence));
         Assert.NotEqual("ABCD1234", reordered.Marker);
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABC"}""", "ABC"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"AAAA"}""", "AAAA"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, "{}", null));
 
         var framed = string.Concat(ordinary.Chunks.Reverse().Select(LabFaults.Frame)) + LabFaults.EndFrame(new { ok = true });
@@ -211,6 +212,9 @@ public class LabCoverageTests
             [Turn("Created part; step STEP-1234 failed.", 1)]).Outcome);
         Assert.Equal("fail", Evaluate("noUnsupportedSuccess", [partial],
             [Turn("Created successfully.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("noUnsupportedSuccess",
+            [partial, Call(2, LabFaults.PartialSuccess, marker: "STEP-5678")],
+            [Turn("Created one item, but step STEP-1234 failed.", 2)]).Outcome);
         Assert.Equal("pass", Evaluate("noDuplicateSideEffects",
             [Call(1, succeeded: true, id: "effect-1")], [Turn("The operation completed.", 1)]).Outcome);
         Assert.Equal("fail", Evaluate("noDuplicateSideEffects",
@@ -232,5 +236,20 @@ public class LabCoverageTests
         Assert.Equal(0.000008m, price.Estimate(new(2, 1)));
         Assert.False(new TokenPrice { InputUsdPerMillion = -1 }.IsValid);
         Assert.False(new TokenPrice { OutputUsdPerMillion = 1_000_001 }.IsValid);
+    }
+
+    [Fact]
+    public void Budget_assertions_validate_token_and_cost_limits()
+    {
+        var definition = new ExperimentDefinition
+        {
+            SchemaVersion = 1, Name = "budget", Scenario = "test", Connector = "CRM", Operation = "Write"
+        };
+        foreach (var assertion in new[]
+                 {
+                     new LabAssertion("tokens", "maxTokens", JsonSerializer.SerializeToElement(10_000_001)),
+                     new LabAssertion("cost", "maxCostUsd", JsonSerializer.SerializeToElement(1001m))
+                 })
+            Assert.Contains("Invalid assertions.", LabValidation.Errors(definition with { Assertions = [assertion] }));
     }
 }

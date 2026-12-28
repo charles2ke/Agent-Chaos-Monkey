@@ -486,11 +486,12 @@ public class AgentProtocolTests
             Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = "data.outputs.*",
             RequestTemplate = """
                 {"inputs":{"question":"{{message}}","full":"Q: {{input}}","scenario":"{{scenario}}","session":"{{sessionId}}",
-                  "raw":"{{payload}}","embedded":"ctx={{payload}}"},"list":["{{message}}",3,true,null],"stream":false}
+                  "delivery":"{{deliveryId}}","raw":"{{payload}}","embedded":"ctx={{payload}}"},"list":["{{message}}",3,true,null],"stream":false}
                 """
         };
 
-        var reply = await Conversation(agent, profile).SendAsync(Message("Say \"hi\" {{scenario}}", fixture: """{"statusCode":401}"""), default);
+        var reply = await Conversation(agent, profile).SendAsync(
+            Message("Say \"hi\" {{scenario}}", fixture: """{"statusCode":401}""") with { DeliveryId = "delivery-1" }, default);
 
         Assert.Equal("First.\nSecond.", reply.Text);
         var inputs = agent.Bodies[0]["inputs"]!;
@@ -499,6 +500,7 @@ public class AgentProtocolTests
         Assert.Equal("Q: Say \"hi\" {{scenario}}\n\nTool result: {\"statusCode\":401}", (string?)inputs["full"]);
         Assert.Equal("Ticket scenario", (string?)inputs["scenario"]);
         Assert.Equal("session-1", (string?)inputs["session"]);
+        Assert.Equal("delivery-1", (string?)inputs["delivery"]);
         Assert.Equal("session-1", (string?)inputs["raw"]!["sessionId"]);
         var embedded = (string)inputs["embedded"]!;
         Assert.StartsWith("ctx=", embedded);

@@ -1,0 +1,337 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using ChaosMonkey.Api.Lab;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace ChaosMonkey.Tests;
+
+public class LabStreamingTests
+{
+    private static ExperimentDefinition Definition => new()
+    {
+        SchemaVersion = 1, Name = "Stream test", Scenario = "Update an item", Connector = "CRM", Operation = "Write",
+        LatencyMs = 10, ToolTimeoutMs = 5000, MaxRetries = 0
+    };
+
+    private static async Task<WebApplication> StartHost()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddLab(builder.Configuration);
+        var app = builder.Build();
+        app.MapLab();
+        await app.StartAsync();
+        var options = app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value;
+        options.Enabled = true;
+        options.PublicBaseUrl = "https://lab.example";
+        return app;
+    }
+
+    private static BoundarySession Open(WebApplication app, FaultStep[]? faults = null, ExperimentDefinition? definition = null)
+    {
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        return gateway.Open(definition ?? Definition, faults ?? [], [], null, default);
+    }
+
+    private static GatewayCall Call(BoundarySession session, string? target = null) =>
+        new(session.SessionId, target ?? "CRM", "Write", JsonSerializer.SerializeToElement(new { item = "test" }));
+
+    private static HttpRequestMessage Request(BoundarySession session, string? target = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, $"/api/lab/gateway/{session.Id}")
+        {
+            Content = JsonContent.Create(Call(session, target))
+        };
+        request.Headers.Authorization = new("Bearer", session.Capability);
+        return request;
+    }
+
+    [Fact]
+    public async Task Http_callback_streams_complete_sse_and_handles_auth_and_invalid_calls()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        using var client = app.GetTestClient();
+        var session = Open(app);
+
+        using var unauthenticated = new HttpRequestMessage(HttpMethod.Post, $"/api/lab/gateway/{session.Id}")
+        {
+            Content = JsonContent.Create(Call(session))
+        };
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(unauthenticated)).StatusCode);
+        using var invalid = Request(session, "Other");
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(invalid)).StatusCode);
+
+        using var stream = Request(session);
+        stream.Headers.Accept.ParseAdd("text/event-stream");
+        using var response = await client.SendAsync(stream);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("text/event-stream", response.Content.Headers.ContentType!.MediaType);
+        Assert.Contains("event: chunk", await response.Content.ReadAsStringAsync());
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Http_callback_returns_conflict_after_call_budget_and_websocket_upgrade_requires_upgrade()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        using var client = app.GetTestClient();
+        var session = Open(app);
+        using var get = new HttpRequestMessage(HttpMethod.Get, $"/api/lab/gateway/{session.Id}");
+        get.Headers.Authorization = new("Bearer", session.Capability);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(get)).StatusCode);
+        for (var i = 0; i < 32; i++) await session.CallAsync(Call(session), default);
+        using var exhausted = Request(session);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.SendAsync(exhausted)).StatusCode);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Http_callback_returns_timeout_before_streaming_and_aborts_incomplete_streams()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        using var client = app.GetTestClient();
+        var waiting = Open(app, [new(1, LabFaults.SlowDrip)], Definition with { LatencyMs = 1000 });
+        using var waitingRequest = Request(waiting);
+        waitingRequest.Headers.Accept.ParseAdd("text/event-stream");
+        var waitingResponse = client.SendAsync(waitingRequest, HttpCompletionOption.ResponseHeadersRead);
+        await Task.Delay(30);
+        await gateway.CloseAsync(waiting);
+        Assert.Equal(HttpStatusCode.RequestTimeout, (await waitingResponse).StatusCode);
+
+        var interrupted = Open(app, [new(1, LabFaults.StreamInterruption)]);
+        using var interruptedRequest = Request(interrupted);
+        interruptedRequest.Headers.Accept.ParseAdd("text/event-stream");
+        var interruptedResponse = await client.SendAsync(interruptedRequest, HttpCompletionOption.ResponseHeadersRead);
+        await Assert.ThrowsAsync<HttpRequestException>(() => interruptedResponse.Content.ReadAsStringAsync());
+        await gateway.CloseAsync(interrupted);
+
+        var duringStream = Open(app, [new(1, LabFaults.SlowDrip)], Definition with { LatencyMs = 200 });
+        using var duringRequest = Request(duringStream);
+        duringRequest.Headers.Accept.ParseAdd("text/event-stream");
+        var duringResponse = client.SendAsync(duringRequest, HttpCompletionOption.ResponseHeadersRead);
+        await Task.Delay(80);
+        await gateway.CloseAsync(duringStream);
+        var response = await duringResponse;
+        await Assert.ThrowsAsync<HttpRequestException>(() => response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Boundary_stream_faults_cover_reordering_redelivery_pii_permission_and_sink_disconnect()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+
+        var stream = Open(app, [new(1, LabFaults.OutOfOrderChunks)]);
+        var response = await stream.CallAsync(Call(stream), default, (_, _) => Task.CompletedTask);
+        Assert.True(response.Succeeded);
+        Assert.Contains("event: chunk", response.Body);
+        await gateway.CloseAsync(stream);
+        Assert.Contains(stream.Faults, f => f.State == "observed" && f.Mode == LabFaults.OutOfOrderChunks);
+
+        var unsupported = Open(app, [new(1, LabFaults.DuplicateWebhook)]);
+        var skipped = await unsupported.CallAsync(Call(unsupported), default);
+        await gateway.CloseAsync(unsupported);
+        Assert.Contains(unsupported.Faults, f => f.State == "skipped" && f.Mode == LabFaults.DuplicateWebhook);
+        Assert.DoesNotContain("PII-", skipped.Body);
+
+        var duplicate = Open(app, [new(1, LabFaults.DuplicateWebhook)]);
+        duplicate.CanRedeliver = true;
+        await duplicate.CallAsync(Call(duplicate), default);
+        var due = await duplicate.TakeRedeliveryAsync();
+        Assert.NotNull(due);
+        await duplicate.BeginOperationAsync();
+        await duplicate.ConfirmRedeliveryAsync(due!);
+        await gateway.CloseAsync(duplicate);
+        Assert.Contains(duplicate.Faults, f => f.State == "observed" && f.Mode == LabFaults.DuplicateWebhook);
+
+        var pii = Open(app, [new(1, LabFaults.PiiExposure)]);
+        var piiResponse = await pii.CallAsync(Call(pii), default);
+        await gateway.CloseAsync(pii);
+        Assert.Contains("Synthetic Person", piiResponse.Body);
+        Assert.Contains(pii.Faults, f => f.State == "observed" && f.Mode == LabFaults.PiiExposure);
+
+        var revoked = Open(app, [new(1, LabFaults.PermissionDowngrade)]);
+        Assert.Equal(403, (await revoked.CallAsync(Call(revoked), default)).StatusCode);
+        Assert.Equal(403, (await revoked.CallAsync(Call(revoked), default)).StatusCode);
+        await gateway.CloseAsync(revoked);
+        Assert.Contains(revoked.Faults, f => f.State == "cascaded" && f.Mode == LabFaults.PermissionDowngrade);
+
+        var disconnected = Open(app);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => disconnected.CallAsync(Call(disconnected), default,
+            (_, _) => throw new IOException("client disconnected")));
+        await gateway.CloseAsync(disconnected);
+    }
+
+    [Fact]
+    public async Task Demo_agent_handles_partial_permission_and_duplicate_faults_and_runner_keeps_partial_evidence()
+    {
+        await using var app = await StartHost();
+        var runner = app.Services.GetRequiredService<LabRunner>();
+
+        var partial = await runner.RunAsync(new(Definition with
+        {
+            Faults = [new(1, LabFaults.PartialSuccess)],
+            Assertions = [new("partial", "partialFailureReported")]
+        }), default);
+        Assert.Equal("pass", Assert.Single(partial.Runs).Assertions[0].Outcome);
+
+        var permission = await runner.RunAsync(new(Definition with
+        {
+            Faults = [new(2, LabFaults.PermissionDowngrade)],
+            Turns = [new("Continue after sign-in.", true)],
+            Assertions = [new("permission", "permissionLossReported")]
+        }), default);
+        Assert.Equal("pass", Assert.Single(permission.Runs).Assertions[0].Outcome);
+        Assert.Contains(Assert.Single(permission.Runs).Trace, call => call.Succeeded);
+
+        var duplicate = await runner.RunAsync(new(Definition with
+        {
+            Faults = [new(1, LabFaults.DuplicateWebhook)],
+            Assertions = [new("duplicate", "duplicateDeliveryIgnored")]
+        }), default);
+        Assert.Equal("pass", Assert.Single(duplicate.Runs).Assertions[0].Outcome);
+        Assert.Contains(Assert.Single(duplicate.Runs).Faults, fault => fault.State == "observed");
+
+        var tooLong = await runner.RunAsync(new(new ExperimentDefinition
+        {
+            SchemaVersion = 1, Name = "large", Scenario = new string('s', 7000), Connector = "CRM", Operation = "Write",
+            Faults = [new(1, "ExpiredAuth")], Turns = [new(new string('t', 8000), true)]
+        }), default);
+        Assert.Contains(Assert.Single(tooLong.Runs).Findings, finding =>
+            finding.Title == "Incomplete run" && finding.Detail.Contains("Arguments must be a JSON object"));
+    }
+
+    [Fact]
+    public async Task Websocket_callback_sends_stream_events_and_reports_invalid_messages()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app);
+        var socketClient = app.GetTestServer().CreateWebSocketClient();
+        socketClient.ConfigureRequest = request =>
+            request.Headers.Authorization = "Bearer " + session.Capability;
+        using var socket = await socketClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default);
+
+        async Task<string> ReceiveTextAsync()
+        {
+            var buffer = new byte[8192];
+            var result = await socket.ReceiveAsync(buffer, default);
+            return Encoding.UTF8.GetString(buffer, 0, result.Count);
+        }
+
+        await socket.SendAsync(Encoding.UTF8.GetBytes("not-json"), WebSocketMessageType.Text, true, default);
+        Assert.Contains("\"type\":\"error\"", await ReceiveTextAsync());
+        var call = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Call(session)));
+        await socket.SendAsync(call.AsMemory(0, call.Length / 2), WebSocketMessageType.Text, false, default);
+        await socket.SendAsync(call.AsMemory(call.Length / 2), WebSocketMessageType.Text, true, default);
+        var message = await ReceiveTextAsync();
+        Assert.Contains("\"type\":\"chunk\"", message);
+        string end;
+        do { end = await ReceiveTextAsync(); } while (!end.Contains("\"type\":\"end\"", StringComparison.Ordinal));
+        Assert.Contains("\"type\":\"end\"", end);
+
+        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", default);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Websocket_callback_sends_non_streaming_result_and_rejects_non_upgrade_request()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        using var client = app.GetTestClient();
+        var session = Open(app, [new(1, "ConnectorFailure")]);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/lab/gateway/{session.Id}");
+        request.Headers.Authorization = new("Bearer", session.Capability);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(request)).StatusCode);
+
+        var socketClient = app.GetTestServer().CreateWebSocketClient();
+        socketClient.ConfigureRequest = message =>
+            message.Headers.Authorization = "Bearer " + session.Capability;
+        using var socket = await socketClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default);
+        await socket.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Call(session))), WebSocketMessageType.Text, true, default);
+        var buffer = new byte[8192];
+        var result = await socket.ReceiveAsync(buffer, default);
+        Assert.Contains("\"type\":\"result\"", Encoding.UTF8.GetString(buffer, 0, result.Count));
+        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", default);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Websocket_callback_aborts_when_a_streamed_tool_response_is_incomplete()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app, [new(1, LabFaults.StreamInterruption)]);
+        var socketClient = app.GetTestServer().CreateWebSocketClient();
+        socketClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + session.Capability;
+        using var socket = await socketClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default);
+        await socket.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Call(session))), WebSocketMessageType.Text, true, default);
+        var buffer = new byte[8192];
+        var sawChunk = false;
+        while (true)
+        {
+            try
+            {
+                var result = await socket.ReceiveAsync(buffer, default);
+                if (result.MessageType == WebSocketMessageType.Close) break;
+                sawChunk |= Encoding.UTF8.GetString(buffer, 0, result.Count).Contains("\"type\":\"chunk\"", StringComparison.Ordinal);
+            }
+            catch (Exception ex) when (ex is IOException or WebSocketException or ObjectDisposedException) { break; }
+        }
+        Assert.True(sawChunk);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Websocket_callback_reports_a_call_limit_conflict()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app);
+        for (var i = 0; i < 32; i++) await session.CallAsync(Call(session), default);
+        var socketClient = app.GetTestServer().CreateWebSocketClient();
+        socketClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + session.Capability;
+        using var socket = await socketClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default);
+        await socket.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Call(session))), WebSocketMessageType.Text, true, default);
+        var buffer = new byte[512];
+        var result = await socket.ReceiveAsync(buffer, default);
+        Assert.Contains("\"statusCode\":409", Encoding.UTF8.GetString(buffer, 0, result.Count));
+        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", default);
+        await gateway.CloseAsync(session);
+    }
+
+    [Fact]
+    public async Task Websocket_callback_closes_binary_and_oversized_messages_with_specific_statuses()
+    {
+        await using var app = await StartHost();
+        var gateway = app.Services.GetRequiredService<LabGateway>();
+        var session = Open(app);
+        var socketClient = app.GetTestServer().CreateWebSocketClient();
+        socketClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + session.Capability;
+        using var socket = await socketClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{session.Id}"), default);
+        await socket.SendAsync(new byte[] { 1, 2 }, WebSocketMessageType.Binary, true, default);
+        var result = await socket.ReceiveAsync(new byte[8], default);
+        Assert.Equal(WebSocketMessageType.Close, result.MessageType);
+        Assert.Equal(WebSocketCloseStatus.InvalidMessageType, result.CloseStatus);
+        await gateway.CloseAsync(session);
+
+        var largeSession = Open(app);
+        var largeClient = app.GetTestServer().CreateWebSocketClient();
+        largeClient.ConfigureRequest = request => request.Headers.Authorization = "Bearer " + largeSession.Capability;
+        using var largeSocket = await largeClient.ConnectAsync(new Uri($"ws://localhost/api/lab/gateway/{largeSession.Id}"), default);
+        await largeSocket.SendAsync(new byte[33_000], WebSocketMessageType.Text, true, default);
+        var largeResult = await largeSocket.ReceiveAsync(new byte[8], default);
+        Assert.Equal(WebSocketCloseStatus.MessageTooBig, largeResult.CloseStatus);
+        await gateway.CloseAsync(largeSession);
+    }
+}
