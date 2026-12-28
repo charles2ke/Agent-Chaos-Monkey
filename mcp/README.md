@@ -75,3 +75,26 @@ version 1 schema as [`examples/demo-suite.json`](../examples/demo-suite.json).
 - Run connector results are simulations. Only Laboratory runs distinguish
   gateway-observed evidence, and missing observations yield `inconclusive`
   rather than a fabricated pass.
+
+## Publishing
+
+The package version must match in `mcp/package.json`, `mcp/package-lock.json`,
+`mcp/server.mjs` and both `version` fields of the root `server.json`;
+`npm test` fails if they differ.
+
+Pushing an `mcp-v*` tag runs
+[`publish-mcp.yml`](../.github/workflows/publish-mcp.yml), which publishes with
+npm provenance. To publish from a laptop instead (for example the first
+publish, before `npx agent-chaos-monkey-mcp` resolves), disable provenance —
+`publishConfig.provenance` is `true` and fails outside CI:
+
+```bash
+cd mcp && npm test && npm publish --no-provenance
+```
+
+Then, from the repository root, list the server in the MCP registry (the npm
+package must already exist, since the registry checks its `mcpName`):
+
+```bash
+mcp-publisher validate && mcp-publisher login github && mcp-publisher publish
+```

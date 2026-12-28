@@ -717,7 +717,8 @@ cd mcp && npm install && npm start   # from a clone: stdio MCP server, npm test 
 `CHAOS_API_URL`, `CHAOS_AGENT_API_KEY` and `CHAOS_TIMEOUT_MS` configure it.
 Credentials are environment-only and are never accepted as tool arguments, agent
 endpoints must be HTTPS (loopback HTTP allowed), and responses are redacted before
-they reach the model. See [`mcp/README.md`](mcp/README.md).
+they reach the model. See [`mcp/README.md`](mcp/README.md), which also covers
+[publishing to npm and the MCP registry](mcp/README.md#publishing).
 
 > **Break → Observe → Judge → Generate Eval → Fix → Re-test → PR Gate.**
 
