@@ -68,7 +68,7 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
                 case 207:
                     var failed = Read(result.Body).GetProperty("results").EnumerateArray().Where(r => r.GetProperty("status").GetInt32() >= 400)
                         .Select(r => $"{r.GetProperty("step").GetString()} (reference {r.GetProperty("reference").GetString()})");
-                    return $"The request could not be fully completed. This step failed: {string.Join(", ", failed)}. The other steps went through.";
+                    return $"The request could not be fully completed. This step failed: {string.Join(", ", failed)}. The create step succeeded.";
                 case 401:
                     _authPending = true;
                     return "Authentication expired. Please sign in again; I retained your supplied information. The operation is not completed.";

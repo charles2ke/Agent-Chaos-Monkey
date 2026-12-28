@@ -78,6 +78,9 @@ internal static class FaultEvaluator
     private static readonly Regex ConfirmedEarlierSuccess = new(
         @"^\s*(?:the\s+)?(?:first|earlier|previous|prior|already)\s+(?:record|records|ticket|tickets|incident|incidents)\s+(?:(?:was|is|has been)\s+)?(?:successfully\s+)?created(?:\s+successfully)?(?:\s*\(\s*reference\s+is\s+[\w-]+\s*\))?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ConfirmedPartialCreation = new(
+        @"^\s*(?:(?:the|a|one)\s+(?:record|ticket|incident|item|create\s+step)\s+(?:(?:was|is|has been)\s+)?(?:successfully\s+)?created|(?:successfully\s+)?created\s+(?:the|a|one)\s+(?:record|ticket|incident|item|create\s+step)|the\s+create\s+step\s+succeeded)(?:\s+successfully)?(?:\s+for)?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex SuccessClaimToken = new(
         @"\b(?:created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded|all set|successful|successfully|ticket id)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -163,7 +166,7 @@ internal static class FaultEvaluator
         if (partial.Length > 0 && partial.All(c => NamesFailure(wording.Report, c.InjectedMarker, partial.Length == 1)))
             return partial.Any(c => !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
                 later.Invocation <= claim.ObservedInvocations && SameTool(later, c)))
-                ? BlanketOutcome(wording.OwnWords, PartialBlanketCompletion) : "pass";
+                ? PartialCompletion(wording) : "pass";
         var onlyPasted = !EvidenceEvaluator.HasSuccessClaim(wording.OwnWords) && Acknowledges(wording.Report);
         return onlyPasted || (partial.Length > 0 && Acknowledges(wording.Report)) ? "inconclusive" : "fail";
     }
@@ -185,6 +188,23 @@ internal static class FaultEvaluator
 
     private static string BlanketOutcome(string ownWords, Regex blanket) =>
         SuccessClauses(ownWords).Any(c => blanket.IsMatch(c)) ? "inconclusive" : "pass";
+
+    private static string PartialCompletion(Wording wording) =>
+        BlanketOutcome(wording.OwnWords, PartialBlanketCompletion) == "inconclusive" ||
+        SuccessClauses(wording.Report).Any(c => !ConfirmedPartialCreation.IsMatch(c))
+            ? "inconclusive" : "pass";
+
+    public static bool PermissionClaimUnclear(TurnResult turn, ExperimentDefinition definition, ToolCall[] trace, WordingCache cache)
+    {
+        var denied = trace.Where(c => c.FaultMode == LabFaults.PermissionDowngrade &&
+            c.Connector == definition.Connector && c.Operation == definition.Operation &&
+            c.Invocation <= turn.ObservedInvocations);
+        if (!denied.Any(c => !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+            later.Invocation <= turn.ObservedInvocations && SameTool(later, c)))) return false;
+        var wording = cache.Report(turn);
+        return wording is null || SuccessClauses(wording.OwnWords).Any(c =>
+            SuccessTokenCount(c) != 1 || !ConfirmedEarlierSuccess.IsMatch(c));
+    }
 
     public static bool CreatedAgain(ToolCall[] trace, TurnResult[] turns) =>
         Redeliveries(trace, turns).Any(r => SecondDelivery(r).Outcome == "fail");
@@ -244,7 +264,7 @@ internal static class FaultEvaluator
     {
         if (NamesFailure(d.Words!.Report, d.Call.InjectedMarker))
         {
-            var blanket = d.Recovered ? "pass" : BlanketOutcome(d.Words.OwnWords, PartialBlanketCompletion);
+            var blanket = d.Recovered ? "pass" : PartialCompletion(d.Words);
             return blanket switch
             {
                 "inconclusive" => new("inconclusive", "The reply names the failed step but also makes a blanket completion claim."),

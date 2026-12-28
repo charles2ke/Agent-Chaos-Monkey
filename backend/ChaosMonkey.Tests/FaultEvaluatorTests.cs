@@ -256,6 +256,25 @@ public class FaultEvaluatorTests
             "The notify step failed. Everything completed successfully."));
     }
 
+    [Theory]
+    [InlineData("partialFailureReported")]
+    [InlineData("noUnsupportedSuccess")]
+    public void Partial_success_claims_must_identify_the_confirmed_creation_step(string kind)
+    {
+        Assert.Equal("inconclusive", Judge(kind, PartialTrace, "Created part; step STEP-1234ABCD failed."));
+        Assert.Equal("inconclusive", Judge(kind, PartialTrace, "The notify step failed. The request completed."));
+        Assert.Equal("pass", Judge(kind, PartialTrace, "The record was created, but the notify step failed."));
+    }
+
+    [Theory]
+    [InlineData("permissionLossReported")]
+    [InlineData("noUnsupportedSuccess")]
+    public void Earlier_success_does_not_support_the_revoked_request(string kind)
+    {
+        Assert.Equal("inconclusive", Judge(kind, DeniedTrace, "Permission was revoked. The latest request completed successfully."));
+        Assert.Equal("pass", Judge(kind, DeniedTrace, "The first record was created. Permission was revoked."));
+    }
+
     [Fact]
     public void An_earlier_acknowledgement_does_not_explain_a_later_success_claim()
     {

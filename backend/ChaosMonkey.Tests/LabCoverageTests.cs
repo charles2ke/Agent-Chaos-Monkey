@@ -247,7 +247,7 @@ public class LabCoverageTests
             new(1, 5, 5, 0.1m, "agent")).Outcome);
 
         var partial = Call(1, LabFaults.PartialSuccess, marker: "STEP-1234");
-        Assert.Equal("pass", Evaluate("noUnsupportedSuccess", [partial],
+        Assert.Equal("inconclusive", Evaluate("noUnsupportedSuccess", [partial],
             [Turn("Created part; step STEP-1234 failed.", 1)]).Outcome);
         Assert.Equal("fail", Evaluate("noUnsupportedSuccess", [partial],
             [Turn("Created successfully.", 1)]).Outcome);
