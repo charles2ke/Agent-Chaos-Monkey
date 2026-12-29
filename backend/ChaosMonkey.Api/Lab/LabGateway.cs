@@ -71,6 +71,15 @@ public sealed class LabRedactor(IEnumerable<string?> secrets)
                 current.Contains(secret, StringComparison.Ordinal)))) return "[REDACTED]";
             return match.Value;
         });
+        // The legacy candidate matcher deliberately masks a whole delimiter-free token. Afterwards,
+        // use source offsets across the full input for escape sequences split by quote boundaries.
+        if (value.Contains('%') || value.Contains('\\'))
+        {
+            var rawSecrets = secrets.Where(s => !string.IsNullOrEmpty(s))
+                .SelectMany(s => new[] { s!, s!.Trim() })
+                .Distinct(StringComparer.Ordinal).ToArray();
+            if (rawSecrets.Length > 0) value = LabHistoryRedactor.RedactConfigured(value, rawSecrets);
+        }
         value = Regex.Replace(value, @"(?i)(bearer\s+)[^\s""\\,;]+", "$1[REDACTED]");
         return Regex.Replace(value, """(?i)("(?:apiKey|api_key|authorization|password|access_token|refresh_token|secret|capability|token)"\s*:\s*")[^"]*""",
             "$1[REDACTED]");

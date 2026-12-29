@@ -199,6 +199,37 @@ public class LabTelemetryTests
     }
 
     [Fact]
+    public void Mixed_json_and_percent_escaped_credentials_are_redacted_from_telemetry()
+    {
+        const string credential = "enterprise/key+\"quoted\"";
+        const string mixed = @"prefix-\u0065nterprise\/key%2B%22quoted%22-suffix";
+        const string quotedCredential = "operator\"key-000001";
+        const string escapedAndLiteralQuotes =
+            """prefix-oper%61tor\"key-000001-suffix prefix-oper\u0061tor\"key-000001-suffix prefix-oper%61tor"key-000001-suffix""";
+        var spans = new List<Activity>();
+        var original = Result();
+        var result = original with
+        {
+            Runs =
+            [
+                original.Runs[0] with { Label = mixed },
+                original.Runs[1] with { Label = escapedAndLiteralQuotes }
+            ]
+        };
+
+        using (Listen(spans)) LabTelemetry.Record(result, new LabRedactor([credential, quotedCredential]));
+
+        var labels = Of(result, spans).Where(span => span.DisplayName == "chaos.run")
+            .Select(span => span.GetTagItem("chaos.run.label")).ToArray();
+        Assert.Equal("[REDACTED]", labels[0]);
+        Assert.Equal("prefix-[REDACTED]-suffix prefix-[REDACTED]-suffix prefix-[REDACTED]-suffix", labels[1]);
+        Assert.All(Of(result, spans).Where(span => span.DisplayName == "chaos.run"),
+            span => Assert.DoesNotContain(credential, Text(span)));
+        Assert.All(Of(result, spans).Where(span => span.DisplayName == "chaos.run"),
+            span => Assert.DoesNotContain(quotedCredential, Text(span)));
+    }
+
+    [Fact]
     public async Task A_finished_run_is_recorded_without_scenario_reply_or_markers()
     {
         var spans = new List<Activity>();
@@ -249,7 +280,9 @@ public class LabTelemetryTests
     [Fact]
     public async Task Run_and_suite_http_results_redact_all_enterprise_keys()
     {
-        var secretText = $"{SharedKey} {UserKey}";
+        const string quotedKey = "operator\"key-000001";
+        const string mixedQuotedKey = """oper%61tor\"key-000001""";
+        var secretText = $"{SharedKey} {UserKey} {mixedQuotedKey}";
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -258,7 +291,10 @@ public class LabTelemetryTests
             ["Enterprise:ApiKey"] = SharedKey,
             ["Enterprise:Users:0:Name"] = "reviewer",
             ["Enterprise:Users:0:ApiKey"] = UserKey,
-            ["Enterprise:Users:0:Role"] = "editor"
+            ["Enterprise:Users:0:Role"] = "editor",
+            ["Enterprise:Users:1:Name"] = "operator",
+            ["Enterprise:Users:1:ApiKey"] = quotedKey,
+            ["Enterprise:Users:1:Role"] = "editor"
         });
         builder.Services.AddEnterprise(builder.Configuration);
         builder.Services.AddLab(builder.Configuration);
@@ -289,10 +325,11 @@ public class LabTelemetryTests
         var runJson = await runResponse.Content.ReadAsStringAsync();
         Assert.DoesNotContain(SharedKey, runJson);
         Assert.DoesNotContain(UserKey, runJson);
-        Assert.Contains("[REDACTED] [REDACTED]", runJson);
+        Assert.DoesNotContain(mixedQuotedKey, runJson);
+        Assert.Contains("[REDACTED] [REDACTED] [REDACTED]", runJson);
         var run = (await runResponse.Content.ReadFromJsonAsync<LabResult>())!;
         Assert.Equal("inconclusive", run.Outcome);
-        const string redactedReply = "[REDACTED] [REDACTED]";
+        const string redactedReply = "[REDACTED] [REDACTED] [REDACTED]";
         var singleRun = Assert.Single(run.Runs);
         Assert.Equal(redactedReply + "\n" + redactedReply, singleRun.AgentResponse);
         Assert.Equal(2, singleRun.Turns.Length);
@@ -305,7 +342,8 @@ public class LabTelemetryTests
         var suiteJson = await suiteResponse.Content.ReadAsStringAsync();
         Assert.DoesNotContain(SharedKey, suiteJson);
         Assert.DoesNotContain(UserKey, suiteJson);
-        Assert.Contains("[REDACTED] [REDACTED]", suiteJson);
+        Assert.DoesNotContain(mixedQuotedKey, suiteJson);
+        Assert.Contains("[REDACTED] [REDACTED] [REDACTED]", suiteJson);
         var suite = (await suiteResponse.Content.ReadFromJsonAsync<LabSuiteResult>())!;
         Assert.Equal("inconclusive", suite.Outcome);
         Assert.Equal(redactedReply + "\n" + redactedReply, Assert.Single(suite.Results).Runs[0].AgentResponse);

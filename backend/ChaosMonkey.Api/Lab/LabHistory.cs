@@ -167,9 +167,14 @@ public static class LabHistoryRedactor
         return (bytes, starts, ends);
     }
 
-    private static string RedactConfigured(string value, params string[] secrets)
+    internal static string RedactConfigured(string value, params string[] secrets)
     {
+        if (!secrets.Any(s => !string.IsNullOrEmpty(s))) return value;
         var marks = new int[value.Length + 1];
+        var decoded = value.Contains('+')
+            ? new[] { MixedCredentialBytes(value, false), MixedCredentialBytes(value, true) }
+            : new[] { MixedCredentialBytes(value, false) };
+        var forms = decoded.Select(form => (Bytes: form.Bytes.ToArray(), form.Starts, form.Ends)).ToArray();
         foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s)))
         {
             var spellings = new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct().ToArray();
@@ -184,21 +189,18 @@ public static class LabHistoryRedactor
             }
             // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
             var needles = spellings.Select(Encoding.UTF8.GetBytes).ToArray();
-            foreach (var form in new[] { false, true })
+            foreach (var (bytes, starts, ends) in forms)
             {
-                var (bytes, starts, ends) = MixedCredentialBytes(value, form);
                 foreach (var needle in needles)
                 {
-                    for (var at = 0; at + needle.Length <= bytes.Count; at++)
+                    for (var offset = 0; offset <= bytes.Length - needle.Length;)
                     {
-                        var matched = true;
-                        for (var j = 0; j < needle.Length; j++)
-                            if (bytes[at + j] != needle[j]) { matched = false; break; }
-                        if (matched)
-                        {
-                            marks[starts[at]]++;
-                            marks[ends[at + needle.Length - 1]]--;
-                        }
+                        var relative = bytes.AsSpan(offset).IndexOf(needle);
+                        if (relative < 0) break;
+                        var at = offset + relative;
+                        marks[starts[at]]++;
+                        marks[ends[at + needle.Length - 1]]--;
+                        offset = at + 1;
                     }
                 }
             }

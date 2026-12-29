@@ -129,6 +129,25 @@ public class LabTraceTests
     }
 
     [Fact]
+    public void Mixed_json_and_percent_escaped_credentials_are_redacted_from_response_text()
+    {
+        const string credential = "enterprise/key+\"quoted\"";
+        const string response = @"opaque=prefix-\u0065nterprise\/key%2B%22quoted%22-suffix";
+        const string quotedCredential = "operator\"key-000001";
+        const string percentAndEscapedQuote = """prefix-oper%61tor\"key-000001-suffix""";
+        const string unicodeAndEscapedQuote = """prefix-oper\u0061tor\"key-000001-suffix""";
+        const string percentAndLiteralQuote = """prefix-oper%61tor"key-000001-suffix""";
+
+        Assert.Equal("[REDACTED]", new LabRedactor([credential]).Clean(response));
+        var redactor = new LabRedactor([quotedCredential]);
+        Assert.Equal("prefix-[REDACTED]-suffix", redactor.Clean(percentAndEscapedQuote));
+        Assert.Equal("prefix-[REDACTED]-suffix", redactor.Clean(unicodeAndEscapedQuote));
+        Assert.Equal("prefix-[REDACTED]-suffix", redactor.Clean(percentAndLiteralQuote));
+        Assert.Equal("[REDACTED]", new LabRedactor(["enterprise/key"])
+            .Clean(@"prefix-\u0065nterprise\/key-suffix"));
+    }
+
+    [Fact]
     public void Json_escaped_surrogates_are_safe_and_preserve_pairs_for_secret_matching()
     {
         var redactor = new LabRedactor(["🔑/value"]);
