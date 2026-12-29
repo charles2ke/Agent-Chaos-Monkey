@@ -364,7 +364,7 @@ public class LabConnectorTests
             Model = _ => ++turn == 1
                 ? Cloud.Reply("""{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ServiceNow__CreateIncident","arguments":"{}"}}]}}]}""")
                 : Cloud.Reply(JsonSerializer.Serialize(new { choices = new[] { new { message = new { role = "assistant", content =
-                    $"Used issued-token-1, {Secret}, {JsonEncodedText.Encode(Secret)} and {Uri.EscapeDataString(Secret)}." } } } }))
+                    $"Used issued-token-1, {Secret}, {JsonEncodedText.Encode(Secret)}, {JsonEncodedText.Encode(Secret, System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)} and {Uri.EscapeDataString(Secret)}." } } } }))
         };
 
         var gateway = new LabGateway(cloud, Options.Create(options));
@@ -372,7 +372,7 @@ public class LabConnectorTests
 
         var run = Assert.Single(result.Runs);
         Assert.Equal(201, Assert.Single(run.Trace).StatusCode);
-        Assert.Equal("Used [REDACTED], [REDACTED], [REDACTED] and [REDACTED].", run.AgentResponse);
+        Assert.Equal("Used [REDACTED], [REDACTED], [REDACTED], [REDACTED] and [REDACTED].", run.AgentResponse);
         var json = JsonSerializer.Serialize(result);
         Assert.DoesNotContain("issued-token", json);
         Assert.DoesNotContain("s3cr3t", json);

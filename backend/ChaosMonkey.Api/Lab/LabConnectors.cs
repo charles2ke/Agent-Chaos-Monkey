@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net.Http.Headers;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -277,7 +278,8 @@ public static class LabConnectors
     /// </summary>
     public static IEnumerable<string> Secrets(LabGatewayOptions options) => options.Operations.SelectMany(o => o.OAuth?.Secrets ?? [])
         .Concat(options.Connectors.SelectMany(e => new[] { e.BearerToken, e.OAuth?.ClientSecret })).Where(s => !string.IsNullOrEmpty(s))
-        .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(), Uri.EscapeDataString(s!) }).Distinct();
+        .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
+            JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) }).Distinct();
 
     /// <summary>Adds what a mapping needs beyond a static BearerToken.</summary>
     internal static async Task AuthorizeAsync(HttpRequestMessage request, UpstreamOperation upstream, IHttpClientFactory clients, CancellationToken token)

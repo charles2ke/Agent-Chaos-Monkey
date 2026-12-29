@@ -252,8 +252,9 @@ export function parseImport(raw: string): unknown {
 const urlParts = /^(https?):\/\/(?:[^/?#\\]*@)?((?:[^/?#@\\:[\]]+|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#]*)?(?:[?#].*)?$/i
 export function redact(value: string, secrets: string[] = []): string {
   let result = value
-  for (const secret of [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length))
-    result = result.split(secret).join('[REDACTED]')
+  const spellings = secrets.filter(Boolean).flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)])
+  for (const spelling of [...new Set(spellings)].sort((a, b) => b.length - a.length))
+    result = result.split(spelling).join('[REDACTED]')
   return result
     .replace(/https?:\/\/[^\s"'<>]+/gi, raw => {
       const [, scheme, host, path = '/'] = urlParts.exec(raw) ?? []

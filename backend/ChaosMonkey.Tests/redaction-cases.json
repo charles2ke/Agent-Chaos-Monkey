@@ -1,6 +1,16 @@
 {
   "text": [
     {
+      "input": "{\"echo\":\"team\\\"access-123456\"}",
+      "secrets": ["team\"access-123456"],
+      "output": "{\"echo\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "team\\\"access-123456 team",
+      "secrets": ["team", "team\"access-123456"],
+      "output": "[REDACTED] [REDACTED]"
+    },
+    {
       "input": "Create a ticket for Ada, priority high.",
       "secrets": [],
       "output": "Create a ticket for Ada, priority high."

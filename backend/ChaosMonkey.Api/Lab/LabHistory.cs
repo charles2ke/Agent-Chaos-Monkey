@@ -42,6 +42,7 @@ public sealed record LabAnnotationRequest(string Decision, string? Note = null);
 public static class LabHistoryRedactor
 {
     private const string Mask = "[REDACTED]";
+    private static readonly JsonSerializerOptions SecretJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     // JavaScript semantics spelled out: its \b is ASCII only and its \s is a slightly different set than in .NET.
     private const string Space = @"\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
     private const string Edge = "(?-i:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))";
@@ -64,7 +65,10 @@ public static class LabHistoryRedactor
 
     public static string Redact(string value, params string[] secrets)
     {
-        foreach (var secret in secrets) value = value.Replace(secret, Mask, StringComparison.Ordinal);
+        var spellings = secrets.Where(s => !string.IsNullOrEmpty(s))
+            .SelectMany(s => new[] { s, JsonSerializer.Serialize(s, SecretJson)[1..^1] })
+            .Distinct(StringComparer.Ordinal).OrderByDescending(s => s.Length);
+        foreach (var spelling in spellings) value = value.Replace(spelling, Mask, StringComparison.Ordinal);
         value = Url.Replace(value, match =>
         {
             if (UrlParts.Match(match.Value) is not { Success: true, Groups: var parts }) return "[REDACTED URL]";
