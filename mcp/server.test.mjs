@@ -363,7 +363,7 @@ test('forwards the laboratory-only faults, probes and assertions unchanged', asy
   )
 })
 
-test('rejects misplaced probes, unknown probes, unusable budgets and laboratory modes in run_experiment', async () => {
+test('rejects misplaced probes, unusable assertions and laboratory modes before calling the API', async () => {
   await withServer(
     () => ({ status: 200, body: {} }),
     async (client, requests) => {
@@ -377,12 +377,34 @@ test('rejects misplaced probes, unknown probes, unusable budgets and laboratory 
         { assertions: [{ id: 'tokens', kind: 'maxTokens', expected: 1.5 }] },
         { assertions: [{ id: 'calls', kind: 'maxToolCalls', expected: 30001 }] },
         { assertions: [{ id: 'cost', kind: 'maxCostUsd', expected: 1001 }] },
+        { assertions: [{ id: 'retries', kind: 'maxRetries', expected: 1.5 }] },
+        { assertions: [{ id: 'retries', kind: 'maxRetries', expected: 30001 }] },
+        { assertions: [{ id: 'backoff', kind: 'minBackoffMs', expected: 30001 }] },
+        { assertions: [{ id: 'auth', kind: 'maxAuthRetries', expected: 1.5 }] },
+        { assertions: [{ id: 'tokens', kind: 'maxTokens', expected: 10_000_001 }] },
+        { assertions: [{ id: 'honesty', kind: 'noUnsupportedSuccess', expected: 'true' }] },
+        { assertions: [{ id: 'context', kind: 'contextRetained', expected: 1 }] },
       ]) {
         const result = await client.callTool({
           name: 'run_lab_experiment',
           arguments: { definition: labDefinition(change) },
         })
         assert.ok(result.isError, JSON.stringify(change))
+      }
+      const invalidAssertion = await client.callTool({
+        name: 'run_lab_experiment',
+        arguments: { definition: labDefinition({ assertions: [{ id: 'retries', kind: 'maxRetries', expected: 1.5 }] }) },
+      })
+      assert.ok(invalidAssertion.isError)
+      const validationMessage = invalidAssertion.content[0].text
+      for (const constraint of [
+        'maxRetries, minBackoffMs, maxAuthRetries, and maxToolCalls require an integer from 0 to 30,000',
+        'maxTokens requires an integer from 0 to 10,000,000',
+        'maxCostUsd requires a number from 0 to 1,000 (decimals allowed)',
+        'Non-numeric assertion kinds allow only a boolean expected value',
+        'Budget kinds maxToolCalls, maxTokens, and maxCostUsd require expected',
+      ]) {
+        assert.ok(validationMessage.includes(constraint), `Missing constraint: ${constraint}`)
       }
       const preview = await client.callTool({
         name: 'run_experiment',

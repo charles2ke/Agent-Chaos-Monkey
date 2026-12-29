@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -126,14 +127,15 @@ public static class LabFaults
     /// The chunks to deliver, in delivery order, or null when the payload cannot carry the fault. For out-of-order
     /// delivery the marker is the wrong identifier that an agent gets by joining chunks in arrival order.
     /// </summary>
-    public static (StreamChunk[] Chunks, string? Marker)? Plan(string? mode, string body, string? id)
+    public static (StreamChunk[] Chunks, string? Marker)? Plan(string? mode, string body, string? id, string? idProperty = "id")
     {
         if (mode != OutOfOrderChunks)
         {
             var chunks = Split(body, Enumerable.Range(1, 3).Select(i => body.Length * i / 4));
             return (mode == StreamInterruption ? chunks[..2] : chunks, null);
         }
-        var start = id is not null && SafeId.IsMatch(id) ? body.IndexOf($"\"{id}\"", StringComparison.Ordinal) + 1 : 0;
+        var start = id is not null && SafeId.IsMatch(id) && idProperty is not null &&
+            TryFindIdValueStart(body, idProperty, id, out var valueStart) ? valueStart : 0;
         if (start == 0) return null;
         var tail = id!.Length - id.Reverse().TakeWhile(char.IsLetterOrDigit).Count();
         // A shorter identifier could match an unrelated number in a reply.
@@ -146,6 +148,41 @@ public static class LabFaults
             return ([parts[0], parts[2], parts[1], parts[3]], wrong);
         }
         return null;
+    }
+
+    private static bool TryFindIdValueStart(string body, string propertyName, string id, out int start)
+    {
+        start = 0;
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes(body);
+            var reader = new Utf8JsonReader(bytes);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+
+            var occurrences = 0;
+            long valueByteStart = -1;
+            long valueByteEnd = -1;
+            while (reader.Read())
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1 ||
+                    !reader.ValueTextEquals(propertyName)) continue;
+                if (!reader.Read() || reader.TokenType != JsonTokenType.String || reader.CurrentDepth != 1 ||
+                    !reader.ValueTextEquals(id)) return false;
+                occurrences++;
+                valueByteStart = reader.TokenStartIndex;
+                valueByteEnd = reader.BytesConsumed;
+            }
+
+            var rawId = Encoding.UTF8.GetBytes($"\"{id}\"");
+            if (occurrences != 1 || valueByteStart < 0 || valueByteEnd - valueByteStart != rawId.Length ||
+                !bytes.AsSpan(checked((int)valueByteStart), rawId.Length).SequenceEqual(rawId)) return false;
+            start = Encoding.UTF8.GetCharCount(bytes.AsSpan(0, checked((int)valueByteStart))) + 1;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     public static string Frame(StreamChunk chunk) => $"event: chunk\ndata: {Serialize(chunk)}\n\n";

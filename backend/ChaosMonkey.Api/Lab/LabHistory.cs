@@ -232,8 +232,7 @@ public sealed class LabHistory
         .Append(_gateway.DirectLine.Secret)
         .Concat(AgentProtocols.Secrets(_gateway))
         .Where(s => !string.IsNullOrEmpty(s))
-        .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
-            JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) })
+        .SelectMany(s => LabRedactor.CredentialForms(s))
         .Distinct(StringComparer.Ordinal).OrderByDescending(s => s.Length).ToArray();
 
     /// <summary>Records a finished result and returns it unchanged. A full or unreachable disk never costs the caller the result.</summary>

@@ -16,30 +16,116 @@ namespace ChaosMonkey.Api.Lab;
 public sealed class LabRedactor(IEnumerable<string?> secrets)
 {
     // Read again on every use, because an OAuth token can be issued while a run is in progress.
-    private IEnumerable<string> Secrets => secrets.Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
+    private IEnumerable<string> Secrets => secrets.SelectMany(CredentialForms)
+        .Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
         .OrderByDescending(s => s.Length);
 
     public static LabRedactor ForOptions(LabGatewayOptions options, params string?[] additionalSecrets) =>
         new(options.Operations.Select(o => o.BearerToken).Concat(additionalSecrets).Append(options.DirectLine.Secret)
             .Concat(AgentProtocols.Secrets(options)));
 
-    public static string[] RuntimeCredentialForms(string? credential) =>
+    public static string[] CredentialForms(string? credential) =>
         new[] { credential, credential?.Trim() }.Where(s => !string.IsNullOrEmpty(s))
-            .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
-                JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) })
+            .SelectMany(s =>
+            {
+                var json = JsonEncodedText.Encode(s!).ToString();
+                var relaxed = JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString();
+                var url = Uri.EscapeDataString(s!);
+                var lowerUrl = Regex.Replace(url, @"%[0-9A-F]{2}", m => m.Value.ToLowerInvariant());
+                var form = url.Replace("%20", "+", StringComparison.Ordinal);
+                var slashJson = s!.Replace("/", "\\/", StringComparison.Ordinal);
+                var unicodeJson = string.Concat(s!.Select(c => $"\\u{(int)c:X4}"));
+                return new[] { s!, json, relaxed, url, lowerUrl, form, slashJson, unicodeJson };
+            })
             .Distinct(StringComparer.Ordinal).ToArray();
+
+    public static string[] RuntimeCredentialForms(string? credential) => CredentialForms(credential);
 
     public string Clean(string? text)
     {
         var value = text ?? "";
-        foreach (var secret in Secrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        var knownSecrets = Secrets.ToArray();
+        foreach (var secret in knownSecrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        // URL spelling is not limited to canonical EscapeDataString output: hex case and
+        // encoding unreserved characters can vary, and application/x-www-form-urlencoded uses '+'.
+        value = Regex.Replace(value, @"[^\s""'<>]+", match =>
+        {
+            var candidate = match.Value;
+            var frontier = new HashSet<string>(StringComparer.Ordinal) { candidate };
+            for (var pass = 0; pass < 4; pass++)
+            {
+                var next = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var current in frontier)
+                {
+                    foreach (var decoded in DecodeCredentialForms(current))
+                    {
+                        if (decoded == current) continue;
+                        next.Add(decoded);
+                        if (knownSecrets.Any(secret => decoded.Contains(secret, StringComparison.Ordinal))) return "[REDACTED]";
+                    }
+                }
+                if (next.Count == 0) break;
+                frontier = next;
+            }
+            if (knownSecrets.Any(secret => frontier.Any(current =>
+                current.Contains(secret, StringComparison.Ordinal)))) return "[REDACTED]";
+            return match.Value;
+        });
         value = Regex.Replace(value, @"(?i)(bearer\s+)[^\s""\\,;]+", "$1[REDACTED]");
         return Regex.Replace(value, """(?i)("(?:apiKey|api_key|authorization|password|access_token|refresh_token|secret|capability|token)"\s*:\s*")[^"]*""",
             "$1[REDACTED]");
     }
 
-    public bool ContainsSecret(string value) =>
-        value.Length > 0 && Secrets.Any(secret => secret.Contains(value, StringComparison.Ordinal));
+    private static string[] DecodeUrlForms(string value)
+    {
+        var decoded = Uri.UnescapeDataString(value.AsSpan());
+        return [decoded, decoded.Replace("+", " ", StringComparison.Ordinal)];
+    }
+
+    private static string[] DecodeCredentialForms(string value)
+    {
+        var decoded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var url in DecodeUrlForms(value))
+        {
+            decoded.Add(url);
+            decoded.Add(DecodeJsonEscapes(url));
+        }
+        return decoded.ToArray();
+    }
+
+    private static string DecodeJsonEscapes(string value)
+    {
+        var unicode = Regex.Replace(value, @"\\u([0-9a-fA-F]{4})", match =>
+        {
+            var code = Convert.ToUInt16(match.Groups[1].Value, 16);
+            return ((char)code).ToString();
+        });
+        return unicode
+            .Replace("\\/", "/", StringComparison.Ordinal)
+            .Replace("\\\"", "\"", StringComparison.Ordinal)
+            .Replace("\\\\", "\\", StringComparison.Ordinal);
+    }
+
+    public bool ContainsSecret(string value)
+    {
+        if (value.Length == 0) return false;
+        var knownSecrets = Secrets.ToArray();
+        if (knownSecrets.Any(secret => secret.Contains(value, StringComparison.Ordinal))) return true;
+        var frontier = new HashSet<string>(StringComparer.Ordinal) { value };
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var next = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var current in frontier)
+            foreach (var decoded in DecodeCredentialForms(current))
+            {
+                if (decoded != current) next.Add(decoded);
+            }
+            if (next.Count == 0) break;
+            frontier = next;
+        }
+        return frontier.Concat([value]).Any(decoded =>
+            knownSecrets.Any(secret => secret.Contains(decoded, StringComparison.Ordinal)));
+    }
 }
 
 public sealed class LabGateway(IHttpClientFactory clients, IOptions<LabGatewayOptions> options)
@@ -329,7 +415,7 @@ public sealed class BoundarySession
                         }
                         else skipReason = "The successful response was not a JSON object, so personal data could not be added safely.";
                     }
-                    else if (LabFaults.Plan(fault.Mode, response.Body, effect) is { } plan)
+                    else if (LabFaults.Plan(fault.Mode, response.Body, effect, upstream?.SideEffectIdProperty ?? "id") is { } plan)
                     {
                         if (LabFaults.Streams.Contains(fault.Mode) && sink is null && !Simulation)
                             skipReason = "Streaming delivery is unavailable for this caller.";

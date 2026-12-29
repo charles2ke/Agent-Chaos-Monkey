@@ -250,7 +250,9 @@ public class LabTelemetryTests
         const string key = "abc+def/ghi\"J";
         var forms = new[] { key, JsonSerializer.Serialize(key)[1..^1],
             JsonSerializer.Serialize(key, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })[1..^1],
-            Uri.EscapeDataString(key) }.Distinct().ToArray();
+            Uri.EscapeDataString(key),
+            "%2561%2562%2563%2bdef%2Fghi%22J",
+            "a%62%63%2bdef%2f%67hi%22J" }.Distinct().ToArray();
         var spans = new List<Activity>();
         var definition = Definition with { Name = string.Join(" | ", forms) };
         using var host = new ApiHost();

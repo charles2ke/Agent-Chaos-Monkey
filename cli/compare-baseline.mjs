@@ -26,6 +26,8 @@ try {
 
 const outcomeIcons = { pass: '✅', fail: '❌', inconclusive: '⚠️', 'infrastructure-error': '🚨' }
 const scoreForOutcome = { pass: 100, fail: 0, inconclusive: null, 'infrastructure-error': null }
+const MAX_MARKDOWN_LENGTH = 60_000
+const MARKDOWN_TRUNCATION_NOTE = '\n\n> Report truncated to fit the 60,000-character comment limit. See the JSON report for omitted details.\n'
 
 function cell(value) {
   return String(value ?? '').replace(/[|\r\n]/g, ' ').slice(0, 300)
@@ -205,7 +207,12 @@ function buildMarkdown(currentReport, baselineReport, { title, baselinePresent, 
     }
   }
   lines.push('')
-  return lines.join('\n')
+  const markdown = lines.join('\n')
+  const maxMarkdownLength = MAX_MARKDOWN_LENGTH - 1
+  if (markdown.length <= maxMarkdownLength) return markdown
+  const end = markdown.lastIndexOf('\n', maxMarkdownLength - MARKDOWN_TRUNCATION_NOTE.length)
+  const cutoff = end > 0 ? end : maxMarkdownLength - MARKDOWN_TRUNCATION_NOTE.length
+  return markdown.slice(0, cutoff) + MARKDOWN_TRUNCATION_NOTE
 }
 
 try {

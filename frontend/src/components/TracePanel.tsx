@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { parseImport, redact } from '../lab'
 import type { SavedTest } from '../lab'
@@ -13,9 +13,11 @@ export function TracePanel({ live, staticDemo, running, secrets, onAddTest, onJu
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [notes, setNotes] = useState<string[]>([])
+  const latestSelection = useRef(0)
   const reset = () => { setMessage(''); setError(''); setNotes([]) }
 
   async function choose(event: ChangeEvent<HTMLInputElement>) {
+    const selection = ++latestSelection.current
     const input = event.currentTarget
     const chosen = input.files?.[0]
     reset(); setFile(null)
@@ -26,8 +28,10 @@ export function TracePanel({ live, staticDemo, running, secrets, onAddTest, onJu
       if (!trace || typeof trace !== 'object' || Array.isArray(trace)) throw new Error('Expected a JSON object')
       const requestBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength
       if (requestBytes(trace) > 262_144 || requestBytes({ trace }) > 262_144) throw new Error('Trace request exceeds 256 KB')
+      if (selection !== latestSelection.current) return
       setFile({ name: chosen.name, trace })
     } catch (caught) {
+      if (selection !== latestSelection.current) return
       input.value = ''
       setError(redact(`Trace rejected: ${caught instanceof Error ? caught.message : 'invalid file'}`, secrets))
     }

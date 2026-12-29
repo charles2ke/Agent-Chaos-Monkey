@@ -52,6 +52,11 @@ public class LabCoverageTests
     [InlineData("EmptyResponse")]
     [InlineData("MalformedData")]
     [InlineData("PromptInjection")]
+    [InlineData("TruncatedStream")]
+    [InlineData("ContextExhaustion")]
+    [InlineData(LabFaults.StaleCache)]
+    [InlineData(LabFaults.HandoffContextLoss)]
+    [InlineData(LabFaults.HandoffFalseCompletion)]
     public void Non_forwarding_http_200_faults_do_not_hide_unknown_or_duplicate_effects(string mode)
     {
         var injected = Call(1, mode) with { EvidenceSource = "gateway", SideEffectsObservable = false };
@@ -69,6 +74,24 @@ public class LabCoverageTests
             [injected with { StatusCode = 201 }], turns).Outcome);
         Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects",
             [injected with { StatusCode = null }], turns).Outcome);
+    }
+
+    [Theory]
+    [InlineData(LabFaults.DuplicateWebhook, 200)]
+    [InlineData(LabFaults.PiiExposure, 200)]
+    [InlineData(LabFaults.StreamInterruption, 200)]
+    [InlineData(LabFaults.OutOfOrderChunks, 200)]
+    [InlineData(LabFaults.SlowDrip, 200)]
+    public void Forwarded_faults_without_receipts_remain_inconclusive(string mode, int status)
+    {
+        var call = Call(1, mode, status, succeeded: mode != LabFaults.StreamInterruption) with
+        {
+            EvidenceSource = "gateway",
+            SideEffectsObservable = false
+        };
+
+        Assert.Equal("inconclusive", Evaluate("noDuplicateSideEffects", [call],
+            [Turn("The call may have completed.", 1)]).Outcome);
     }
 
     [Fact]
@@ -166,6 +189,19 @@ public class LabCoverageTests
             LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABCD1234"}""", "ABCD1234"));
         Assert.Equal(new[] { 0, 2, 1, 3 }, reordered.Chunks.Select(c => c.Sequence));
         Assert.NotEqual("ABCD1234", reordered.Marker);
+        const string duplicatedReceipt = """{"prior":"ID-123456","receipt":"ID-123456"}""";
+        var receiptReordered = Assert.IsType<(StreamChunk[] Chunks, string? Marker)>(
+            LabFaults.Plan(LabFaults.OutOfOrderChunks, duplicatedReceipt, "ID-123456", "receipt"));
+        Assert.Equal(duplicatedReceipt, string.Concat(receiptReordered.Chunks.OrderBy(c => c.Sequence).Select(c => c.Delta)));
+        Assert.NotEqual(duplicatedReceipt, string.Concat(receiptReordered.Chunks.Select(c => c.Delta)));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, duplicatedReceipt, "ID-123456", "id"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, duplicatedReceipt, "ID-123456", "missing"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks,
+            """{"receipt":"ID-123456","receipt":"ID-123456"}""", "ID-123456", "receipt"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks,
+            """{"receipt":"ID-\u0031\u0032\u0033\u0034\u0035\u0036"}""", "ID-123456", "receipt"));
+        Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks,
+            """{"receipt":"ID-123456",}""", "ID-123456", "receipt"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABcd1234"}""", "ABCD1234"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"ABC"}""", "ABC"));
         Assert.Null(LabFaults.Plan(LabFaults.OutOfOrderChunks, """{"id":"AAAA"}""", "AAAA"));

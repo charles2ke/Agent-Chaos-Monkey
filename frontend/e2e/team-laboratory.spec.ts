@@ -764,6 +764,49 @@ test('a captured trace becomes a regression case or is judged without faults', a
   await expect(page.getByRole('region', { name: 'Saved regression tests' }).locator('strong').filter({ hasText: serverSizedDefinition.name })).toBeVisible()
 })
 
+test('a slower earlier trace read cannot replace the latest file selection', async ({ page }) => {
+  await page.addInitScript(() => {
+    const readText = File.prototype.text
+    Object.assign(window, { slowReadStarted: false, releaseSlowRead: null as null | (() => Promise<string>) })
+    File.prototype.text = function () {
+      if (this.name === 'slow.json') {
+        return new Promise<string>(resolve => {
+          ;(window as unknown as { slowReadStarted: boolean }).slowReadStarted = true
+          ;(window as unknown as { releaseSlowRead: (() => Promise<string>) | null }).releaseSlowRead = () => readText.call(this).then(resolve)
+        })
+      }
+      return readText.call(this)
+    }
+  })
+  await mockServer(page, { protectedServer: false })
+  const posted: unknown[] = []
+  await page.route('**/api/lab/shadow', route => {
+    posted.push(route.request().postDataJSON())
+    return route.fulfill({ json: { ...simulateLab({ ...refund, transport: 'simulation' }), id: 'shadow-race' } })
+  })
+  await openLaboratory(page)
+  const panel = page.getByRole('region', { name: 'Captured trace' })
+  const input = panel.getByLabel('Trace file (JSON)')
+  await input.setInputFiles({ name: 'slow.json', mimeType: 'application/json', buffer: Buffer.from('{"source":"slow"}') })
+  await page.evaluate(() => new Promise<void>(resolve => {
+    const check = () => {
+      if ((window as unknown as { slowReadStarted: boolean }).slowReadStarted) resolve()
+      else setTimeout(check, 5)
+    }
+    check()
+  }))
+  await input.setInputFiles({ name: 'latest.json', mimeType: 'application/json', buffer: Buffer.from('{"source":"latest"}') })
+  await expect(panel.getByRole('button', { name: 'Judge without injecting faults' })).toBeEnabled()
+  await page.evaluate(async () => {
+    const release = (window as unknown as { releaseSlowRead: (() => Promise<string>) | null }).releaseSlowRead
+    await release?.()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await panel.getByRole('button', { name: 'Judge without injecting faults' }).click()
+  await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
+  expect(posted).toEqual([{ trace: { source: 'latest' } }])
+})
+
 test('a late unauthenticated startup response cannot clear refreshed server information', async ({ page }) => {
   await mockServer(page)
   const endpoints = ['/api/chaos-modes', '/api/evaluator', '/api/lab/capabilities']

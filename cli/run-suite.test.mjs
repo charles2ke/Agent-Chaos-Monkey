@@ -276,6 +276,12 @@ test('one lucky sample cannot pass at any threshold', async () => {
   const lucky = await run([...passes(1), ...fails(4)], ['--trials', '5', '--min-pass-rate', '0'])
   assert.equal(lucky.code, 1)
   assert.equal((await run([...passes(2), ...fails(3)], ['--trials', '5', '--min-pass-rate', '0'])).code, 0)
+  const inconclusive = await run([...passes(1), ...unknowns(1)], ['--trials', '2', '--min-pass-rate', '0'])
+  assert.equal(inconclusive.code, 3)
+  assert.equal(inconclusive.report.outcome, 'inconclusive')
+  const allowed = await run([...passes(1), ...unknowns(1)], ['--trials', '2', '--min-pass-rate', '0', '--allow-inconclusive'])
+  assert.equal(allowed.code, 0)
+  assert.equal(allowed.report.outcome, 'inconclusive')
   for (const args of [['--trials', '1', '--min-pass-rate', '0'], ['--min-pass-rate', '0.5'], ['--trials', '0'],
     ['--trials', '101'], ['--trials', '2.5'], ['--trials', ''], ['--trials', '3', '--min-pass-rate', '1.1'],
     ['--trials', '3', '--min-pass-rate', ''], ['--trials', '3', '--max-rate-drop', '0.1']]) {

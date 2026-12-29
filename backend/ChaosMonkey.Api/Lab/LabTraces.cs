@@ -123,7 +123,7 @@ public static class LabTraces
     }
 
     private static bool Readable(string? value, int max) =>
-        !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(c => c >= 9);
+        !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(c => !char.IsControl(c));
 
     internal static LabImport Import(LabTrace trace, LabRedactor? redactor = null)
     {
@@ -499,7 +499,7 @@ public static class LabShadow
         }
         var (identities, complete) = assertion.Kind switch
         {
-            "noUnsupportedSuccess" => OperationReadings(calls, requireKnown: true),
+            "noUnsupportedSuccess" or "eventualSuccess" => OperationReadings(calls, requireKnown: true),
             "maxAuthRetries" => OperationReadings(calls, exploreMissingSessions: true),
             "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" => OperationReadings(calls),
             _ => (new[] { calls }, true)
@@ -518,7 +518,7 @@ public static class LabShadow
                         .Select(operation => Read(definition with { Connector = t.Connector, Operation = t.Operation },
                             operation.Select(c => c.StatusCode == 207 ? c with { FaultMode = LabFaults.PartialSuccess } : c).ToArray())))).ToArray(),
                 "Success and failure evidence belong to different tools, sessions or logical operations; the trace does not show which one the reply is about."),
-            "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" or "maxAuthRetries" => (identities
+            "eventualSuccess" or "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" or "maxAuthRetries" => (identities
                     .Select(r => Read(definition, r)).ToArray(),
                 "Repeated calls lack a logicalOperationId or sessionId, so the trace does not show whether they belong to the same operation."),
             _ => (new[] { Read(definition, calls) }, "")

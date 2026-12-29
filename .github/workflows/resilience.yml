@@ -68,7 +68,7 @@ jobs:
           demo=0
           node cli/run-suite.mjs examples/demo-suite.json --output results || demo=$?
           regression=0
-          node cli/run-suite.mjs examples/agent-regression-suite.json --output results/regression --allow-inconclusive || regression=$?
+          node cli/run-suite.mjs examples/agent-regression-suite.json --output results/regression || regression=$?
           node cli/summarize-results.mjs results/chaos-results.json --title 'Demo suite' >> "$GITHUB_STEP_SUMMARY"
           node cli/summarize-results.mjs results/regression/chaos-results.json --title 'Agent regression suite' >> "$GITHUB_STEP_SUMMARY"
           if [ "$demo" -ne 0 ]; then exit "$demo"; fi

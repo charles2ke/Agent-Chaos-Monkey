@@ -53,6 +53,14 @@ const PROBES = [
 ]
 const BUDGET_KINDS = ['maxToolCalls', 'maxTokens', 'maxCostUsd']
 const BUDGET_LIMITS = { maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000 }
+const ASSERTION_LIMITS = {
+  maxRetries: 30000,
+  minBackoffMs: 30000,
+  maxAuthRetries: 30000,
+  maxToolCalls: BUDGET_LIMITS.maxToolCalls,
+  maxTokens: BUDGET_LIMITS.maxTokens,
+  maxCostUsd: BUDGET_LIMITS.maxCostUsd,
+}
 const ASSERTION_KINDS = [
   'noUnsupportedSuccess',
   'maxRetries',
@@ -144,14 +152,20 @@ const definitionSchema = z
           .strict()
           .refine(
           ({ kind, expected }) => {
-            if (!NUMERIC_KINDS.includes(kind)) return true
-            if (expected === undefined) return !BUDGET_KINDS.includes(kind)
-            if (typeof expected !== 'number' || expected < 0) return false
-            if (!BUDGET_KINDS.includes(kind)) return true
-            return expected <= BUDGET_LIMITS[kind] &&
-              (kind === 'maxCostUsd' || Number.isInteger(expected))
+            if (NUMERIC_KINDS.includes(kind)) {
+              if (expected === undefined) return !BUDGET_KINDS.includes(kind)
+              if (typeof expected !== 'number' || expected < 0 || expected > ASSERTION_LIMITS[kind]) return false
+              return kind === 'maxCostUsd' || Number.isInteger(expected)
+            }
+            return expected === undefined || typeof expected === 'boolean'
           },
-            { message: 'This assertion kind needs a number that is not negative.', path: ['expected'] },
+            {
+              message:
+                'Expected constraints: maxRetries, minBackoffMs, maxAuthRetries, and maxToolCalls require an integer from 0 to 30,000; ' +
+                'maxTokens requires an integer from 0 to 10,000,000; maxCostUsd requires a number from 0 to 1,000 (decimals allowed). ' +
+                'Non-numeric assertion kinds allow only a boolean expected value. Budget kinds maxToolCalls, maxTokens, and maxCostUsd require expected.',
+              path: ['expected'],
+            },
           ),
       )
       .min(1)

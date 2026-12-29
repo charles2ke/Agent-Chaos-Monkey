@@ -63,6 +63,8 @@ jobs:
 | `fail-on-gate` | no | `true` | When `"true"`, the action exits with the suite exit code. |
 | `node-version` | no | `22` | Node.js major version to install. |
 
+The sticky comment's Markdown is capped at 60,000 characters. Larger reports end with a truncation note; see the JSON report for omitted details.
+
 If the API requires an access key, pass it as an environment variable; it needs the `editor` role:
 
 ```yaml

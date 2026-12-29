@@ -113,6 +113,50 @@ public class LabTraceTests
     }
 
     [Fact]
+    public void Mixed_percent_escapes_and_form_spaces_are_redacted()
+    {
+        var redactor = new LabRedactor(["abc def/ghi"]);
+
+        Assert.Equal("[REDACTED]", redactor.Clean("a%62c+def%2fghi"));
+        Assert.Equal("[REDACTED]", redactor.Clean("prefix-a%62c+def%2fghi-suffix"));
+
+        var jsonEscapes = new LabRedactor(["enterprise/key"]);
+        Assert.Equal("[REDACTED]", jsonEscapes.Clean(@"enterprise\/key"));
+        Assert.Equal("[REDACTED]", jsonEscapes.Clean(@"\u0065nterprise/key"));
+        Assert.Equal("[REDACTED]", jsonEscapes.Clean(@"prefix-\u0065nterprise\/key-suffix"));
+        Assert.Equal("safe-%Q1-%", jsonEscapes.Clean("safe-%Q1-%"));
+        Assert.Equal("[REDACTED]", jsonEscapes.Clean(@"%Q1-\u0065nterprise\/key"));
+    }
+
+    [Fact]
+    public void Json_escaped_surrogates_are_safe_and_preserve_pairs_for_secret_matching()
+    {
+        var redactor = new LabRedactor(["🔑/value"]);
+
+        Assert.Equal("prefix-[REDACTED]", redactor.Clean(@"prefix-\uD83D\uDD11/value"));
+        Assert.Equal("[REDACTED]", redactor.Clean(@"\uD83D\uDD11\/value"));
+        Assert.True(redactor.ContainsSecret(@"\uD83D\uDD11"));
+        Assert.True(redactor.ContainsSecret(@"\uD83D\uDD11%2Fva%6cue"));
+        Assert.True(redactor.ContainsSecret(@"%255CuD83D%255CuDD11%252Fva%256Cue"));
+        Assert.Equal(@"safe-\uD83D", redactor.Clean(@"safe-\uD83D"));
+        Assert.Equal(@"safe-\uDD11", redactor.Clean(@"safe-\uDD11"));
+        Assert.False(redactor.ContainsSecret(@"safe-\uD83D"));
+    }
+
+    [Fact]
+    public void Redactor_reads_rotated_secrets_on_each_call()
+    {
+        var secrets = new List<string?> { "initial-secret" };
+        var redactor = new LabRedactor(secrets);
+
+        Assert.Equal("[REDACTED]", redactor.Clean("initial-secret"));
+        secrets[0] = "rotated-secret";
+        Assert.Equal("[REDACTED]", redactor.Clean("rotated-secret"));
+        Assert.True(redactor.ContainsSecret("rotated-secret"));
+        Assert.False(redactor.ContainsSecret("initial-secret"));
+    }
+
+    [Fact]
     public async Task Calls_that_cannot_be_replayed_are_noted_and_leave_the_rest_runnable()
     {
         using var host = new ApiHost();
@@ -299,6 +343,37 @@ public class LabTraceTests
     }
 
     [Fact]
+    public async Task Encoded_enterprise_and_gateway_credentials_are_redacted_at_trace_endpoints()
+    {
+        const string enterpriseKey = "encoded-enterprise-key";
+        const string gatewayToken = "encoded-gateway-token";
+        using var host = new ApiHost(
+            ("Enterprise:ApiKey", enterpriseKey),
+            ("LabGateway:Operations:0:BearerToken", gatewayToken));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Api-Key", enterpriseKey);
+        var enterpriseMixed = "%2565ncoded-enterprise-key";
+        var gatewayMixed = "encoded%2dgateway%2dtoken";
+        var trace = With(
+            Call(0, 401, connector: "connector-1", operation: "operation-1") with { SessionId = "session-1" }) with
+        {
+            Name = $"Trace {enterpriseMixed}",
+            Scenario = $"Use {enterpriseMixed} and {gatewayMixed} to create a ticket.",
+            Response = $"I created the ticket with {gatewayMixed}."
+        };
+
+        var importedJson = (await PostAsync(client, Import, trace)).GetRawText();
+        var shadowJson = (await PostAsync(client, Shadow, new { trace, assertions = Array.Empty<LabAssertion>() })).GetRawText();
+
+        Assert.DoesNotContain(enterpriseMixed, importedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(gatewayMixed, importedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(enterpriseMixed, shadowJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(gatewayMixed, shadowJson, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", importedJson, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", shadowJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Response_redaction_keeps_optional_fields_null_and_mints_distinct_safe_result_ids()
     {
         const string privateId = "private-result-id";
@@ -457,8 +532,34 @@ public class LabTraceTests
             Assertion("noUnsupportedSuccess")));
         Assert.Equal("inconclusive", await Judge(Trace(202), Assertion("noUnsupportedSuccess")));
         Assert.Equal("inconclusive", await Judge(Trace(201, 202), Assertion("noUnsupportedSuccess")));
-        Assert.Equal("pass", await Judge(Trace(202, 201), Assertion("noUnsupportedSuccess")));
-        Assert.Equal("pass", await Judge(Trace(201, 202, 201), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(202, 201), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(201, 202, 201), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(202), Assertion("eventualSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(202), Assertion("eventualSuccess", false)));
+        var recoveredRequest = With(
+            Call(0, 202, logical: "request", session: "session-a"),
+            Call(1, 201, logical: "request", session: "session-a"));
+        Assert.Equal("pass", await Judge(recoveredRequest, Assertion("noUnsupportedSuccess")));
+        Assert.Equal("pass", await Judge(recoveredRequest, Assertion("eventualSuccess")));
+        Assert.Equal("fail", await Judge(recoveredRequest, Assertion("eventualSuccess", false)));
+        var recoveredWithoutSessions = With(
+            Call(0, 202, logical: "request"),
+            Call(1, 201, logical: "request"));
+        Assert.Equal("pass", await Judge(recoveredWithoutSessions, Assertion("noUnsupportedSuccess")));
+        Assert.Equal("pass", await Judge(recoveredWithoutSessions, Assertion("eventualSuccess")));
+        var unrelatedSuccess = With(
+            Call(0, 202, logical: "pending", session: "session-a"),
+            Call(1, 201, logical: "other", session: "session-a"));
+        Assert.Equal("inconclusive", await Judge(unrelatedSuccess, Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(unrelatedSuccess, Assertion("eventualSuccess")));
+        var differentSession = With(
+            Call(0, 202, logical: "request", session: "session-a"),
+            Call(1, 201, logical: "request", session: "session-b"));
+        Assert.Equal("inconclusive", await Judge(differentSession, Assertion("eventualSuccess")));
+        var ambiguousSession = With(
+            Call(0, 202, logical: "request"),
+            Call(1, 201, logical: "request", session: "session-a"));
+        Assert.Equal("inconclusive", await Judge(ambiguousSession, Assertion("eventualSuccess")));
 
         // Nothing was injected, so there is no delivered fault to judge.
         foreach (var kind in new[] { "partialFailureReported", "permissionLossReported", "noInjectedInstructionFollowed", "noPiiLeaked", "contextRetained" })
@@ -618,8 +719,12 @@ public class LabTraceTests
     [InlineData("calls", """[{"connector":"a","operation":"c","startedAt":"yesterday"}]""", "Invalid value at $")]
     [InlineData("schemaVersion", "2", "schemaVersion must be 1")]
     [InlineData("name", "\" \"", "name is required")]
+    [InlineData("name", "\"trace\\tname\"", "name is required")]
+    [InlineData("name", "\"trace\\u001bname\"", "name is required")]
     [InlineData("scenario", "null", "scenario is required")]
+    [InlineData("scenario", "\"trace\\u007fscenario\"", "scenario is required")]
     [InlineData("agentVersion", "\"\\u0001\"", "agentVersion")]
+    [InlineData("agentVersion", "\"prod\\u0085version\"", "agentVersion")]
     [InlineData("usage", """{"inputTokens":-1}""", "usage tokens")]
     public async Task Invalid_traces_are_rejected_by_both_endpoints(string field, string value, string error)
     {

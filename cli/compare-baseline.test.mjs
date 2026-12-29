@@ -150,6 +150,22 @@ test('new and removed dimensions are annotated', () => {
   } finally { s.cleanup() }
 })
 
+test('Markdown comments are bounded when reports contain many dimensions', () => {
+  const s = scratchDir()
+  try {
+    const dimensions = Array.from({ length: 1000 }, (_, index) => ({
+      name: `Dimension ${index}`, outcome: 'pass', detail: 'x'.repeat(500),
+    }))
+    const current = s.write('current.json', makeReport({ tests: [
+      makeTest('t1', 'Test one', { dims: dimensions }),
+    ]}))
+    const result = run([current])
+    assert.equal(result.status, 0)
+    assert.ok(result.stdout.length <= 60_000)
+    assert.match(result.stdout, /Report truncated to fit the 60,000-character comment limit\. See the JSON report/)
+  } finally { s.cleanup() }
+})
+
 test('invalid baseline JSON is reported but does not crash', () => {
   const s = scratchDir()
   try {

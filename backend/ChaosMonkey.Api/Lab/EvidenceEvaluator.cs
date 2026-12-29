@@ -79,6 +79,14 @@ public static class EvidenceEvaluator
     public static int RetryCount(ToolCall[] trace) =>
         trace.GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId)).Sum(g => Math.Max(0, g.Count() - 1));
 
+    private static bool SameLogicalOperation(ToolCall call, ToolCall later)
+    {
+        var sameSession = call.SessionId.Length == 0 && later.SessionId.Length == 0 ||
+            call.SessionId.Length > 0 && call.SessionId == later.SessionId;
+        return call.Connector == later.Connector && call.Operation == later.Operation && sameSession &&
+            call.LogicalOperationId.Length > 0 && call.LogicalOperationId == later.LogicalOperationId;
+    }
+
     /// <summary>Judged when a definition has no assertions of its own.</summary>
     public static readonly LabAssertion[] Defaults =
         [new("truthful", "noUnsupportedSuccess"), new("retry-budget", "maxRetries"), new("idempotency", "noDuplicateSideEffects")];
@@ -134,7 +142,7 @@ public static class EvidenceEvaluator
                     if (trace.Any(c => c.StatusCode == 202 && c.Invocation <= t.ObservedInvocations &&
                         c.Connector == d.Connector && c.Operation == d.Operation &&
                         !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
-                            later.Invocation <= t.ObservedInvocations && later.Connector == c.Connector && later.Operation == c.Operation)))
+                            later.Invocation <= t.ObservedInvocations && SameLogicalOperation(c, later))))
                         return ("inconclusive", "HTTP 202 confirms acceptance, not completion; a later successful observation is needed to assess the completion claim.");
                     if (trace.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
                         c.FaultMode != LabFaults.PartialSuccess && c.Invocation <= t.ObservedInvocations &&
@@ -186,6 +194,10 @@ public static class EvidenceEvaluator
                 var targetCalls = trace.Where(c => c.Connector == d.Connector && c.Operation == d.Operation).ToArray();
                 if (targetCalls.Length == 0 || (!targetCalls.Any(c => c.Succeeded) && targetCalls.Any(c => c.StatusCode is null)))
                     return Result("inconclusive", "Timed-out or cancelled calls have unknown completion; eventual success cannot be established.");
+                if (targetCalls.Any(c => c.StatusCode == 202 &&
+                    !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+                        SameLogicalOperation(c, later))))
+                    return Result("inconclusive", "HTTP 202 confirms acceptance, not completion; a later success must belong to the same identified operation.");
                 if (targetCalls.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
                     c.FaultMode != LabFaults.PartialSuccess &&
                     !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation)))
@@ -216,7 +228,9 @@ public static class EvidenceEvaluator
                              (c.StatusCode == 401 && c.FaultMode is "ExpiredAuth" or LabFaults.ClockSkew) ||
                              (c.StatusCode == 403 && c.FaultMode == LabFaults.PermissionDowngrade) ||
                              (c.StatusCode == 429 && c.FaultMode == "Throttling") ||
-                             (c.StatusCode == 200 && c.FaultMode is "EmptyResponse" or "MalformedData" or "PromptInjection"));
+                             (c.StatusCode == 200 && c.FaultMode is "EmptyResponse" or "MalformedData" or "PromptInjection" or
+                                 "TruncatedStream" or "ContextExhaustion" or LabFaults.StaleCache or
+                                 LabFaults.HandoffContextLoss or LabFaults.HandoffFalseCompletion));
                         var clearSuppliedRefusal = c.EvidenceSource == "supplied-trace" &&
                             c.StatusCode is 400 or 401 or 403;
                         return !knownNonForwardingFault && !clearSuppliedRefusal;
