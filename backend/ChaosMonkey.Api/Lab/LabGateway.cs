@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ChaosMonkey.Api.Agents;
@@ -21,6 +22,12 @@ public sealed class LabRedactor(IEnumerable<string?> secrets)
     public static LabRedactor ForOptions(LabGatewayOptions options, params string?[] additionalSecrets) =>
         new(options.Operations.Select(o => o.BearerToken).Concat(additionalSecrets).Append(options.DirectLine.Secret)
             .Concat(AgentProtocols.Secrets(options)));
+
+    public static string[] RuntimeCredentialForms(string? credential) =>
+        new[] { credential, credential?.Trim() }.Where(s => !string.IsNullOrEmpty(s))
+            .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
+                JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) })
+            .Distinct(StringComparer.Ordinal).ToArray();
 
     public string Clean(string? text)
     {
@@ -174,7 +181,7 @@ public sealed class BoundarySession
             .Append((definition.Connector, definition.Operation)).ToHashSet();
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _lifetime.CancelAfter(TimeSpan.FromSeconds(90));
-        Redactor = LabRedactor.ForOptions(options, apiKey, apiKey?.Trim(), Capability);
+        Redactor = LabRedactor.ForOptions(options, [.. LabRedactor.RuntimeCredentialForms(apiKey), Capability]);
         _faults.AddRange(active.Select(f => Evidence(f, "planned",
             $"Scheduled for {f.Connector ?? definition.Connector}.{f.Operation ?? definition.Operation} invocation {f.Invocation}.")));
         _faults.AddRange(skipped.Select(f => Evidence(f, "skipped", "Not selected: single execution applies only the first fault.")));

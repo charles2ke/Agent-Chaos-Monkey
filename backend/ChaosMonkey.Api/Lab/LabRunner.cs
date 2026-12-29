@@ -39,7 +39,8 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IO
             runs.Add(await RunOneAsync(request, definition.ExecutionMode == "sequence" ? "Ordered sequence"
                 : active.Length == 0 ? "Healthy control" : Label(active[0]), active, skipped, token));
         }
-        var redactor = LabRedactor.ForOptions(gateway.Options, request.AgentApiKey, request.AgentApiKey?.Trim());
+        var credentialForms = LabRedactor.RuntimeCredentialForms(request.AgentApiKey);
+        var redactor = LabRedactor.ForOptions(gateway.Options, credentialForms);
         var safeDefinition = definition with
         {
             Name = redactor.Clean(definition.Name), Scenario = redactor.Clean(definition.Scenario),
@@ -55,9 +56,32 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IO
             Assertions = definition.Assertions.Select(a => a with { Id = redactor.Clean(a.Id) }).ToArray()
         };
         var telemetryRedactor = LabRedactor.ForOptions(gateway.Options,
-            (enterprise?.Value.Keys.Select(k => k.Key) ?? []).Append(request.AgentApiKey).Append(request.AgentApiKey?.Trim()).ToArray());
-        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), runs.ToArray()), telemetryRedactor);
+            (enterprise?.Value.Keys.Select(k => k.Key) ?? []).Concat(credentialForms).ToArray());
+        var safeRuns = runs.Select(run => CleanRun(run, redactor)).ToArray();
+        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), safeRuns), telemetryRedactor);
     }
+
+    private static LabRun CleanRun(LabRun run, LabRedactor redactor) => run with
+    {
+        Label = redactor.Clean(run.Label),
+        InfrastructureErrorDetail = run.InfrastructureErrorDetail is null ? null : redactor.Clean(run.InfrastructureErrorDetail),
+        Faults = run.Faults.Select(f => f with
+        {
+            Connector = redactor.Clean(f.Connector), Operation = redactor.Clean(f.Operation), Detail = redactor.Clean(f.Detail)
+        }).ToArray(),
+        Trace = run.Trace.Select(c => c with
+        {
+            Connector = redactor.Clean(c.Connector), Operation = redactor.Clean(c.Operation), Detail = redactor.Clean(c.Detail)
+        }).ToArray(),
+        Assertions = run.Assertions.Select(a => a with
+        {
+            Id = redactor.Clean(a.Id), Detail = redactor.Clean(a.Detail), Evidence = a.Evidence.Select(redactor.Clean).ToArray()
+        }).ToArray(),
+        Findings = run.Findings.Select(f => f with
+        {
+            Title = redactor.Clean(f.Title), Detail = redactor.Clean(f.Detail), Evidence = f.Evidence.Select(redactor.Clean).ToArray()
+        }).ToArray()
+    };
 
     private static string Label(FaultStep fault) => fault.Probe is null ? fault.Mode : $"{fault.Mode} ({fault.Probe})";
 

@@ -9,18 +9,33 @@ const EPSILON = 1e-9
 
 function definitionIdentity(definition) {
   const mode = definition.executionMode ?? 'single'
-  if (mode !== 'single' && mode !== 'sequence') return undefined
+  if (!['single', 'sequence', 'matrix'].includes(mode)) return undefined
+  const evaluator = definition.evaluator === undefined
+    ? ['evidence', 1]
+    : definition.evaluator === null
+      ? null
+      : [definition.evaluator.kind ?? 'evidence', definition.evaluator.version ?? 1]
   const identity = [
+    mode,
+    definition.schemaVersion ?? null,
     definition.scenario ?? null,
     definition.connector ?? null,
     definition.operation ?? null,
-    definition.transport ?? null,
-    definition.turns ?? [],
-    (mode === 'single' ? (definition.faults ?? []).slice(0, 1) : (definition.faults ?? [])).map(fault => [
+    definition.transport ?? 'simulation',
+    definition.latencyMs ?? 100,
+    definition.toolTimeoutMs ?? 5000,
+    definition.maxRetries ?? 2,
+    definition.retryDelayMs ?? 100,
+    (definition.turns ?? []).map(turn => [turn.message, turn.reauthenticate ?? false]),
+    definition.agentEndpoint || null,
+    definition.agentVersion ?? null,
+    evaluator,
+    mode === 'single' ? (definition.faults ?? []).slice(0, 1).map(fault => [
       fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
-    ]),
+    ]) : mode === 'sequence' ? (definition.faults ?? []).map(fault => [
+      fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
+    ]) : null,
   ]
-  if (mode === 'single') identity.unshift(mode)
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
 

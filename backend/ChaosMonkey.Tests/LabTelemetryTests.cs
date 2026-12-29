@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using ChaosMonkey.Api.Enterprise;
 using ChaosMonkey.Api.Lab;
 using Microsoft.AspNetCore.Builder;
@@ -240,6 +242,27 @@ public class LabTelemetryTests
             Assert.DoesNotContain(SharedKey, Text(span));
             Assert.DoesNotContain(UserKey, Text(span));
         });
+    }
+
+    [Fact]
+    public async Task Runtime_credential_spellings_are_removed_from_spans()
+    {
+        const string key = "abc+def/ghi\"J";
+        var forms = new[] { key, JsonSerializer.Serialize(key)[1..^1],
+            JsonSerializer.Serialize(key, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })[1..^1],
+            Uri.EscapeDataString(key) }.Distinct().ToArray();
+        var spans = new List<Activity>();
+        var definition = Definition with { Name = string.Join(" | ", forms) };
+        using var host = new ApiHost();
+        using var scope = host.Services.CreateScope();
+        LabResult result;
+        using (Listen(spans))
+            result = await scope.ServiceProvider.GetRequiredService<LabRunner>().RunAsync(new(definition, key), default);
+
+        var tree = Of(result, spans);
+        Assert.Equal(string.Join(" | ", forms.Select(_ => "[REDACTED]")),
+            tree.Single(span => span.DisplayName == "chaos.experiment").GetTagItem("chaos.experiment.name"));
+        Assert.All(tree, span => Assert.All(forms, form => Assert.DoesNotContain(form, Text(span))));
     }
 
     [Fact]

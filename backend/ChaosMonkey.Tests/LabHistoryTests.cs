@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Enterprise;
@@ -103,6 +104,36 @@ public sealed class LabHistoryTests : IDisposable
         var d = file.RootElement.GetProperty("definition");
         Assert.Equal(JsonSerializer.Serialize(d.GetProperty("output").Deserialize<ExperimentDefinition>(Json), Json),
             JsonSerializer.Serialize(LabHistoryRedactor.Definition(d.GetProperty("input").Deserialize<ExperimentDefinition>(Json)!, Secrets(d)), Json));
+    }
+
+    [Fact]
+    public async Task Runtime_credential_spellings_never_reach_shared_history()
+    {
+        const string key = "abc+def/ghi\"J";
+        var forms = new[] { key, JsonSerializer.Serialize(key)[1..^1],
+            JsonSerializer.Serialize(key, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })[1..^1],
+            Uri.EscapeDataString(key) }.Distinct().ToArray();
+        var text = string.Join(" | ", forms);
+        using var host = Host();
+        using var editor = host.Client(Editor);
+        using var viewer = host.Client(Viewer);
+        var response = await editor.PostAsJsonAsync("/api/lab/run", new LabRequest(
+            Undelivered with { Name = text, Scenario = text }, key));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var result = await response.Content.ReadAsStringAsync();
+        var history = await viewer.GetStringAsync("/api/lab/history");
+        var stored = string.Join("", Directory.GetFiles(_folder, "r-*.json").Select(File.ReadAllText));
+        Assert.NotEmpty(stored);
+        Assert.All(forms, form =>
+        {
+            var serialized = JsonSerializer.Serialize(form, Json)[1..^1];
+            Assert.DoesNotContain(serialized, result);
+            Assert.DoesNotContain(serialized, history);
+            Assert.DoesNotContain(serialized, stored);
+        });
+        Assert.Contains("[REDACTED]", result);
+        Assert.Contains("[REDACTED]", stored);
     }
 
     [Fact]

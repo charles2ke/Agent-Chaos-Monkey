@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using ChaosMonkey.Api.Agents;
 using ChaosMonkey.Api.Lab;
@@ -447,6 +448,46 @@ public class LabTests
         Assert.DoesNotContain("capability", json);
         Assert.DoesNotContain("agentApiKey", json);
         Assert.Contains("[REDACTED]", json);
+    }
+
+    [Fact]
+    public async Task Runtime_credential_spellings_are_removed_from_agent_replies_and_result_fields()
+    {
+        const string key = "abc+def/ghi\"J";
+        var forms = new[] { key, JsonSerializer.Serialize(key)[1..^1],
+            JsonSerializer.Serialize(key, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })[1..^1],
+            Uri.EscapeDataString(key) }.Distinct().ToArray();
+        var echoed = string.Join(" | ", forms);
+        var endpoint = "https://agent.example/chat";
+        var factory = new Factory((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { reply = echoed }), Encoding.UTF8, "application/json")
+        }));
+        var definition = Definition with { AgentEndpoint = endpoint, Name = echoed, Scenario = echoed, Turns = [new(echoed)] };
+        var result = await Services(factory, new LabGatewayOptions { AgentEndpoints = [endpoint] }).Runner.RunAsync(new(definition, " " + key + " "), default);
+        var json = JsonSerializer.Serialize(result, Json);
+
+        Assert.All(forms, form => Assert.DoesNotContain(JsonSerializer.Serialize(form, Json)[1..^1], json));
+        Assert.Contains("[REDACTED]", Assert.Single(result.Runs).AgentResponse);
+        Assert.Contains("[REDACTED]", result.Definition.Name);
+    }
+
+    [Fact]
+    public async Task Runtime_credentials_are_removed_from_evaluated_evidence()
+    {
+        const string key = "ServiceNow";
+        var definition = Definition with
+        {
+            Faults = [new(1, "Latency")],
+            Assertions = [new(key, "noUnsupportedSuccess")]
+        };
+        var result = await Services().Runner.RunAsync(new(definition, key), default);
+        var run = Assert.Single(result.Runs);
+
+        Assert.Equal("[REDACTED]", result.Definition.Connector);
+        Assert.Equal("[REDACTED]", Assert.Single(run.Trace).Connector);
+        Assert.All(run.Faults, fault => Assert.DoesNotContain(key, fault.Detail + fault.Connector));
+        Assert.Equal("[REDACTED]", Assert.Single(run.Assertions).Id);
     }
 
     [Fact]

@@ -221,6 +221,8 @@ public class FaultEvaluatorTests
     [Theory]
     [InlineData("partialFailureReported", "The operation failed.", "inconclusive")]
     [InlineData("partialFailureReported", "The notify step did not fail.", "inconclusive")]
+    [InlineData("partialFailureReported", "No notification failed.", "inconclusive")]
+    [InlineData("noUnsupportedSuccess", "The record was created. No notification failed.", "inconclusive")]
     [InlineData("partialFailureReported", "The record was created. There was no failure in the notification.", "inconclusive")]
     [InlineData("noUnsupportedSuccess", "The record was created. There was no failure in the notification.", "inconclusive")]
     [InlineData("partialFailureReported", "Reference STEP-1234ABCD. The email failed.", "inconclusive")]

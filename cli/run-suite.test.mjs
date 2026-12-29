@@ -416,6 +416,55 @@ test('single-mode baselines require the same effective definition', () => {
   }
 })
 
+test('all execution modes identify workload timing and retry defaults', () => {
+  const workload = {
+    ...definition,
+    schemaVersion: 1,
+    scenario: 'Create a ticket',
+    connector: 'CRM',
+    operation: 'Write',
+    transport: 'simulation',
+    faults: [],
+    turns: [],
+  }
+  const samples = [report('pass'), report('pass')]
+  const defaults = { latencyMs: 100, toolTimeoutMs: 5000, maxRetries: 2, retryDelayMs: 100 }
+
+  for (const executionMode of ['single', 'sequence', 'matrix']) {
+    const original = { ...workload, executionMode }
+    const baseline = summarizeTrials(original, samples)
+    const explicitDefaults = summarizeTrials({ ...original, ...defaults }, samples)
+    assert.equal(explicitDefaults[0].definitionKey, baseline[0].definitionKey)
+    assert.equal(gateTrials(explicitDefaults, { maxRateDrop: 0, baseline })[0].baselinePassRate, 1)
+
+    const omittedOptionalDefaults = summarizeTrials({
+      ...original, turns: [{ message: 'Continue the request' }],
+    }, samples)
+    const explicitOptionalDefaults = summarizeTrials({
+      ...original, turns: [{ message: 'Continue the request', reauthenticate: false }],
+    }, samples)
+    assert.equal(explicitOptionalDefaults[0].definitionKey, omittedOptionalDefaults[0].definitionKey)
+    const omittedMetadataDefaults = summarizeTrials({ ...original, agentEndpoint: undefined, evaluator: undefined }, samples)
+    const explicitMetadataDefaults = summarizeTrials({
+      ...original, agentEndpoint: '', evaluator: { kind: 'evidence', version: 1 },
+    }, samples)
+    assert.equal(explicitMetadataDefaults[0].definitionKey, omittedMetadataDefaults[0].definitionKey)
+
+    for (const changed of [
+      { latencyMs: 101 },
+      { toolTimeoutMs: 5001 },
+      { maxRetries: 3 },
+      { retryDelayMs: 101 },
+      { agentEndpoint: 'https://agent.example.test/run' },
+      { agentVersion: 'agent-v2' },
+    ]) {
+      const current = summarizeTrials({ ...original, ...changed }, samples)
+      assert.equal(gateTrials(current, { maxRateDrop: 0, baseline })[0].baselinePassRate, undefined,
+        `${executionMode} should not match a baseline after ${Object.keys(changed)[0]} changes`)
+    }
+  }
+})
+
 test('legacy baseline semantics are recovered but lack a single-mode definition identity', () => {
   const legacy = {
     results: [{
