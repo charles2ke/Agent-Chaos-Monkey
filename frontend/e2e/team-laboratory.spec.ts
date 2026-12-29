@@ -127,6 +127,21 @@ test('persisted and API definitions accept server limits without widening editor
   expect(validateDefinition(assertionLimits, 'server').assertions.map(assertion => assertion.expected)).toEqual([30000, 30000])
 })
 
+test('result validation preserves optional completion uncertainty and rejects invalid values', async () => {
+  const result = simulateLab(defaultDefinition)
+  const run = result.runs[0]
+  const call = run.trace[0]
+  const withCompletion = (completionUnknown: unknown) => ({
+    ...result,
+    runs: [{ ...run, trace: [{ ...call, completionUnknown }] }],
+  })
+
+  expect(validateResult(result).runs[0].trace[0].completionUnknown).toBeUndefined()
+  expect(validateResult(withCompletion(true)).runs[0].trace[0].completionUnknown).toBe(true)
+  expect(validateResult(withCompletion(false)).runs[0].trace[0].completionUnknown).toBe(false)
+  expect(() => validateResult(withCompletion('true'))).toThrow('Expected boolean')
+})
+
 test('server-sized team records and labelled cases remain visible and exportable', async ({ page }) => {
   await mockServer(page, {
     records: [record(7, [100], { review }, serverSizedDefinition, 'inconclusive')],
@@ -731,7 +746,9 @@ test('a captured trace becomes a regression case or is judged without faults', a
   })
   await page.route('**/api/lab/shadow', route => {
     posted.shadow = route.request().postDataJSON()
-    return route.fulfill({ json: { ...simulateLab({ ...refund, transport: 'simulation', name: 'Shadow refund' }), id: 'shadow-1' } })
+    const result = simulateLab({ ...refund, transport: 'simulation', name: 'Shadow refund' })
+    return route.fulfill({ json: { ...result, id: 'shadow-1',
+      runs: result.runs.map(run => ({ ...run, trace: run.trace.map(call => ({ ...call, completionUnknown: true })) })) } })
   })
   await openLaboratory(page, false)
   const panel = page.getByRole('region', { name: 'Captured trace' })

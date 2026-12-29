@@ -28,6 +28,7 @@ Two endpoints take a captured trace: one turns it into a repeatable test, the ot
 | `calls` | 1 to 32 calls. They are sorted by `startedAt`. |
 | `connector`, `operation` | Letters, digits, `_`, `-` and `.`, up to 100 characters. |
 | `statusCode` | 100 to 599, or `null` when the tool did not answer. |
+| `operationSucceeded` | Optional boolean for 2xx responses other than 202 and 207. Set it only when the captured response establishes whether the operation succeeded; an HTTP status alone does not. Shadow mode requires explicit evidence; import retains its status-based behavior when this field is omitted. |
 | `startedAt`, `durationMs` | Required. |
 | `sideEffectId`, `sessionId`, `logicalOperationId` | Optional. Without them some questions stay `inconclusive`, see below. |
 
@@ -61,6 +62,7 @@ A failure that the test cannot reproduce is listed in `notes` with the reason:
 - Failures of any tool other than the one called first. The built-in agent calls only that tool. The note names the fault to add when you test your own agent.
 - Failures that the replay never reaches, for example a 503 after the first success. The built-in agent stops there unless a loss of permission follows.
 - Anything beyond 20 faults.
+- An application-level failure supplied as `operationSucceeded: false`: no fault reproduces it. The simulated call may succeed and stop the replay; import does not treat the captured call as evidence of success or recovery.
 
 The replay reproduces the type of failure, not the exact status code, payload or timing. Text over the limits of the web app (name 120, scenario 4000, version 100 characters) is shortened, also with a note.
 
@@ -93,6 +95,8 @@ With [shared history](ENTERPRISE.md#shared-history) on, every shadow result is r
   or to another. Calls in different sessions are never retries or duplicates of each other. If no call of the
   operation has a `sessionId`, they are read as one session.
 - Several tools of which only some succeeded: the trace does not show which one the reply is about.
+- A 2xx response without `operationSucceeded` does not establish operation success. For example, Slack can return HTTP 200 with `ok: false`. When completion is unknown, the result has `completionUnknown: true` and `succeeded: false` (not confirmed), assertion evidence reports `success:unknown`, and telemetry omits `chaos.tool.succeeded` and sets `chaos.tool.completion_unknown`.
+- HTTP 207 alone does not establish whether any substep failed or the operation completed. A later confirmed success for the same identified logical operation can establish recovery.
 - Assertions about an injected fault, such as `partialFailureReported`: nothing was injected.
 - Token and cost limits without `usage`. Cost also needs `LabGateway:Price`.
 

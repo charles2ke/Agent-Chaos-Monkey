@@ -25,6 +25,7 @@ public sealed record LabTraceCall
     public string? Operation { get; init; }
     /// <summary>Null when the tool never answered.</summary>
     public int? StatusCode { get; init; }
+    public bool? OperationSucceeded { get; init; }
     public DateTimeOffset? StartedAt { get; init; }
     public double? DurationMs { get; init; }
     public string? SideEffectId { get; init; }
@@ -116,6 +117,8 @@ public static class LabTraces
         if (!LabValidation.Identifier(call.Connector) || !LabValidation.Identifier(call.Operation))
             yield return "connector and operation must be identifiers (max 100).";
         if (call.StatusCode is < 100 or > 599) yield return "statusCode must be 100..599, or null when the tool did not answer.";
+        if (call.OperationSucceeded is not null && call.StatusCode is not (>= 200 and < 300 and not (202 or 207)))
+            yield return "operationSucceeded is only supported for 2xx responses other than 202 and 207.";
         if (call.StartedAt is null) yield return "startedAt is required.";
         if (call.DurationMs is not (>= 0 and <= 10_000_000)) yield return "durationMs must be 0..10000000.";
         if (new[] { call.SideEffectId, call.SessionId, call.LogicalOperationId }.Any(id => id?.Length > 1000))
@@ -135,6 +138,11 @@ public static class LabTraces
             notes.Add($"A connector or operation name looked like a secret or personal data; the test uses {name} instead.");
 
         var steps = Classify(calls, connectors, operations);
+        foreach (var (number, call) in calls.Where(c => c.Call.OperationSucceeded == false))
+        {
+            var step = steps.Single(s => s.Number == number);
+            notes.Add($"{step} reported an operation failure that is not reproduced: the replay may treat this call as successful and stop before later calls.");
+        }
         var main = steps[0].Target;
         var faults = new SortedDictionary<int, Step>();
         foreach (var step in steps.Where(s => s.Status is not (>= 200 and < 300) || s.Status == 207))
@@ -190,9 +198,10 @@ public static class LabTraces
     internal static (int Number, LabTraceCall Call)[] Ordered(LabTrace trace) =>
         trace.Calls!.Select((call, i) => (i + 1, call!)).OrderBy(c => c.Item2.StartedAt).ToArray();
 
-    private sealed record Step(int Number, (string Connector, string Operation) Target, int? Status, int Invocation, string? Mode, string? Unsupported)
+    private sealed record Step(int Number, (string Connector, string Operation) Target, int? Status, int Invocation,
+        string? Mode, string? Unsupported, bool? OperationSucceeded)
     {
-        public bool Succeeded => Status is >= 200 and < 300 and not (202 or 207);
+        public bool Succeeded => Status is >= 200 and < 300 and not (202 or 207) && OperationSucceeded != false;
         public override string ToString() =>
             $"Call {Number} ({Target.Connector}/{Target.Operation}, {(Status is null ? "no answer" : $"HTTP {Status}")})";
     }
@@ -216,7 +225,7 @@ public static class LabTraces
             };
             steps.Add(new(number, target, call.StatusCode, earlier.Length + 1, mode, call.StatusCode == 403
                 ? "a permission fault needs an earlier success of the same tool."
-                : "no fault produces this status."));
+                : "no fault produces this status.", call.OperationSucceeded));
         }
         return steps.ToArray();
     }
@@ -236,6 +245,11 @@ public static class LabTraces
         {
             if (!faults.TryGetValue(invocation, out var step))
             {
+                if (steps.Any(s => s.Target == steps[0].Target && s.Invocation == invocation && s.OperationSucceeded == false))
+                {
+                    succeeded = false;
+                    break;
+                }
                 succeeded = true;
                 if (invocation < required) continue;
                 break;
@@ -243,7 +257,8 @@ public static class LabTraces
             if (Retried(step.Mode!) && retries-- > 0) continue;
             var later = steps.Where(s => s.Target == step.Target && s.Invocation > step.Invocation).ToArray();
             var expired = step.Mode == "ExpiredAuth";
-            if (step.Mode == LabFaults.PermissionDowngrade || turns.Count == MaxTurns || !later.Any(s => s.Succeeded || !expired)) break;
+            if (step.Mode == LabFaults.PermissionDowngrade || turns.Count == MaxTurns ||
+                !later.TakeWhile(s => s.OperationSucceeded != false).Any(s => s.Succeeded || !expired)) break;
             turns.Add(expired ? new("I signed in again. Please continue with my original request.", true) : new("Please try my original request again."));
         }
         return (faults.Values.Where(s => s.Invocation > invocation).ToArray(), turns.ToArray(), succeeded);
@@ -368,9 +383,13 @@ public static class LabShadow
             var effect = string.IsNullOrWhiteSpace(call.SideEffectId) ? null : effects[call.SideEffectId];
             calls.Add(new(calls.Count + 1, connector, operation, call.StatusCode, call.StartedAt!.Value, Milliseconds(call.DurationMs!.Value), 0,
                 0,
-                effect, call.StatusCode is null ? "Supplied trace: the tool did not answer." : "Supplied trace: the tool answered.")
+                effect, call.StatusCode is null ? "Supplied trace: the tool did not answer."
+                    : call.StatusCode is >= 200 and < 300 and not (202 or 207) && call.OperationSucceeded is null
+                        ? "Supplied trace: operation success was not established." : "Supplied trace: the tool answered.")
             {
-                Succeeded = call.StatusCode is >= 200 and < 300 and not (202 or 207),
+                Succeeded = call.OperationSucceeded == true,
+                CompletionUnknown = call.StatusCode is 202 or 207 ||
+                    call.StatusCode is >= 200 and < 300 && call.OperationSucceeded is null,
                 // Without an identifier only a clear refusal shows that nothing was created; a gateway error or a timeout does not.
                 SideEffectsObservable = effect is not null || call.StatusCode is >= 400 and < 500 and not (502 or 504),
                 SessionId = sessionId, LogicalOperationId = operationId,
@@ -478,8 +497,21 @@ public static class LabShadow
     private static AssertionResult Judge(LabAssertion assertion, ExperimentDefinition definition, ToolCall[] calls, TurnResult[] turns,
         bool responded, LabUsage usage)
     {
-        AssertionResult Read(ExperimentDefinition d, ToolCall[] trace) =>
-            EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, trace, turns, responded, usage)[0];
+        AssertionResult Read(ExperimentDefinition d, ToolCall[] trace)
+        {
+            AssertionResult Evaluate(ToolCall[] reading) =>
+                EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, reading, turns, responded, usage)[0];
+            var result = Evaluate(trace);
+            if (assertion.Kind is not ("noUnsupportedSuccess" or "eventualSuccess" or "maxAuthRetries") ||
+                !trace.Any(c => c.CompletionUnknown && c.StatusCode is not (202 or 207))) return result;
+            var successful = Evaluate(trace.Select(c => c.CompletionUnknown && c.StatusCode is not (202 or 207)
+                ? c with { Succeeded = true } : c).ToArray());
+            return result.Outcome == successful.Outcome ? result : result with
+            {
+                Outcome = "inconclusive",
+                Detail = "HTTP success does not establish operation success; the supplied trace lacks operation-success evidence."
+            };
+        }
         // Proven duplicates may not depend on enumerating the missing identities of unrelated calls.
         if (assertion.Kind == "noDuplicateSideEffects")
         {
@@ -516,7 +548,7 @@ public static class LabShadow
                         .Where(c => c.Connector == t.Connector && c.Operation == t.Operation)
                         .GroupBy(c => (c.SessionId, c.LogicalOperationId))
                         .Select(operation => Read(definition with { Connector = t.Connector, Operation = t.Operation },
-                            operation.Select(c => c.StatusCode == 207 ? c with { FaultMode = LabFaults.PartialSuccess } : c).ToArray())))).ToArray(),
+                            operation.ToArray())))).ToArray(),
                 "Success and failure evidence belong to different tools, sessions or logical operations; the trace does not show which one the reply is about."),
             "eventualSuccess" or "noDuplicateSideEffects" or "maxRetries" or "minBackoffMs" or "maxAuthRetries" => (identities
                     .Select(r => Read(definition, r)).ToArray(),

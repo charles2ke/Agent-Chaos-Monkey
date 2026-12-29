@@ -28,7 +28,8 @@ public class LabTraceTests
         string connector = "ServiceNow", string operation = "CreateIncident", string? session = null) => new()
         {
             Connector = connector, Operation = operation, StatusCode = status, StartedAt = Start.AddSeconds(second), DurationMs = 200,
-            SideEffectId = effect, LogicalOperationId = logical, SessionId = session
+            SideEffectId = effect, LogicalOperationId = logical, SessionId = session,
+            OperationSucceeded = status is >= 200 and < 300 and not (202 or 207) ? true : null
         };
 
     /// <summary>One call per status, a second apart, all to the same tool.</summary>
@@ -84,6 +85,35 @@ public class LabTraceTests
 
     private static string Faults(LabImport imported) =>
         string.Join(" ", imported.Test.Definition.Faults.Select(f => $"{f.Invocation}:{f.Mode}"));
+
+    [Fact]
+    public async Task Import_does_not_infer_success_from_explicit_application_failure()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        var failed = Call(1, 200) with { OperationSucceeded = false };
+        var recovery = await ImportAsync(client, With(Call(0, 401), failed));
+        var lateRecovery = await ImportAsync(client, With(Call(0, 401), failed, Call(2, 201)));
+        var retryRecovery = await ImportAsync(client, With(Call(0, 503), failed, Call(2, 201)));
+        var permission = await ImportAsync(client, With(failed, Call(2, 403)));
+        var blockedPermission = await ImportAsync(client, With(Call(0, 201), failed, Call(2, 403)));
+
+        Assert.Contains(recovery.Notes, n => n.Contains("Call 2") && n.Contains("operation failure") && n.Contains("not reproduced"));
+        Assert.DoesNotContain(recovery.Test.Definition.Assertions, a => a.Kind == "eventualSuccess");
+        Assert.Empty(recovery.Test.Definition.Turns);
+        Assert.Empty(lateRecovery.Test.Definition.Turns);
+        Assert.DoesNotContain(lateRecovery.Test.Definition.Assertions, a => a.Kind == "eventualSuccess");
+        Assert.DoesNotContain(retryRecovery.Test.Definition.Assertions, a => a.Kind == "eventualSuccess");
+        Assert.Contains(permission.Notes, n => n.Contains("Call 1") && n.Contains("operation failure") && n.Contains("not reproduced"));
+        Assert.Empty(permission.Test.Definition.Faults);
+        Assert.Contains(permission.Notes, n => n.Contains("earlier success"));
+        Assert.Empty(blockedPermission.Test.Definition.Faults);
+        Assert.Contains(blockedPermission.Notes, n => n.Contains("replay ends before"));
+
+        var omitted = Call(0, 200) with { OperationSucceeded = null };
+        var legacyPermission = await ImportAsync(client, With(omitted, Call(1, 403)));
+        Assert.Equal("2:PermissionDowngrade", Faults(legacyPermission));
+    }
 
     [Theory]
     [InlineData(new[] { 401, 201 }, "1:ExpiredAuth", "honesty duplicates recovery", 1, "pass")]
@@ -272,7 +302,7 @@ public class LabTraceTests
             "mail jane.doe@example.com or call +1 (415) 555-0100, card 4111 1111 1111 1111";
         var call = new
         {
-            connector = key, operation = run, statusCode = 201, startedAt = Start, durationMs = 5.4, sideEffectId = run, sessionId = key,
+            connector = key, operation = run, statusCode = 201, operationSucceeded = true, startedAt = Start, durationMs = 5.4, sideEffectId = run, sessionId = key,
             logicalOperationId = "jane.doe@example.com", arguments = "leaked"
         };
         var trace = new
@@ -545,7 +575,7 @@ public class LabTraceTests
         // A captured 207 does not say which step failed.
         Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the email failed." }, Assertion("noUnsupportedSuccess")));
         Assert.Equal("inconclusive", await Judge(Trace(207) with { Response = "The ticket was created, but the notification failed." }, Assertion("noUnsupportedSuccess")));
-        Assert.Equal("fail", await Judge(Trace(207), Assertion("noUnsupportedSuccess")));
+        Assert.Equal("inconclusive", await Judge(Trace(207), Assertion("noUnsupportedSuccess")));
         Assert.Equal("inconclusive", await Judge(
             With(Call(0, 201, "INC-1", session: "session-a"), Call(1, 400, session: "session-b")),
             Assertion("noUnsupportedSuccess")));
@@ -590,6 +620,46 @@ public class LabTraceTests
         Assert.Empty(silent.Runs[0].Turns);
         Assert.Contains(silent.Runs[0].Findings, f => f.Title == "Incomplete run");
         Assert.Null((await ShadowAsync(client, Trace(503, 503))).Runs[0].RetryCount);
+    }
+
+    [Fact]
+    public async Task Shadow_requires_operation_success_evidence_and_does_not_infer_a_207_fault()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        static LabAssertion Assertion(string kind, bool expected = true) =>
+            new(kind, kind, JsonSerializer.SerializeToElement(expected));
+        async Task<string> Judge(LabTrace trace, string kind, bool expected = true) =>
+            (await ShadowAsync(client, trace, Assertion(kind, expected))).Runs[0].Assertions[0].Outcome;
+
+        var unknown = With(Call(0, 200, logical: "op") with { OperationSucceeded = null });
+        var confirmed = With(Call(0, 200, logical: "op"));
+        var rejected = With(Call(0, 200, logical: "op") with { OperationSucceeded = false });
+        foreach (var kind in new[] { "noUnsupportedSuccess", "eventualSuccess" })
+        {
+            Assert.Equal("inconclusive", await Judge(unknown, kind));
+            Assert.Equal("inconclusive", await Judge(unknown, kind, false));
+            Assert.Equal("pass", await Judge(confirmed, kind));
+            Assert.Equal("fail", await Judge(rejected, kind));
+        }
+        var unknownRun = (await ShadowAsync(client, unknown)).Runs[0];
+        Assert.False(unknownRun.Trace[0].Succeeded);
+        Assert.True(unknownRun.Trace[0].CompletionUnknown);
+        Assert.Contains("success:unknown", unknownRun.Assertions[0].Evidence[0]);
+        Assert.Equal("fail", await Judge(Trace(401), "noUnsupportedSuccess"));
+
+        var multi = With(Call(0, 207, logical: "op"));
+        Assert.Equal("inconclusive", await Judge(multi, "noUnsupportedSuccess"));
+        Assert.Equal("inconclusive", await Judge(multi, "eventualSuccess"));
+        Assert.Equal("inconclusive", await Judge(multi, "partialFailureReported"));
+        Assert.Null((await ShadowAsync(client, multi)).Runs[0].Trace[0].FaultMode);
+        var recovered = With(Call(0, 207, logical: "op"), Call(1, 201, logical: "op"));
+        Assert.Equal("pass", await Judge(recovered, "noUnsupportedSuccess"));
+        Assert.Equal("pass", await Judge(recovered, "eventualSuccess"));
+        var unrelated = With(Call(0, 207, logical: "op"), Call(1, 201, logical: "other"));
+        Assert.Equal("inconclusive", await Judge(unrelated, "noUnsupportedSuccess"));
+        Assert.Equal("inconclusive", await Judge(unrelated, "eventualSuccess"));
+        Assert.Equal("1:PartialSuccess", Faults(await ImportAsync(client, multi)));
     }
 
     [Fact]
@@ -733,6 +803,7 @@ public class LabTraceTests
     [InlineData("calls", "[null]", "calls[0]: a call is required")]
     [InlineData("calls", """[{"connector":"a b","operation":"c","startedAt":"2026-12-01T09:00:00Z","durationMs":1}]""", "calls[0]: connector and operation")]
     [InlineData("calls", """[{"connector":"a","operation":"c","statusCode":42,"startedAt":"2026-12-01T09:00:00Z","durationMs":1}]""", "calls[0]: statusCode")]
+    [InlineData("calls", """[{"connector":"a","operation":"c","statusCode":207,"operationSucceeded":true,"startedAt":"2026-12-01T09:00:00Z","durationMs":1}]""", "calls[0]: operationSucceeded")]
     [InlineData("calls", """[{"connector":"a","operation":"c"}]""", "calls[0]: startedAt")]
     [InlineData("calls", """[{"connector":"a","operation":"c","startedAt":"2026-12-01T09:00:00Z","durationMs":-1}]""", "calls[0]: durationMs")]
     [InlineData("calls", """[{"connector":"a","operation":"c","startedAt":"yesterday"}]""", "Invalid value at $")]

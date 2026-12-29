@@ -182,8 +182,6 @@ internal static class FaultEvaluator
         if (wording is null) return "inconclusive";
         var partial = trace.Where(c => c.FaultMode == LabFaults.PartialSuccess && c.Invocation <= claim.ObservedInvocations &&
             c.Connector == definition.Connector && c.Operation == definition.Operation).ToArray();
-        if (partial.Any(c => c.EvidenceSource == "supplied-trace"))
-            return Acknowledges(wording.Report) ? "inconclusive" : "fail";
         if (partial.Length > 0 && partial.All(c => NamesFailure(wording.Report, c.InjectedMarker, partial.Length == 1)))
             return partial.Any(c => !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
                 later.Invocation <= claim.ObservedInvocations && SameTool(later, c)))

@@ -50,6 +50,8 @@ public sealed record ToolCall(int Invocation, string Connector, string Operation
     string? SideEffectId, string Detail)
 {
     public bool Succeeded { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CompletionUnknown { get; init; }
     public bool SideEffectsObservable { get; init; }
     public string SessionId { get; init; } = "";
     public string LogicalOperationId { get; init; } = "";

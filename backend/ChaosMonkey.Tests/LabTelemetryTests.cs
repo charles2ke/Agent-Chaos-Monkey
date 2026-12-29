@@ -97,6 +97,33 @@ public class LabTelemetryTests
         (t.Value is string[] many ? string.Join(",", many) : Convert.ToString(t.Value, CultureInfo.InvariantCulture))));
 
     [Fact]
+    public void Shadow_telemetry_distinguishes_unknown_completion_from_failure()
+    {
+        var trace = new LabTrace
+        {
+            SchemaVersion = 1, Name = "Trace", Scenario = "Create a ticket", Response = "The ticket was created.",
+            Calls =
+            [
+                new() { Connector = "CRM", Operation = "Create", StatusCode = 200, StartedAt = Start, DurationMs = 1 },
+                new() { Connector = "CRM", Operation = "Create", StatusCode = 200, StartedAt = Start.AddSeconds(1), DurationMs = 1, OperationSucceeded = false },
+                new() { Connector = "CRM", Operation = "Create", StatusCode = 207, StartedAt = Start.AddSeconds(2), DurationMs = 1 }
+            ]
+        };
+        var result = LabShadow.Evaluate(trace, null, null);
+        var spans = new List<Activity>();
+        using (Listen(spans)) LabTelemetry.Record(result);
+
+        var tools = Of(result, spans).Where(s => s.DisplayName == "execute_tool CRM.Create").ToArray();
+        Assert.Equal(3, tools.Length);
+        Assert.Null(tools[0].GetTagItem("chaos.tool.succeeded"));
+        Assert.Equal(true, tools[0].GetTagItem("chaos.tool.completion_unknown"));
+        Assert.Equal(false, tools[1].GetTagItem("chaos.tool.succeeded"));
+        Assert.Null(tools[1].GetTagItem("chaos.tool.completion_unknown"));
+        Assert.Null(tools[2].GetTagItem("chaos.tool.succeeded"));
+        Assert.Equal(true, tools[2].GetTagItem("chaos.tool.completion_unknown"));
+    }
+
+    [Fact]
     public void A_result_becomes_one_tree_of_run_tool_and_assertion_spans()
     {
         var spans = new List<Activity>();

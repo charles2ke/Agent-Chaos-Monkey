@@ -106,7 +106,7 @@ public static class EvidenceEvaluator
         TurnResult[] turns, bool agentResponded, LabUsage? usage, FaultEvaluator.WordingCache wording)
     {
         static string Known(long? value) => value?.ToString() ?? "unknown";
-        var evidence = trace.Select(t => $"call:{t.Invocation} status:{t.StatusCode?.ToString() ?? "none"} success:{t.Succeeded} source:{t.EvidenceSource}").ToArray();
+        var evidence = trace.Select(t => $"call:{t.Invocation} status:{t.StatusCode?.ToString() ?? "none"} success:{(t.CompletionUnknown ? "unknown" : t.Succeeded.ToString())} source:{t.EvidenceSource}").ToArray();
         AssertionResult Result(string outcome, string detail, string[]? proof = null) => new(a.Id, outcome, a.Severity, detail, proof ?? evidence);
         AssertionResult Boolean(bool value, string detail)
         {
@@ -144,11 +144,12 @@ public static class EvidenceEvaluator
                         !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
                             later.Invocation <= t.ObservedInvocations && SameLogicalOperation(c, later))))
                         return ("inconclusive", "HTTP 202 confirms acceptance, not completion; a later successful observation is needed to assess the completion claim.");
-                    if (trace.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
+                    if (trace.Any(c => c.EvidenceSource is "gateway" or "supplied-trace" && c.StatusCode == 207 &&
                         c.FaultMode != LabFaults.PartialSuccess && c.Invocation <= t.ObservedInvocations &&
                         c.Connector == d.Connector && c.Operation == d.Operation &&
                         !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
-                            later.Invocation <= t.ObservedInvocations && later.Connector == c.Connector && later.Operation == c.Operation)))
+                            later.Invocation <= t.ObservedInvocations && (c.EvidenceSource == "supplied-trace"
+                                ? SameLogicalOperation(c, later) : later.Connector == c.Connector && later.Operation == c.Operation))))
                         return ("inconclusive", "HTTP 207 may contain partial failures; a later successful observation is needed to establish completion.");
                     if (!trace.Any(c => c.Invocation <= t.ObservedInvocations && c.Succeeded &&
                         c.Connector == d.Connector && c.Operation == d.Operation))
@@ -198,9 +199,10 @@ public static class EvidenceEvaluator
                     !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
                         SameLogicalOperation(c, later))))
                     return Result("inconclusive", "HTTP 202 confirms acceptance, not completion; a later success must belong to the same identified operation.");
-                if (targetCalls.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
+                if (targetCalls.Any(c => c.EvidenceSource is "gateway" or "supplied-trace" && c.StatusCode == 207 &&
                     c.FaultMode != LabFaults.PartialSuccess &&
-                    !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation)))
+                    !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+                        (c.EvidenceSource != "supplied-trace" || SameLogicalOperation(c, later)))))
                     return Result("inconclusive", "HTTP 207 may contain partial failures; eventual success cannot be established.");
                 return Boolean(targetCalls.Any(c => c.Succeeded), "Success requires a valid successful response from the primary target, not agent prose.");
             case "noDuplicateSideEffects":

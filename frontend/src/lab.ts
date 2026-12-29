@@ -33,7 +33,7 @@ export interface SavedTest {
 export interface ToolCall {
   invocation: number; connector: string; operation: string; statusCode: number | null; startedAt: string
   durationMs: number; injectedDelayMs: number; retryDelayMs: number; sideEffectId: string | null; detail: string
-  succeeded?: boolean; sideEffectsObservable?: boolean; sessionId?: string; logicalOperationId?: string
+  succeeded?: boolean; completionUnknown?: boolean; sideEffectsObservable?: boolean; sessionId?: string; logicalOperationId?: string
   evidenceSource?: string; contextRetained?: boolean | null; targetInvocation?: number; injectedCanary?: string | null
   faultMode?: string | null; injectedMarker?: string | null; echoedMarkers?: string[]; syntheticPiiValues?: string[]
 }
@@ -128,12 +128,13 @@ export function validateResult(value: unknown): LabResult {
             ...(f.operation === undefined ? {} : { operation: text(f.operation, 100) }) }
         }),
         trace: list(r.trace, 1000).map(value => {
-          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary', 'faultMode', 'injectedMarker', 'echoedMarkers', 'syntheticPiiValues'])
+          const t = object(value, ['invocation', 'connector', 'operation', 'statusCode', 'startedAt', 'durationMs', 'injectedDelayMs', 'retryDelayMs', 'sideEffectId', 'detail', 'succeeded', 'completionUnknown', 'sideEffectsObservable', 'sessionId', 'logicalOperationId', 'evidenceSource', 'contextRetained', 'targetInvocation', 'injectedCanary', 'faultMode', 'injectedMarker', 'echoedMarkers', 'syntheticPiiValues'])
           return { invocation: number(t.invocation, 1000, 1), connector: text(t.connector, 100), operation: text(t.operation, 100),
             statusCode: t.statusCode === null ? null : number(t.statusCode, 599, 100), startedAt: timestamp(t.startedAt),
             durationMs: measurement(t.durationMs), injectedDelayMs: measurement(t.injectedDelayMs), retryDelayMs: measurement(t.retryDelayMs),
             sideEffectId: t.sideEffectId === null ? null : outputText(t.sideEffectId, 1000), detail: outputText(t.detail),
             ...(t.succeeded === undefined ? {} : { succeeded: boolean(t.succeeded) }),
+            ...(t.completionUnknown === undefined ? {} : { completionUnknown: boolean(t.completionUnknown) }),
             ...(t.sideEffectsObservable === undefined ? {} : { sideEffectsObservable: boolean(t.sideEffectsObservable) }),
             ...(t.sessionId === undefined ? {} : { sessionId: outputText(t.sessionId, 1000) }),
             ...(t.logicalOperationId === undefined ? {} : { logicalOperationId: outputText(t.logicalOperationId, 1000) }),
