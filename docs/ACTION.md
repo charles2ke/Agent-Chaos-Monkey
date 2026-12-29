@@ -134,6 +134,8 @@ judges how often each assertion passed instead of one sample:
   below the gate, the test is `inconclusive` (exit code 3) rather than failed.
   An empty tool trace is independently inconclusive in the whole-run row, even when a
   critical budget assertion passes and only warning assertions are inconclusive.
+- A trial report missing a configured matrix cell or assertion is invalid and returns an
+  infrastructure error instead of calculating rates from fewer samples.
 - The report lists samples, pass rate and a 95% Wilson interval per assertion. The interval is
   wide for few samples: 5 out of 5 only shows a rate above 57%.
 

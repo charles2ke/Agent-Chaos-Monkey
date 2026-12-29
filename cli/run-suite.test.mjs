@@ -86,6 +86,39 @@ test('reports without a trace are invalid rather than passing repeated trials', 
   assert.equal(result.report.outcome, 'infrastructure-error')
 })
 
+test('missing, duplicate, or downgraded assertion results invalidate repeated trials', async () => {
+  const missing = report('pass')
+  missing.runs[0].assertions = []
+  const duplicate = report('pass')
+  duplicate.runs[0].assertions.push({ ...duplicate.runs[0].assertions[0] })
+  const downgraded = report('pass', { severity: 'warning' })
+  for (const bad of [missing, duplicate, downgraded]) {
+    const result = await run([...passes(2), ...Array(8).fill(bad)], ['--trials', '10'])
+    assert.equal(result.code, 2)
+    assert.equal(result.report.outcome, 'infrastructure-error')
+  }
+})
+
+test('missing or duplicated matrix cells invalidate repeated trials', async () => {
+  const faults = [
+    { invocation: 1, mode: 'ExpiredAuth', connector: 'CRM', operation: 'CreateCase' },
+    { invocation: 2, mode: 'ConnectorFailure', connector: 'CRM', operation: 'CreateCase' },
+  ]
+  const matrix = { ...definition, executionMode: 'matrix', connector: 'CRM', operation: 'CreateCase', faults }
+  const control = { ...report('pass').runs[0], label: 'Healthy control', faults: [] }
+  const cell = fault => ({ ...report('pass').runs[0], label: `${fault.mode} @ ${fault.invocation}`,
+    faults: [{ ...fault, state: 'planned' }] })
+  const complete = { outcome: 'pass', runs: [control, ...faults.map(cell)] }
+  const missing = { outcome: 'pass', runs: [control, cell(faults[0])] }
+  const duplicate = { outcome: 'pass', runs: [control, cell(faults[0]), cell(faults[0])] }
+  assert.equal((await run([complete, complete], ['--trials', '2'], { suiteDefinition: matrix })).code, 0)
+  for (const bad of [missing, duplicate]) {
+    const result = await run([bad, bad], ['--trials', '2'], { suiteDefinition: matrix })
+    assert.equal(result.code, 2)
+    assert.equal(result.report.outcome, 'infrastructure-error')
+  }
+})
+
 test('a nested LabRun infrastructure error stops repeat trials', async () => {
   const structuredError = report('inconclusive')
   structuredError.runs[0].infrastructureError = true
@@ -631,14 +664,17 @@ test('an API error during any trial is an infrastructure error, not a lower rate
 })
 
 test('warning assertions report a rate without failing the gate', async () => {
-  const result = await run([report('pass', { severity: 'warning' }), report('fail', { severity: 'warning' })], ['--trials', '2'])
+  const suiteDefinition = { ...definition, assertions: [{ ...definition.assertions[0], severity: 'warning' }] }
+  const result = await run([report('pass', { severity: 'warning' }), report('fail', { severity: 'warning' })],
+    ['--trials', '2'], { suiteDefinition })
   assert.equal(result.code, 0)
   assert.equal(result.report.results[0].trials.assertions[0].gate, 'fail')
 })
 
 test('warning-only inconclusive rows do not make the suite inconclusive', async () => {
   const warningUnknown = report('inconclusive', { severity: 'warning', runOutcome: 'pass' })
-  const result = await run([warningUnknown, warningUnknown], ['--trials', '2'])
+  const suiteDefinition = { ...definition, assertions: [{ ...definition.assertions[0], severity: 'warning' }] }
+  const result = await run([warningUnknown, warningUnknown], ['--trials', '2'], { suiteDefinition })
   assert.equal(result.code, 0)
   assert.equal(result.report.outcome, 'pass')
   assert.equal(result.report.results[0].trials.assertions[0].gate, 'inconclusive')
@@ -649,7 +685,10 @@ test('empty trace remains inconclusive independently of warning and critical ass
   const runResult = sample.runs[0]
   runResult.trace = []
   runResult.assertions.unshift({ id: 'budget', outcome: 'pass', severity: 'critical', detail: '', evidence: [] })
-  const result = await run([sample, sample], ['--trials', '2'])
+  const suiteDefinition = { ...definition, assertions: [
+    { id: 'budget', kind: 'maxToolCalls' }, { ...definition.assertions[0], severity: 'warning' },
+  ] }
+  const result = await run([sample, sample], ['--trials', '2'], { suiteDefinition })
   assert.equal(result.code, 3)
   assert.equal(result.report.outcome, 'inconclusive')
   assert.deepEqual(result.report.results[0].trials.assertions.map(row => [row.assertionId, row.gate]),

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
-import { describe, gateTrials, hasViolation, readBaseline, summarizeTrials } from './trials.mjs'
+import { describe, gateTrials, hasViolation, readBaseline, summarizeTrials, validateTrialResults } from './trials.mjs'
 
 const usage = 'node cli/run-suite.mjs <suite.json> [--url http://localhost:5249] [--output results] [--timeout-ms 60000] [--allow-inconclusive]\n' +
   '  [--trials 10 [--min-pass-rate 0.9] [--baseline chaos-results.json --max-rate-drop 0.1]]'
@@ -267,7 +267,9 @@ try {
         continue
       }
       if (trials > 1) {
-        const rows = gateTrials(summarizeTrials(test.definition, samples),
+        const summary = summarizeTrials(test.definition, samples)
+        validateTrialResults(test.definition, samples)
+        const rows = gateTrials(summary,
           { minPassRate, maxRateDrop, baseline: baseline.get(test.id) })
         const failed = rows.some(row => row.severity === 'critical' && row.gate === 'fail')
         const uncertain = rows.some(row => row.severity === 'critical' && row.gate === 'inconclusive')

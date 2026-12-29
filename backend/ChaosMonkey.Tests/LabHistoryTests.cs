@@ -288,12 +288,16 @@ public sealed class LabHistoryTests : IDisposable
     public async Task Configured_and_later_issued_credentials_are_redacted_before_every_history_write()
     {
         const string secret = "secret/value+\"quoted\"", shortHeader = "xz+\"K";
+        const string mixedSecret = "mixed/key+\"value\"";
+        const string mixedJsonPercent = @"prefix-\u006dixed\/key%2B%22value%22-suffix";
+        const string operatorKey = @"operator\u002dkey-000001";
+        const string mixedSurrogate = "%5CuD83D%5CuDD11%2Fva%6Cue";
         var oauth = new OAuthClient { TokenUrl = "https://example.test/token", ClientId = "client", ClientSecret = secret };
         var gateway = new LabGatewayOptions
         {
             Operations = [new() { BearerToken = "tool-secret-example", OAuth = oauth }],
             DirectLine = new() { Secret = "directline-secret" },
-            Agents = [new AgentProfile { ApiKey = "agent-secret", Headers = new() { ["x-custom"] = "header-secret", ["x-api-key"] = shortHeader } }]
+            Agents = [new AgentProfile { ApiKey = "agent-secret", Headers = new() { ["x-custom"] = "header-secret", ["x-api-key"] = shortHeader, ["x-mixed"] = mixedSecret, ["x-surrogate"] = "🔑/value", ["x-admin"] = "operator-key-000001" } }]
         };
         var history = new LabHistory(Options.Create(new LabHistoryOptions { Path = _folder }),
             Options.Create(new EnterpriseOptions { ApiKey = Admin }), NullLogger<LabHistory>.Instance, Options.Create(gateway));
@@ -306,7 +310,8 @@ public sealed class LabHistoryTests : IDisposable
         var shortJson = JsonEncodedText.Encode(shortHeader).ToString();
         var shortUrl = Uri.EscapeDataString(shortHeader);
         var leak = string.Join(" ", secret, jsonEncoded, quoted, urlEncoded, issued, "tool-secret-example",
-            "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl);
+            "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl,
+            mixedJsonPercent, operatorKey, mixedSurrogate);
         var entry = new LabHistoryEntry("imported", DateTimeOffset.UnixEpoch, Healthy with { Scenario = leak }, "inconclusive", [100], true);
         var import = history.Import(JsonSerializer.SerializeToElement(new LabHistoryExport(1, [entry]), Json), Ada);
         Assert.Equal(1, import.Imported);
@@ -326,7 +331,7 @@ public sealed class LabHistoryTests : IDisposable
             using var document = JsonDocument.Parse(File.ReadAllText(file));
             return Strings(document.RootElement).ToArray();
         }));
-        foreach (var credential in new[] { secret, jsonEncoded, quoted, urlEncoded, issued, "tool-secret-example", "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl })
+        foreach (var credential in new[] { secret, jsonEncoded, quoted, urlEncoded, issued, "tool-secret-example", "directline-secret", "agent-secret", "header-secret", shortHeader, shortJson, shortUrl, mixedJsonPercent, operatorKey, mixedSurrogate })
             Assert.DoesNotContain(credential, persisted);
     }
 

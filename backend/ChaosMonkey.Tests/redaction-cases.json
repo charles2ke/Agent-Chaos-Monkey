@@ -86,6 +86,46 @@
       "input": "team%2baccess%2fkey!99",
       "secrets": ["team+access/key!99"],
       "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-\\u0065nterprise\\/key%2B%22quoted%22-suffix",
+      "secrets": ["enterprise/key+\"quoted\""],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-\\uD83D/value-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-\\uD83D/value-suffix"
+    },
+    {
+      "input": "prefix-\\uDD11/value-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-\\uDD11/value-suffix"
+    },
+    {
+      "input": "\\uZZZZ",
+      "secrets": ["🔑/value"],
+      "output": "\\uZZZZ"
+    },
+    {
+      "input": "operator\\u002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-%5CuD83D%5CuDD11%2Fva%6Cue-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "\\u00 6",
+      "secrets": ["\u0006"],
+      "output": "\\u00 6"
+    },
+    {
+      "input": "a\\fb\\nc\\rd\\te",
+      "secrets": ["a\fb\nc\rd\te"],
+      "output": "[REDACTED]"
     }
   ],
   "identifiers": [

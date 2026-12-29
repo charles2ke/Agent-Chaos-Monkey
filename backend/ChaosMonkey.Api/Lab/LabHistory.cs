@@ -63,6 +63,110 @@ public static class LabHistoryRedactor
     private static readonly Regex Email = new(@"[^\s@<>()\[\],;:""']{1,64}@[^\s@<>()\[\],;:""']{0,252}[\p{L}\p{N}]");
     private static readonly Regex LongNumber = new("[0-9](?:[ .-]?[0-9]){8,}");
 
+    private readonly record struct SourceByte(byte Value, int Start, int End, bool RawPlus);
+
+    private static (List<byte> Bytes, List<int> Starts, List<int> Ends) MixedCredentialBytes(string value, bool form)
+    {
+        var source = new List<SourceByte>();
+        for (var i = 0; i < value.Length;)
+        {
+            var start = i;
+            if (value[i] == '%' && i + 2 < value.Length &&
+                Uri.IsHexDigit(value[i + 1]) && Uri.IsHexDigit(value[i + 2]))
+            {
+                source.Add(new SourceByte(
+                    (byte)(Uri.FromHex(value[i + 1]) * 16 + Uri.FromHex(value[i + 2])), start, i + 3, false));
+                i += 3;
+            }
+            else
+            {
+                var charCount = char.IsHighSurrogate(value[i]) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) ? 2 : 1;
+                var chars = value.Substring(i, charCount);
+                i += charCount;
+                foreach (var item in Encoding.UTF8.GetBytes(chars))
+                    source.Add(new SourceByte(item, start, i, charCount == 1 && chars == "+"));
+            }
+        }
+
+        var bytes = new List<byte>();
+        var starts = new List<int>();
+        var ends = new List<int>();
+        static void Emit(List<byte> bytes, List<int> starts, List<int> ends,
+            byte value, int start, int end)
+        {
+            bytes.Add(value); starts.Add(start); ends.Add(end);
+        }
+        int? HexUnit(int at)
+        {
+            if (at + 4 > source.Count) return null;
+            var digits = new char[4];
+            for (var i = 0; i < 4; i++)
+            {
+                var item = source[at + i];
+                if (item.Value > 127) return null;
+                digits[i] = (char)item.Value;
+            }
+            if (!digits.All(Uri.IsHexDigit)) return null;
+            return Convert.ToInt32(new string(digits), 16);
+        }
+        static byte[] Utf32AsTextEncoder(int codePoint)
+        {
+            if (codePoint is >= 0xd800 and <= 0xdfff)
+                return Encoding.UTF8.GetBytes("\uFFFD");
+            return Encoding.UTF8.GetBytes(char.ConvertFromUtf32(codePoint));
+        }
+
+        for (var i = 0; i < source.Count;)
+        {
+            var first = source[i];
+            var second = i + 1 < source.Count ? source[i + 1] : (SourceByte?)null;
+            if (first.Value == '\\' && second?.Value == 'u')
+            {
+                var high = HexUnit(i + 2);
+                if (high is not null)
+                {
+                    var point = high.Value;
+                    var count = 6;
+                    var last = source[i + 5];
+                    if (point is >= 0xd800 and <= 0xdbff &&
+                        i + 6 < source.Count && source[i + 6].Value == '\\' &&
+                        i + 7 < source.Count && source[i + 7].Value == 'u')
+                    {
+                        var low = HexUnit(i + 8);
+                        if (low is >= 0xdc00 and <= 0xdfff)
+                        {
+                            point = 0x10000 + ((point - 0xd800) << 10) + low.Value - 0xdc00;
+                            count = 12;
+                            last = source[i + 11];
+                        }
+                    }
+                    foreach (var item in Utf32AsTextEncoder(point))
+                        Emit(bytes, starts, ends, item, first.Start, last.End);
+                    i += count;
+                    continue;
+                }
+            }
+            if (first.Value == '\\' && second is not null)
+            {
+                var escaped = (char)second.Value.Value switch
+                {
+                    '"' => (byte)34, '\\' => (byte)92, '/' => (byte)47, 'b' => (byte)8,
+                    'f' => (byte)12, 'n' => (byte)10, 'r' => (byte)13, 't' => (byte)9,
+                    _ => (byte)0
+                };
+                if (escaped != 0)
+                {
+                    Emit(bytes, starts, ends, escaped, first.Start, second.Value.End);
+                    i += 2;
+                    continue;
+                }
+            }
+            Emit(bytes, starts, ends, form && first.RawPlus ? (byte)' ' : first.Value, first.Start, first.End);
+            i++;
+        }
+        return (bytes, starts, ends);
+    }
+
     private static string RedactConfigured(string value, params string[] secrets)
     {
         var marks = new int[value.Length + 1];
@@ -80,34 +184,7 @@ public static class LabHistoryRedactor
             var needle = Encoding.UTF8.GetBytes(secret);
             foreach (var form in new[] { false, true })
             {
-                var bytes = new List<byte>();
-                var starts = new List<int>();
-                var ends = new List<int>();
-                for (var i = 0; i < value.Length;)
-                {
-                    var start = i;
-                    if (value[i] == '%' && i + 2 < value.Length &&
-                        Uri.IsHexDigit(value[i + 1]) && Uri.IsHexDigit(value[i + 2]))
-                    {
-                        bytes.Add((byte)(Uri.FromHex(value[i + 1]) * 16 + Uri.FromHex(value[i + 2])));
-                        i += 3;
-                        starts.Add(start);
-                        ends.Add(i);
-                    }
-                    else
-                    {
-                        var charCount = char.IsHighSurrogate(value[i]) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) ? 2 : 1;
-                        var chars = value.Substring(i, charCount);
-                        i += charCount;
-                        var raw = form && chars == "+" ? " " : chars;
-                        foreach (var item in Encoding.UTF8.GetBytes(raw))
-                        {
-                            bytes.Add(item);
-                            starts.Add(start);
-                            ends.Add(i);
-                        }
-                    }
-                }
+                var (bytes, starts, ends) = MixedCredentialBytes(value, form);
                 for (var at = 0; at + needle.Length <= bytes.Count; at++)
                 {
                     var matched = true;

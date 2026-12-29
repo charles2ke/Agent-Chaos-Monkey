@@ -142,6 +142,33 @@ function matrixCellIdentity(run, definition) {
   return [connector, operation, fault.mode, fault.invocation, configured?.probe ?? null]
 }
 
+/** Reject incomplete or duplicated trial data rather than computing rates over a smaller sample. */
+export function validateTrialResults(definition, results) {
+  const expectedAssertions = definition.assertions.length ? definition.assertions : DEFAULT_ASSERTIONS
+  const expectedCells = definition.executionMode === 'matrix'
+    ? [
+        [definition.connector, definition.operation, null, null, null],
+        ...(definition.faults ?? []).map(fault => [
+          fault.connector || definition.connector, fault.operation || definition.operation,
+          fault.mode, fault.invocation, fault.probe ?? null,
+        ]),
+      ].map(identity => JSON.stringify(identity)).sort()
+    : undefined
+  for (const result of results) {
+    if (expectedCells) {
+      const actual = result.runs.map(run => JSON.stringify(matrixCellIdentity(run, definition))).sort()
+      if (JSON.stringify(actual) !== JSON.stringify(expectedCells)) throw new Error('Incomplete laboratory trial.')
+    } else if (result.runs.length !== 1) throw new Error('Incomplete laboratory trial.')
+    for (const run of result.runs) {
+      if (run.assertions.length !== expectedAssertions.length ||
+          expectedAssertions.some(expected => run.assertions.filter(actual =>
+            actual.id === expected.id && actual.severity === (expected.severity ?? 'critical')).length !== 1)) {
+        throw new Error('Incomplete laboratory trial.')
+      }
+    }
+  }
+}
+
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition, results) {
   const rows = new Map()
