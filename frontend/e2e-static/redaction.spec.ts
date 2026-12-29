@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
+import { goToTab } from '../e2e-support/nav'
 import { redact, safeDefinition, safeIdentifier } from '../src/lab'
 
 // LabHistoryTests.cs checks the same file against the API, so exported and stored records are redacted alike.
@@ -16,6 +17,24 @@ test('the browser redacts the shared cases exactly as the API does', () => {
 test('browser redaction replaces the longest secret first', () => {
   expect(redact('team-key-example and team-key-example-admin', ['team-key-example', 'team-key-example-admin']))
     .toBe('[REDACTED] and [REDACTED]')
+})
+
+test('agent keys stay redacted in browser storage after append and clearing', async ({ page }) => {
+  const first = 'keyalpha'
+  const appended = 'keyalphax'
+  await page.goto('./')
+  await goToTab(page, 'Laboratory')
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  const key = page.getByLabel('Agent API key (memory only)')
+  const scenario = page.getByRole('textbox', { name: 'Scenario', exact: true })
+  await key.fill(first)
+  await scenario.fill(`Use ${first} and ${appended}`)
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!).definition.scenario))
+    .toBe(`Use [REDACTED] and [REDACTED]x`)
+  await key.fill(appended)
+  await key.clear()
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!).definition.scenario))
+    .toBe('Use [REDACTED] and [REDACTED]')
 })
 
 test('browser redaction preserves valid internationalized endpoints and redacts path secrets', () => {

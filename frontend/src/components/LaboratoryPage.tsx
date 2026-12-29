@@ -42,6 +42,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   const [warning, setWarning] = useState(initial.warning)
   const [error, setError] = useState('')
   const [apiKey, setApiKey] = useState('')
+  const [usedAgentKeys, setUsedAgentKeys] = useState<string[]>([])
   const [backendSimulation, setBackendSimulation] = useState(false)
   const [result, setResult] = useState<LabResult | null>(null)
   const [resultExecutionSource, setResultExecutionSource] = useState<ExecutionSource | null>(null)
@@ -64,10 +65,13 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   const cancellation = useRef<AbortController | null>(null)
   const latestTeamKey = useRef('')
   const deletingTeamKey = useRef(false)
+  const latestAgentKey = useRef('')
+  const committedAgentKey = useRef('')
+  const deletingAgentKey = useRef(false)
   const teamKeyRevision = useRef(0)
   const runButton = useRef<HTMLButtonElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
-  const secrets = [apiKey, teamKey, ...usedTeamKeys]
+  const secrets = [apiKey, ...usedAgentKeys, teamKey, ...usedTeamKeys]
   const live = !staticDemo && definition.transport === 'gateway'
   const teamKeyMissing = readiness?.apiKeyRequired === true && access !== 'accepted'
   const showTeam = live && readiness?.sharedHistory === true
@@ -107,7 +111,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
   useEffect(() => {
     if (!storageEnabled) return
     try {
-      const secrets = [apiKey, teamKey, ...usedTeamKeys]
+      const secrets = [apiKey, ...usedAgentKeys, teamKey, ...usedTeamKeys]
       const safe = safeDefinition(validateDefinition(definition, 'server'), secrets)
       localStorage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, definition: safe,
         tests: safeTests(tests, secrets), history: history.map(h => ({ ...h, id: safeIdentifier(h.id, secrets), definition: safeDefinition(h.definition, secrets) })),
@@ -116,10 +120,34 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       if (caught instanceof DOMException) queueMicrotask(() => setWarning('Browser storage unavailable or quota exceeded. Your work remains in memory; export it now.'))
       // Incomplete edits are kept in memory until the definition is valid.
     }
-  }, [definition, tests, history, apiKey, teamKey, usedTeamKeys, storageEnabled, testStatuses])
+  }, [definition, tests, history, apiKey, usedAgentKeys, teamKey, usedTeamKeys, storageEnabled, testStatuses])
 
   function change<K extends keyof ExperimentDefinition>(key: K, value: ExperimentDefinition[K]) {
     setDefinition(current => ({ ...current, [key]: value }))
+  }
+  function rememberAgentKey(key: string) {
+    if (key) setUsedAgentKeys(current => current.includes(key) ? current : [...current, key])
+  }
+  function changeAgentKey(value: string) {
+    const previous = latestAgentKey.current
+    let prefix = 0
+    while (prefix < previous.length && prefix < value.length && previous[prefix] === value[prefix]) prefix++
+    let suffix = 0
+    while (suffix < previous.length - prefix && suffix < value.length - prefix &&
+      previous[previous.length - 1 - suffix] === value[value.length - 1 - suffix]) suffix++
+    const removed = previous.length - prefix - suffix
+    const inserted = value.length - prefix - suffix
+    if (removed > 0 && !deletingAgentKey.current) rememberAgentKey(previous)
+    if (removed === 0 && inserted > 0 && previous !== '' && previous === committedAgentKey.current)
+      rememberAgentKey(previous)
+    deletingAgentKey.current = removed > 0 && inserted === 0
+    latestAgentKey.current = value
+    setApiKey(value)
+  }
+  function commitAgentKey() {
+    committedAgentKey.current = latestAgentKey.current
+    deletingAgentKey.current = false
+    rememberAgentKey(committedAgentKey.current)
   }
   function changeTeamKey(value: string) {
     const normalized = value.trim()
@@ -377,7 +405,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
             <label>Agent endpoint<input type="url" list="lab-agent-profiles" value={definition.agentEndpoint ?? ''} placeholder="https://agent.example/run" maxLength={2048} onChange={e => change('agentEndpoint', e.target.value)} /></label>
             <AgentProfileOptions id="lab-agent-profiles" agents={agentProfiles} />
             <AgentProfileHint agents={agentProfiles} endpoint={definition.agentEndpoint} className="lab-hint" />
-            <label>Agent API key (memory only)<input type="password" autoComplete="off" value={apiKey} onChange={e => setApiKey(e.target.value)} /></label>
+            <label>Agent API key (memory only)<input type="password" autoComplete="off" value={apiKey} onChange={e => changeAgentKey(e.target.value)} onBlur={commitAgentKey} /></label>
             <p className="lab-hint">Credentials are never saved or exported. URL userinfo is rejected; query strings and fragments are removed from saved URLs. Use disposable test systems. Live auth recovery is an explicit harness signal, not an OAuth login.</p>
           </details>
         </div>
