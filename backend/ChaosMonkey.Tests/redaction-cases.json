@@ -76,6 +76,16 @@
       "input": "abcdefghijklmnopqrstuvwxyz0123 -abcdefghijklmnopqrstuvwxyz0123- éabcdefghijklmnopqrstuvwxyz0123",
       "secrets": [],
       "output": "[REDACTED] -[REDACTED]- é[REDACTED]"
+    },
+    {
+      "input": "team%2Baccess%2Fkey%21%39%39",
+      "secrets": ["team+access/key!99"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "team%2baccess%2fkey!99",
+      "secrets": ["team+access/key!99"],
+      "output": "[REDACTED]"
     }
   ],
   "identifiers": [

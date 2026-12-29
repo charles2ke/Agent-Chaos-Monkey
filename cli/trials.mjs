@@ -15,6 +15,11 @@ function definitionIdentity(definition) {
     : definition.evaluator === null
       ? null
       : [definition.evaluator.kind ?? 'evidence', definition.evaluator.version ?? 1]
+  const effectiveTargets = [...new Set([
+    `${definition.connector ?? ''}\u0000${definition.operation ?? ''}`,
+    ...(definition.faults ?? []).map(fault =>
+      `${fault.connector ?? definition.connector ?? ''}\u0000${fault.operation ?? definition.operation ?? ''}`),
+  ])].sort()
   const identity = [
     mode,
     definition.schemaVersion ?? null,
@@ -30,6 +35,7 @@ function definitionIdentity(definition) {
     definition.agentEndpoint || null,
     definition.agentVersion ?? null,
     evaluator,
+    effectiveTargets,
     mode === 'single' ? (definition.faults ?? []).slice(0, 1).map(fault => [
       fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
     ]) : mode === 'sequence' ? (definition.faults ?? []).map(fault => [

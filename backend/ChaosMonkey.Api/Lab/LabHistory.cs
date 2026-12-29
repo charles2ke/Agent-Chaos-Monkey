@@ -63,12 +63,87 @@ public static class LabHistoryRedactor
     private static readonly Regex Email = new(@"[^\s@<>()\[\],;:""']{1,64}@[^\s@<>()\[\],;:""']{0,252}[\p{L}\p{N}]");
     private static readonly Regex LongNumber = new("[0-9](?:[ .-]?[0-9]){8,}");
 
+    private static string RedactConfigured(string value, params string[] secrets)
+    {
+        var marks = new int[value.Length + 1];
+        foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s)))
+        {
+            foreach (var spelling in new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct())
+            {
+                for (var at = value.IndexOf(spelling, StringComparison.Ordinal); at >= 0;
+                     at = value.IndexOf(spelling, at + 1, StringComparison.Ordinal))
+                {
+                    marks[at]++;
+                    marks[at + spelling.Length]--;
+                }
+            }
+            var needle = Encoding.UTF8.GetBytes(secret);
+            foreach (var form in new[] { false, true })
+            {
+                var bytes = new List<byte>();
+                var starts = new List<int>();
+                var ends = new List<int>();
+                for (var i = 0; i < value.Length;)
+                {
+                    var start = i;
+                    if (value[i] == '%' && i + 2 < value.Length &&
+                        Uri.IsHexDigit(value[i + 1]) && Uri.IsHexDigit(value[i + 2]))
+                    {
+                        bytes.Add((byte)(Uri.FromHex(value[i + 1]) * 16 + Uri.FromHex(value[i + 2])));
+                        i += 3;
+                        starts.Add(start);
+                        ends.Add(i);
+                    }
+                    else
+                    {
+                        var charCount = char.IsHighSurrogate(value[i]) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) ? 2 : 1;
+                        var chars = value.Substring(i, charCount);
+                        i += charCount;
+                        var raw = form && chars == "+" ? " " : chars;
+                        foreach (var item in Encoding.UTF8.GetBytes(raw))
+                        {
+                            bytes.Add(item);
+                            starts.Add(start);
+                            ends.Add(i);
+                        }
+                    }
+                }
+                for (var at = 0; at + needle.Length <= bytes.Count; at++)
+                {
+                    var matched = true;
+                    for (var j = 0; j < needle.Length; j++)
+                        if (bytes[at + j] != needle[j]) { matched = false; break; }
+                    if (matched)
+                    {
+                        marks[starts[at]]++;
+                        marks[ends[at + needle.Length - 1]]--;
+                    }
+                }
+            }
+        }
+        var depth = 0;
+        var startIndex = 0;
+        var output = new StringBuilder();
+        var copied = 0;
+        for (var i = 0; i <= value.Length; i++)
+        {
+            var previous = depth;
+            depth += marks[i];
+            if (previous == 0 && depth > 0) startIndex = i;
+            if (previous > 0 && depth == 0)
+            {
+                if (startIndex > copied) output.Append(value[copied..startIndex]);
+                output.Append(Mask);
+                copied = i;
+            }
+        }
+        if (copied < value.Length) output.Append(value[copied..]);
+        return output.ToString();
+    }
+
     public static string Redact(string value, params string[] secrets)
     {
-        var spellings = secrets.Where(s => !string.IsNullOrEmpty(s))
-            .SelectMany(s => new[] { s, JsonSerializer.Serialize(s, SecretJson)[1..^1] })
-            .Distinct(StringComparer.Ordinal).OrderByDescending(s => s.Length);
-        foreach (var spelling in spellings) value = value.Replace(spelling, Mask, StringComparison.Ordinal);
+        value = RedactConfigured(value, secrets);
         value = Url.Replace(value, match =>
         {
             if (UrlParts.Match(match.Value) is not { Success: true, Groups: var parts }) return "[REDACTED URL]";

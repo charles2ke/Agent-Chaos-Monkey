@@ -250,11 +250,65 @@ export function parseImport(raw: string): unknown {
 // The API cleans shared history with the same rules (LabHistoryRedactor), and redaction-cases.json is tested against
 // both, so a URL is taken apart by a pattern instead of a platform parser.
 const urlParts = /^(https?):\/\/(?:[^/?#\\]*@)?((?:[^/?#@\\:[\]]+|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#]*)?(?:[?#].*)?$/i
+function secretRanges(value: string, secrets: string[]): [number, number][] {
+  const marks = new Int32Array(value.length + 1)
+  const mark = (start: number, end: number) => { marks[start]++; marks[end]-- }
+  const encoder = new TextEncoder()
+  for (const secret of secrets.filter(Boolean)) {
+    for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+      for (let at = value.indexOf(spelling); at >= 0; at = value.indexOf(spelling, at + 1))
+        mark(at, at + spelling.length)
+    }
+    const needle = encoder.encode(secret)
+    for (const form of [false, true]) {
+      const bytes: number[] = []
+      const starts: number[] = []
+      const ends: number[] = []
+      for (let i = 0; i < value.length;) {
+        const start = i
+        if (value[i] === '%' && /^[0-9a-f]{2}$/i.test(value.slice(i + 1, i + 3))) {
+          i += 3
+          bytes.push(parseInt(value.slice(start + 1, i), 16))
+          starts.push(start)
+          ends.push(i)
+        } else {
+          const char = String.fromCodePoint(value.codePointAt(i)!)
+          i += char.length
+          const encoded = encoder.encode(form && char === '+' ? ' ' : char)
+          for (const byte of encoded) {
+            bytes.push(byte)
+            starts.push(start)
+            ends.push(i)
+          }
+        }
+      }
+      for (let at = 0; at + needle.length <= bytes.length; at++) {
+        let matched = true
+        for (let j = 0; j < needle.length; j++) if (bytes[at + j] !== needle[j]) { matched = false; break }
+        if (matched) mark(starts[at], ends[at + needle.length - 1])
+      }
+    }
+  }
+  const ranges: [number, number][] = []
+  let depth = 0, start = 0
+  for (let i = 0; i <= value.length; i++) {
+    const previous = depth
+    depth += marks[i]
+    if (previous === 0 && depth > 0) start = i
+    if (previous > 0 && depth === 0) ranges.push([start, i])
+  }
+  return ranges
+}
+function scrubSecretSpellings(value: string, secrets: string[]): string {
+  let end = 0, result = ''
+  for (const [start, stop] of secretRanges(value, secrets)) {
+    if (start >= end) result += value.slice(end, start) + '[REDACTED]'
+    end = Math.max(end, stop)
+  }
+  return result + value.slice(end)
+}
 export function redact(value: string, secrets: string[] = []): string {
-  let result = value
-  const spellings = secrets.filter(Boolean).flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)])
-  for (const spelling of [...new Set(spellings)].sort((a, b) => b.length - a.length))
-    result = result.split(spelling).join('[REDACTED]')
+  let result = scrubSecretSpellings(value, secrets)
   return result
     .replace(/https?:\/\/[^\s"'<>]+/gi, raw => {
       const [, scheme, host, path = '/'] = urlParts.exec(raw) ?? []

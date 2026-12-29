@@ -527,6 +527,32 @@ test('all execution modes identify workload timing and retry defaults', () => {
   }
 })
 
+test('matrix baseline identity includes effective fault targets', () => {
+  const matrix = {
+    ...definition,
+    executionMode: 'matrix',
+    connector: 'ServiceNow',
+    operation: 'CreateIncident',
+    faults: [],
+  }
+  const base = summarizeTrials(matrix, [report('pass')])[0]
+  const extraTarget = summarizeTrials({
+    ...matrix,
+    faults: [...matrix.faults, { invocation: 2, mode: 'Latency', connector: 'Billing', operation: 'Charge' }],
+  }, [report('pass')])[0]
+  assert.notEqual(extraTarget.definitionKey, base.definitionKey)
+
+  const fallbackTarget = summarizeTrials({
+    ...matrix,
+    faults: [...matrix.faults, { invocation: 2, mode: 'Latency', connector: 'Billing' }],
+  }, [report('pass')])[0]
+  const explicitFallback = summarizeTrials({
+    ...matrix,
+    faults: [...matrix.faults, { invocation: 2, mode: 'Latency', connector: 'Billing', operation: 'CreateIncident' }],
+  }, [report('pass')])[0]
+  assert.equal(explicitFallback.definitionKey, fallbackTarget.definitionKey)
+})
+
 test('legacy baseline semantics are recovered but lack a single-mode definition identity', () => {
   const legacy = {
     results: [{
