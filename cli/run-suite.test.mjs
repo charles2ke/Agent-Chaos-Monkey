@@ -155,6 +155,68 @@ test('reports redact escaped credentials in property names', async () => {
   assert.ok(!(JSON.stringify(result.report) + result.xml + result.output).includes(JSON.stringify(secret).slice(1, -1)))
 })
 
+test('JSON and JUnit reports redact percent-encoded credentials in values and property names', async () => {
+  const secret = 'café+/key'
+  const encoded = encodeURIComponent(secret)
+  const mixedEncoded = encoded
+    .replaceAll('%C3', '%c3')
+    .replaceAll('%BC', '%bC')
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = `Seen ${encoded} and ${mixedEncoded}.`
+  echoed.runs[0].extra = { [mixedEncoded]: 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail,
+    'Seen [REDACTED] and [REDACTED].')
+  assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output, /%[Cc][0-9Aa-fF][0-9Aa-fF]%[BbCc][0-9Aa-fF]/)
+})
+
+test('JSON and JUnit reports redact strict RFC3986 spellings', async () => {
+  const secret = "a!'()*b"
+  const encoded = encodeURIComponent(secret).replace(/[!'()*]/g, char =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase()}`)
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = `Seen ${encoded}.`
+  echoed.runs[0].extra = { [encoded]: 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED].')
+})
+
+test('JSON and JUnit reports redact form-encoded credentials', async () => {
+  const secret = 'a b~c'
+  const encoded = new URLSearchParams([['', secret]]).toString().slice(1)
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = `Seen ${encoded}.`
+  echoed.runs[0].extra = { [encoded]: 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED].')
+})
+
+test('JSON and JUnit reports redact encoded unreserved characters', async () => {
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = 'Seen %61b%63.'
+  echoed.runs[0].extra = { '%61%62%63': 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'abc' } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED].')
+})
+
+test('JSON and JUnit reports redact partially encoded reserved characters', async () => {
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail = 'Seen team%20access/value.'
+  echoed.runs[0].extra = { 'team%20access/value': 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'team access/value' } })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED].')
+})
+
 test('reports do not create collision suffixes containing short credentials', async () => {
   const echoed = report('fail')
   echoed.runs[0].extra = { 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }

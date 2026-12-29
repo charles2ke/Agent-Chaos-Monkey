@@ -60,6 +60,28 @@ test('redact drops escaped secrets and URL credentials in property names', () =>
   assert.deepEqual(output, { safe: 'retained' })
 })
 
+test('redact removes URL-encoded credentials from values and property names', () => {
+  const secret = 'team+access/é!'
+  const encoded = encodeURIComponent(secret)
+  const lower = encoded.replace(/%[0-9A-F]{2}/g, (part) => part.toLowerCase())
+  const strict = encoded.replaceAll('!', '%21')
+  const mixed = encoded.replaceAll('%2B', '%2b')
+  const output = redact({
+    note: [encoded, lower, strict, mixed],
+    [`prefix-${encoded}`]: 'unsafe',
+    [`prefix-${lower}`]: 'unsafe',
+    safe: 'retained',
+  }, secret)
+  assert.deepEqual(output, { note: ['[REDACTED]', '[REDACTED]', '[REDACTED]', '[REDACTED]'], safe: 'retained' })
+  assert.deepEqual(redact({ 'a+b%7Ec': 'unsafe', note: 'a+b%7Ec' }, 'a b~c'), { note: '[REDACTED]' })
+  assert.deepEqual(redact({ '%61%62%63': 'unsafe', note: '%61b%63' }, 'abc'), { note: '[REDACTED]' })
+  assert.deepEqual(redact({ 'team%20access/value': 'unsafe', note: 'team%20access/value' }, 'team access/value'), { note: '[REDACTED]' })
+  assert.equal(redact('%25%32%35%2Fvalue', '%25/value'), '[REDACTED]')
+  assert.equal(redact('%61ba%62a', 'aba'), '[REDACTED]')
+  assert.equal(redact('%F0%9F%94%91%2fvalue', '🔑/value'), '[REDACTED]')
+  assert.equal(redact('prefix-%EF%BF%BD', '\ud800'), 'prefix-[REDACTED]')
+})
+
 test('redact never creates collision suffixes containing short secrets', () => {
   const output = redact({ 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }, '2')
   assert.deepEqual(output, { 'field-[REDACTED]': 'safe' })
@@ -213,6 +235,28 @@ test('MCP responses and API errors do not expose secrets in property names', asy
           assert.ok(!text.includes(key))
           assert.ok(!text.includes(JSON.stringify(key).slice(1, -1)))
         }
+      },
+      { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
+    )
+  }
+})
+
+test('MCP responses and errors scrub URL-encoded configured keys', async () => {
+  const serverKey = 'server+access/value'
+  const agentKey = 'agent+access/value'
+  const serverEncoded = encodeURIComponent(serverKey)
+  const agentEncoded = encodeURIComponent(agentKey)
+  for (const status of [200, 400]) {
+    await withServer(
+      () => ({ status, body: { errors: { [serverEncoded]: 1, [agentEncoded]: 2,
+        note: `Echo ${serverEncoded} and ${agentEncoded}` } } }),
+      async (client) => {
+        const output = await client.callTool({ name: 'get_health', arguments: {} })
+        assert.equal(Boolean(output.isError), status === 400)
+        const text = output.content[0].text
+        assert.match(text, /\[REDACTED\]/)
+        assert.ok(!text.includes(serverEncoded))
+        assert.ok(!text.includes(agentEncoded))
       },
       { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
     )

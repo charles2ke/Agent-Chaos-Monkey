@@ -58,12 +58,76 @@ const token = process.env.CHAOS_AGENT_API_KEY
 // The Chaos API's own access key, needed when the server sets Enterprise:ApiKey.
 const serverKey = process.env.CHAOS_API_KEY
 const secrets = [token, serverKey].filter(Boolean)
-  .flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)])
-  .sort((a, b) => b.length - a.length)
+function secretRanges(text) {
+  const ranges = []
+  if (secrets.length === 0) return ranges
+  const marks = new Int32Array(text.length + 1)
+  const mark = (start, end) => { marks[start]++; marks[end]-- }
+  for (const secret of secrets) {
+    for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+      for (let at = text.indexOf(spelling); at !== -1; at = text.indexOf(spelling, at + 1)) {
+        mark(at, at + spelling.length)
+      }
+    }
+  }
+  // Match decoded UTF-8 bytes while retaining offsets in the original text.
+  for (const secret of secrets) {
+    const needle = Buffer.from(secret)
+    const prefix = new Uint32Array(needle.length)
+    for (let i = 1, j = 0; i < needle.length; i++) {
+      while (j && needle[i] !== needle[j]) j = prefix[j - 1]
+      if (needle[i] === needle[j]) j++
+      prefix[i] = j
+    }
+    for (const form of [false, true]) {
+      const starts = new Uint32Array(needle.length)
+      let position = 0, matched = 0
+      const feed = (byte, start, end) => {
+        starts[position % needle.length] = start
+        while (matched && byte !== needle[matched]) matched = prefix[matched - 1]
+        if (byte === needle[matched]) matched++
+        if (matched === needle.length) {
+          mark(starts[(position + 1 - needle.length) % needle.length], end)
+          matched = prefix[matched - 1]
+        }
+        position++
+      }
+      for (let i = 0; i < text.length;) {
+        const start = i
+        if (text[i] === '%' && /^[0-9a-f]{2}$/i.test(text.slice(i + 1, i + 3))) {
+          i += 3
+          feed(parseInt(text.slice(start + 1, i), 16), start, i)
+        } else {
+          const point = text.codePointAt(i)
+          const char = String.fromCodePoint(point)
+          i += char.length
+          if (point < 128) feed(form && point === 43 ? 32 : point, start, i)
+          else for (const byte of Buffer.from(char)) feed(byte, start, i)
+        }
+      }
+    }
+  }
+  let depth = 0, start = 0
+  for (let i = 0; i <= text.length; i++) {
+    const previous = depth
+    depth += marks[i]
+    if (previous === 0 && depth > 0) start = i
+    if (previous > 0 && depth === 0) ranges.push([start, i])
+  }
+  return ranges
+}
+function scrubSecrets(text) {
+  let end = 0, safe = ''
+  for (const [start, stop] of secretRanges(text)) {
+    if (start >= end) safe += text.slice(end, start) + '[REDACTED]'
+    end = Math.max(end, stop)
+  }
+  return safe + text.slice(end)
+}
 const sensitiveKey = /^(?:agentApiKey|api[-_]?key|authorization|password|secret|token|access[-_]?token|refresh[-_]?token|cookie|credential|gatewayToken)$/i
 function redact(value) {
   if (typeof value === 'string') {
-    let safe = secrets.reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
+    let safe = scrubSecrets(value)
     safe = safe.replace(/https?:\/\/[^\s"'<>]+/gi, (text) => {
       try {
         const url = new URL(text)
@@ -80,7 +144,7 @@ function redact(value) {
   if (Array.isArray(value)) return value.map(redact)
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value)
-      .filter(([key]) => !secrets.some(secret => key.includes(secret)) && redact(key) === key)
+      .filter(([key]) => secretRanges(key).length === 0 && redact(key) === key)
       .map(([key, item]) => [key, sensitiveKey.test(key) ? '[REDACTED]' : redact(item)]))
   }
   return value
