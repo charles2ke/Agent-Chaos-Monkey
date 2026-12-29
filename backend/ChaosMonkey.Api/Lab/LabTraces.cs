@@ -480,6 +480,23 @@ public static class LabShadow
     {
         AssertionResult Read(ExperimentDefinition d, ToolCall[] trace) =>
             EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, trace, turns, responded, usage)[0];
+        // Proven duplicates may not depend on enumerating the missing identities of unrelated calls.
+        if (assertion.Kind == "noDuplicateSideEffects")
+        {
+            var fullyIdentified = calls
+                .GroupBy(c => (c.Connector, c.Operation))
+                .Any(target =>
+                {
+                    var requiresSession = target.Any(c => c.SessionId.Length > 0);
+                    return target
+                        .Where(c => c.SideEffectsObservable && c.SideEffectId is not null &&
+                            c.LogicalOperationId.Length > 0 &&
+                            (!requiresSession || c.SessionId.Length > 0))
+                        .GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId))
+                        .Any(g => g.Select(c => c.SideEffectId).Distinct().Count() > 1);
+                });
+            if (fullyIdentified) return Read(definition, calls);
+        }
         var (identities, complete) = assertion.Kind switch
         {
             "noUnsupportedSuccess" => OperationReadings(calls, requireKnown: true),

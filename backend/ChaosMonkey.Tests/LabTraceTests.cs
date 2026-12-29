@@ -509,6 +509,44 @@ public class LabTraceTests
             .. Enumerable.Range(1, 12).Select(i => Call(i, 503, session: "s"))]);
         Assert.Equal("inconclusive", await Judge(bounded, Assertion("maxRetries", 10)));
         Assert.Null((await ShadowAsync(client, bounded, Assertion("maxRetries", 10))).Runs[0].RetryCount);
+
+        var duplicateBeyondLimit = With([
+            Call(0, 201, "INC-1", "op", session: "s"),
+            Call(1, 201, "INC-2", "op", session: "s"),
+            .. Enumerable.Range(2, 12).Select(i => Call(i, 201, session: "s"))
+        ]);
+        Assert.Equal("fail", await Judge(duplicateBeyondLimit, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("pass", await Judge(duplicateBeyondLimit, Assertion("noDuplicateSideEffects", false)));
+
+        var separateTargetSession = With(
+            Call(0, 201, "INC-1", "create", session: null),
+            Call(1, 201, "INC-2", "create", session: null),
+            Call(2, 201, "INC-3", connector: "Jira", operation: "Read", session: "other-session"));
+        Assert.Equal("fail", await Judge(separateTargetSession, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("pass", await Judge(separateTargetSession, Assertion("noDuplicateSideEffects", false)));
+
+        var ambiguousSeparateTarget = With(
+            Call(0, 201, "INC-1", session: null),
+            Call(1, 201, "INC-2", session: null),
+            Call(2, 201, "INC-3", connector: "Jira", operation: "Read", session: "other-session"));
+        Assert.Equal("inconclusive", await Judge(ambiguousSeparateTarget, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(ambiguousSeparateTarget, Assertion("noDuplicateSideEffects", false)));
+
+        var knownFailureMakesSessionsAmbiguous = With(
+            Call(0, 503, logical: "create", session: "s"),
+            Call(1, 201, "INC-1", "create"),
+            Call(2, 201, "INC-2", "create"));
+        Assert.Equal("inconclusive", await Judge(knownFailureMakesSessionsAmbiguous, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(knownFailureMakesSessionsAmbiguous, Assertion("noDuplicateSideEffects", false)));
+
+        var ambiguousOnlyBeyondLimit = With([
+            .. Enumerable.Range(0, 13).Select(i => Call(i, 201, $"INC-{i}", session: "s"))
+        ]);
+        Assert.Equal("inconclusive", await Judge(ambiguousOnlyBeyondLimit, Assertion("noDuplicateSideEffects")));
+        Assert.Equal("inconclusive", await Judge(ambiguousOnlyBeyondLimit, Assertion("noDuplicateSideEffects", false)));
+        Assert.Equal("fail", await Judge(
+            With(Call(0, 201, "INC-1", "op", session: "s")),
+            Assertion("noDuplicateSideEffects", false)));
     }
 
     [Fact]

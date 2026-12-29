@@ -616,6 +616,7 @@ test('team exports more than 100 loaded records as restorable chunks', async ({ 
   page.on('download', download => downloads.push(download))
   await team(page).getByRole('button', { name: 'Export loaded records (100 per file)' }).click()
   await expect.poll(() => downloads.length).toBe(2)
+  downloads.sort((a, b) => a.suggestedFilename().localeCompare(b.suggestedFilename()))
   expect(downloads.map(download => download.suggestedFilename())).toEqual([
     'chaos-team-history.part-001.v1.json',
     'chaos-team-history.part-002.v1.json',

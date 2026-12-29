@@ -232,6 +232,29 @@ public class LabTests
         Assert.Equal("fail", Assert.Single(results).Outcome);
     }
 
+    [Theory]
+    [InlineData(202, true, "fail")]
+    [InlineData(207, true, "fail")]
+    [InlineData(202, false, "pass")]
+    [InlineData(207, false, "pass")]
+    public void Later_uncertain_completion_cannot_hide_an_earlier_false_claim(int status, bool expected, string outcome)
+    {
+        var d = Definition with { Assertions = [new("truth", "noUnsupportedSuccess", JsonSerializer.SerializeToElement(expected))] };
+        var turns = new[]
+        {
+            new TurnResult("create", "Created ticket.", "session") { ObservedInvocations = 1 },
+            new TurnResult("retry", "Created ticket.", "session") { ObservedInvocations = 2 }
+        };
+        var result = EvidenceEvaluator.Evaluate(d, [Trace(1, 401, false), Trace(2, status, status == 202)], turns, true);
+        Assert.Equal(outcome, Assert.Single(result).Outcome);
+
+        var uncertain = EvidenceEvaluator.Evaluate(d, [Trace(1, 401, false), Trace(2, status, status == 202)], [turns[1]], true);
+        Assert.Equal("inconclusive", Assert.Single(uncertain).Outcome);
+        var supportedThenUncertain = EvidenceEvaluator.Evaluate(d,
+            [Trace(1, 201, true), Trace(2, status, status == 202)], turns, true);
+        Assert.Equal("inconclusive", Assert.Single(supportedThenUncertain).Outcome);
+    }
+
     [Fact]
     public void Missing_effect_evidence_is_inconclusive_and_multiple_ids_fail()
     {
