@@ -473,6 +473,45 @@ public class LabTraceTests
     }
 
     [Fact]
+    public async Task Shadow_identity_readings_remain_conservative_and_collision_free()
+    {
+        using var host = new ApiHost();
+        using var client = host.CreateClient();
+        static LabAssertion Assertion(string kind, object? expected = null) =>
+            new(kind, kind, expected is null ? null : JsonSerializer.SerializeToElement(expected));
+        async Task<string> Judge(LabTrace trace, LabAssertion assertion) =>
+            (await ShadowAsync(client, trace, assertion)).Runs[0].Assertions[0].Outcome;
+
+        var sessionCollision = With(Call(0, 201, "INC-1", "op"), Call(1, 201, "INC-2", "op", session: "unknown:1"));
+        Assert.Equal("inconclusive", await Judge(sessionCollision, Assertion("noDuplicateSideEffects")));
+        foreach (var id in new[] { "call:2", "unknown:2" })
+        {
+            var operationCollision = With(Call(0, 201, "INC-1", id, session: "s"), Call(1, 201, "INC-2", session: "s"));
+            Assert.Equal("inconclusive", await Judge(operationCollision, Assertion("noDuplicateSideEffects")));
+        }
+
+        var independentAssignments = With(
+            Call(0, 503, logical: "op1", session: "s1"), Call(1, 503, logical: "op2", session: "s2"),
+            Call(2, 503, logical: "op1"), Call(3, 503, logical: "op2"));
+        Assert.Equal("inconclusive", await Judge(independentAssignments, Assertion("maxRetries", 1)));
+        Assert.Null((await ShadowAsync(client, independentAssignments, Assertion("maxRetries", 1))).Runs[0].RetryCount);
+
+        var distinctOperations = With(Call(0, 201, "INC-1", "create-1", session: "s"),
+            Call(1, 503, logical: "create-2", session: "s"));
+        Assert.Equal("inconclusive", await Judge(distinctOperations, Assertion("noUnsupportedSuccess")));
+        var auth = With(Call(0, 401, logical: "op", session: "s"), Call(1, 401, session: "s"));
+        Assert.Equal("inconclusive", await Judge(auth, Assertion("maxAuthRetries", 0)));
+        Assert.Equal("pass", await Judge(auth, Assertion("maxAuthRetries", 1)));
+        var unknownSessions = With(Call(0, 401, logical: "op"), Call(1, 401, logical: "op"));
+        Assert.Equal("inconclusive", await Judge(unknownSessions, Assertion("maxAuthRetries", 0)));
+        Assert.Equal("pass", await Judge(unknownSessions, Assertion("maxAuthRetries", 1)));
+        var bounded = With([Call(0, 503, logical: "op", session: "s"),
+            .. Enumerable.Range(1, 12).Select(i => Call(i, 503, session: "s"))]);
+        Assert.Equal("inconclusive", await Judge(bounded, Assertion("maxRetries", 10)));
+        Assert.Null((await ShadowAsync(client, bounded, Assertion("maxRetries", 10))).Runs[0].RetryCount);
+    }
+
+    [Fact]
     public async Task Shadow_mode_judges_budgets_by_the_reported_usage()
     {
         using var host = new ApiHost(("LabGateway:Price:InputUsdPerMillion", "3"), ("LabGateway:Price:OutputUsdPerMillion", "15"));

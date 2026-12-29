@@ -262,7 +262,7 @@ public sealed class LabHistoryTests : IDisposable
         {
             Operations = [new() { BearerToken = "tool-secret-example", OAuth = oauth }],
             DirectLine = new() { Secret = "directline-secret" },
-            Agents = [new AgentProfile { ApiKey = "agent-secret", Headers = new() { ["x-custom"] = "header-secret", ["x-short"] = shortHeader } }]
+            Agents = [new AgentProfile { ApiKey = "agent-secret", Headers = new() { ["x-custom"] = "header-secret", ["x-api-key"] = shortHeader } }]
         };
         var history = new LabHistory(Options.Create(new LabHistoryOptions { Path = _folder }),
             Options.Create(new EnterpriseOptions { ApiKey = Admin }), NullLogger<LabHistory>.Instance, Options.Create(gateway));

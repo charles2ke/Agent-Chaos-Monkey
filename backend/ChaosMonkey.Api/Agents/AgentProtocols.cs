@@ -104,9 +104,10 @@ public static class AgentProtocols
         return errors.ToArray();
     }
 
-    /// <summary>Host-held values that must never appear in evidence. Header values shorter than 8 characters are not masked.</summary>
+    /// <summary>Host-held values that must never appear in evidence. Short values are included for credential headers.</summary>
     public static IEnumerable<string?> Secrets(LabGatewayOptions options) =>
-        options.Agents.SelectMany(a => a.Headers.Values.Where(v => v?.Length >= 8).Append(a.ApiKey)).Concat(LabConnectors.Secrets(options));
+        options.Agents.SelectMany(a => a.Headers.Where(h => h.Value?.Length >= 8 || IsCredentialHeader(h.Key))
+            .Select(h => h.Value).Append(a.ApiKey)).Concat(LabConnectors.Secrets(options));
 
     public static bool ValidSchema(string? schema)
     {
@@ -140,6 +141,23 @@ public static class AgentProtocols
         value.All(c => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c));
     private static bool HeaderName(string name) => Token(name) && !ReservedHeaders.Contains(name.ToLowerInvariant()) &&
         !name.StartsWith("content-", StringComparison.OrdinalIgnoreCase);
+    private static bool IsCredentialHeader(string name)
+    {
+        var compact = new string(name.Where(char.IsAsciiLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        return compact.Contains("authorization", StringComparison.Ordinal) ||
+            compact.Contains("apikey", StringComparison.Ordinal) ||
+            compact.Contains("accesskey", StringComparison.Ordinal) ||
+            compact.Contains("authkey", StringComparison.Ordinal) ||
+            compact.Contains("agentkey", StringComparison.Ordinal) ||
+            compact.Contains("clientkey", StringComparison.Ordinal) ||
+            compact.Contains("subscriptionkey", StringComparison.Ordinal) ||
+            compact.Contains("token", StringComparison.Ordinal) ||
+            compact.Contains("bearer", StringComparison.Ordinal) ||
+            compact.Contains("secret", StringComparison.Ordinal) ||
+            compact.Contains("password", StringComparison.Ordinal) ||
+            compact.Contains("credential", StringComparison.Ordinal) ||
+            compact is "auth" or "xauth";
+    }
 
     private static bool ValidTemplate(string template)
     {

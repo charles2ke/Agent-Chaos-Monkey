@@ -440,7 +440,8 @@ public sealed class BoundarySession
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if ((int)response.StatusCode == 401) upstream.OAuth?.Forget(request.Headers.Authorization?.Parameter);
         var body = await ReadBoundedAsync(response.Content, token);
-        var success = response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Accepted && ValidJson(body);
+        var success = response.IsSuccessStatusCode &&
+            response.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.MultiStatus) && ValidJson(body);
         return new((int)response.StatusCode, body, success);
     }
 

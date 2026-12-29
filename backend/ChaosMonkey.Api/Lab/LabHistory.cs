@@ -152,7 +152,6 @@ public sealed class LabHistory
         .Concat(_gateway.Operations.Select(o => o.BearerToken))
         .Append(_gateway.DirectLine.Secret)
         .Concat(AgentProtocols.Secrets(_gateway))
-        .Concat(_gateway.Agents.SelectMany(a => a.Headers.Values))
         .Where(s => !string.IsNullOrEmpty(s))
         .SelectMany(s => new[] { s!, JsonEncodedText.Encode(s!).ToString(),
             JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(), Uri.EscapeDataString(s!) })

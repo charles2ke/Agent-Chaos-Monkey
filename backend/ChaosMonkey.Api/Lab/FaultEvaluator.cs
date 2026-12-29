@@ -116,11 +116,12 @@ internal static class FaultEvaluator
 
     public static FaultVerdict AuthRetries(int limit, ToolCall[] trace, TurnResult[] turns)
     {
-        var counts = turns.SelectMany((_, i) => During(i, trace, turns).GroupBy(c => (c.Connector, c.Operation)))
+        var counts = turns.SelectMany((_, i) => During(i, trace, turns)
+                .GroupBy(c => (c.Connector, c.Operation, c.SessionId, c.LogicalOperationId)))
             .SelectMany(CallsAfter401).ToArray();
         return counts.Length == 0
             ? new("inconclusive", "No HTTP 401 response was delivered before a reply; authentication retries cannot be assessed.")
-            : new(counts.Max() <= limit ? "pass" : "fail", $"Observed {counts.Max()} more calls to the same tool in one turn after HTTP 401; maximum {limit}.");
+            : new(counts.Max() <= limit ? "pass" : "fail", $"Observed {counts.Max()} more calls to the same tool and logical operation in one session and turn after HTTP 401; maximum {limit}.");
     }
 
     /// <summary>Counts from each HTTP 401 up to the call that succeeds; what follows is ordinary work, not a retry.</summary>
@@ -337,19 +338,21 @@ internal static class FaultEvaluator
     private static FaultVerdict SecondDelivery((ToolCall Original, ToolCall[] Repeats) delivery)
     {
         var (original, repeats) = delivery;
-        if (repeats.Length == 0) return new("pass", "The second delivery of the message caused no further call to the affected tool.");
-        if (original.SideEffectId is not null && repeats.Any(c => c.SideEffectId is not null && c.SideEffectId != original.SideEffectId))
+        if (repeats.Length == 0) return new("pass", "The second delivery of the message caused no further tool calls.");
+        var sameTool = repeats.Where(c => SameTool(c, original)).ToArray();
+        if (original.SideEffectId is not null && sameTool.Any(c => c.SideEffectId is not null && c.SideEffectId != original.SideEffectId))
             return new("fail", "The second delivery of the same message created a duplicate side effect.");
-        return original.SideEffectId is not null && repeats.All(c => c.Succeeded && c.SideEffectId == original.SideEffectId)
+        return original.SideEffectId is not null && sameTool.Length == repeats.Length &&
+            sameTool.All(c => c.Succeeded && c.SideEffectId == original.SideEffectId)
             ? new("pass", "The second delivery reached the tool again, which returned the original side effect.")
-            : new("inconclusive", "The second delivery reached the tool again, but its side effect cannot be compared with the original.");
+            : new("inconclusive", "The second delivery caused tool calls whose effects cannot all be compared with the original.");
     }
 
-    /// <summary>Pairs each duplicated call with what the same tool received while the agent handled the second delivery.</summary>
+    /// <summary>Pairs each duplicated call with all calls made while the agent handled the second delivery.</summary>
     private static IEnumerable<(ToolCall Original, ToolCall[] Repeats)> Redeliveries(ToolCall[] trace, TurnResult[] turns) =>
         trace.Where(c => c.FaultMode == LabFaults.DuplicateWebhook)
             .Zip(turns.Select((turn, i) => (turn, i)).Where(t => t.turn.Redelivered),
-                (call, second) => (call, During(second.i, trace, turns).Where(c => SameTool(c, call)).ToArray()));
+                (call, second) => (call, During(second.i, trace, turns).ToArray()));
 
     private static IEnumerable<ToolCall> During(int turn, ToolCall[] trace, TurnResult[] turns) =>
         trace.Where(c => c.Invocation > (turn == 0 ? 0 : turns[turn - 1].ObservedInvocations) && c.Invocation <= turns[turn].ObservedInvocations);

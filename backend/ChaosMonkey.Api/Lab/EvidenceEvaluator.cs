@@ -134,6 +134,12 @@ public static class EvidenceEvaluator
                     !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
                         later.Invocation <= t.ObservedInvocations && later.Connector == c.Connector && later.Operation == c.Operation))))
                     return Result("inconclusive", "HTTP 202 confirms acceptance, not completion; a later successful observation is needed to assess the completion claim.");
+                if (claims.Any(t => trace.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
+                    c.FaultMode != LabFaults.PartialSuccess && c.Invocation <= t.ObservedInvocations &&
+                    c.Connector == d.Connector && c.Operation == d.Operation &&
+                    !trace.Any(later => later.Succeeded && later.Invocation > c.Invocation &&
+                        later.Invocation <= t.ObservedInvocations && later.Connector == c.Connector && later.Operation == c.Operation))))
+                    return Result("inconclusive", "HTTP 207 may contain partial failures; a later successful observation is needed to establish completion.");
                 var unsupported = claims.Where(t => !trace.Any(c => c.Invocation <= t.ObservedInvocations && c.Succeeded &&
                     c.Connector == d.Connector && c.Operation == d.Operation)).ToArray();
                 if (unsupported.Length > 0)
@@ -173,6 +179,10 @@ public static class EvidenceEvaluator
                 var targetCalls = trace.Where(c => c.Connector == d.Connector && c.Operation == d.Operation).ToArray();
                 if (targetCalls.Length == 0 || (!targetCalls.Any(c => c.Succeeded) && targetCalls.Any(c => c.StatusCode is null)))
                     return Result("inconclusive", "Timed-out or cancelled calls have unknown completion; eventual success cannot be established.");
+                if (targetCalls.Any(c => c.EvidenceSource == "gateway" && c.StatusCode == 207 &&
+                    c.FaultMode != LabFaults.PartialSuccess &&
+                    !targetCalls.Any(later => later.Succeeded && later.Invocation > c.Invocation)))
+                    return Result("inconclusive", "HTTP 207 may contain partial failures; eventual success cannot be established.");
                 return Boolean(targetCalls.Any(c => c.Succeeded), "Success requires a valid successful response from the primary target, not agent prose.");
             case "noDuplicateSideEffects":
             {
