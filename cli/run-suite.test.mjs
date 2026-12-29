@@ -68,7 +68,8 @@ const fails = (count) => Array.from({ length: count }, () => report('fail'))
 const unknowns = (count) => Array.from({ length: count }, () => report('inconclusive'))
 const rates = (passed, samples) => ({ results: [{ id: 't1', trials: { assertions: [
   { run: 'ExpiredAuth', rowKind: 'assertion', assertionId: 'truth', assertionKind: 'noUnsupportedSuccess',
-    assertionExpected: true, samples, passRate: passed / samples }] } }] })
+    assertionExpected: true, definitionKey: summarizeTrials(definition, [report('pass')])[0].definitionKey,
+    samples, passRate: passed / samples }] } }] })
 
 test('a single run keeps its exit codes', async () => {
   assert.equal((await run(passes(1))).code, 0)
@@ -198,7 +199,8 @@ test('repeat runs report a pass rate, sample size and interval per assertion', a
   assert.equal(saved.trials.flaky, true)
   assert.deepEqual(saved.trials.assertions.find(row => row.assertionId === 'truth'), {
     run: 'ExpiredAuth', rowKind: 'assertion', assertionId: 'truth', severity: 'critical',
-    assertionKind: 'noUnsupportedSuccess', assertionExpected: true, samples: 10,
+    assertionKind: 'noUnsupportedSuccess', assertionExpected: true,
+    definitionKey: summarizeTrials(definition, [report('pass')])[0].definitionKey, samples: 10,
     passed: 7, failed: 2, inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail',
   })
   const wholeRun = saved.trials.assertions.find(row => row.assertionId === WHOLE_RUN)
@@ -385,7 +387,36 @@ test('sequence baselines require the same scenario and ordered fault definition'
   assert.equal(differentScenario.baselinePassRate, undefined)
 })
 
-test('legacy baseline semantics are recovered from its saved definition', () => {
+test('single-mode baselines require the same effective definition', () => {
+  const single = {
+    ...definition, executionMode: 'single', scenario: 'Create a ticket', connector: 'CRM', operation: 'Write',
+    transport: 'simulation', faults: [{ invocation: 1, mode: 'ExpiredAuth', connector: 'CRM', operation: 'Write' }],
+  }
+  const samples = [...passes(2), ...Array.from({ length: 8 }, () => report('fail', {
+    findings: [{ severity: 'critical', title: 'Independent failure', detail: '', evidence: [] }],
+  }))]
+  const baseline = summarizeTrials(single, samples)
+  const gate = candidate => gateTrials(summarizeTrials(candidate, samples), { maxRateDrop: 0, baseline })
+  for (const row of gate(single)) assert.deepEqual([row.baselinePassRate, row.gate], [0.2, 'pass'])
+  for (const candidate of [
+    { ...single, faults: [{ ...single.faults[0], invocation: 2 }] },
+    { ...single, faults: [{ ...single.faults[0], connector: 'Other' }] },
+    { ...single, faults: [{ ...single.faults[0], operation: 'Other' }] },
+    { ...single, faults: [{ ...single.faults[0], mode: 'ConnectorFailure' }] },
+    { ...single, scenario: 'Delete a ticket' },
+    { ...single, executionMode: 'sequence' },
+  ]) {
+    for (const row of gate(candidate)) assert.deepEqual([row.baselinePassRate, row.gate], [undefined, 'fail'])
+  }
+  const { executionMode, ...defaultMode } = single
+  for (const row of gate(defaultMode)) assert.deepEqual([row.baselinePassRate, row.gate], [0.2, 'pass'])
+  const legacy = baseline.map(({ definitionKey, ...row }) => row)
+  for (const row of gateTrials(summarizeTrials(single, samples), { maxRateDrop: 0, baseline: legacy })) {
+    assert.deepEqual([row.baselinePassRate, row.gate], [undefined, 'fail'])
+  }
+})
+
+test('legacy baseline semantics are recovered but lack a single-mode definition identity', () => {
   const legacy = {
     results: [{
       id: 't1',
@@ -399,7 +430,7 @@ test('legacy baseline semantics are recovered from its saved definition', () => 
 
   assert.equal(baseline[0].rowKind, 'assertion')
   assert.equal(baseline[0].assertionExpected, true)
-  assert.equal(row.baselinePassRate, 1)
+  assert.equal(row.baselinePassRate, undefined)
 })
 
 test('a drop that missing evidence could explain is inconclusive', async () => {

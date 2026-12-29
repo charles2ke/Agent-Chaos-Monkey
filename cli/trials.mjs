@@ -7,18 +7,20 @@ const round = (value) => Math.round(value * 10_000) / 10_000
 // Absorbs binary rounding, such as 10 * 0.7 evaluating to slightly more than 7.
 const EPSILON = 1e-9
 
-function sequenceIdentity(definition) {
-  if (definition.executionMode !== 'sequence') return undefined
+function definitionIdentity(definition) {
+  const mode = definition.executionMode ?? 'single'
+  if (mode !== 'single' && mode !== 'sequence') return undefined
   const identity = [
     definition.scenario ?? null,
     definition.connector ?? null,
     definition.operation ?? null,
     definition.transport ?? null,
     definition.turns ?? [],
-    (definition.faults ?? []).map(fault => [
+    (mode === 'single' ? (definition.faults ?? []).slice(0, 1) : (definition.faults ?? [])).map(fault => [
       fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
     ]),
   ]
+  if (mode === 'single') identity.unshift(mode)
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
 
@@ -122,7 +124,7 @@ function matrixCellIdentity(run, definition) {
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition, results) {
   const rows = new Map()
-  const definitionKey = sequenceIdentity(definition)
+  const definitionKey = definitionIdentity(definition)
   const add = (run, assertionId, severity, outcome, cellKey, rowKind, semantics) => {
     const key = JSON.stringify([cellKey ?? run, rowKind, assertionId])
     const row = rows.get(key) ?? { run, ...(cellKey === undefined ? {} : { cellKey }),
