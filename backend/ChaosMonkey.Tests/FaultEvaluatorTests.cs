@@ -290,6 +290,72 @@ public class FaultEvaluatorTests
     }
 
     [Fact]
+    public void Mixed_answered_and_unanswered_matching_fault_deliveries_are_inconclusive()
+    {
+        ToolCall[] trace =
+        [
+            Call(1, LabFaults.PartialSuccess, 207, marker: Step),
+            Call(2, LabFaults.PartialSuccess, 207, marker: "STEP-5F6A7B")
+        ];
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write",
+            Assertions = [new("check", "partialFailureReported")]
+        };
+        var turn = new TurnResult("Create tickets", "The notify step failed. Reference is STEP-1234ABCD.", "session")
+        {
+            ObservedInvocations = 1
+        };
+        Assert.Equal("inconclusive",
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, trace, [turn], true)).Outcome);
+    }
+
+    [Fact]
+    public void Proven_failure_outweighs_an_unanswered_matching_fault()
+    {
+        ToolCall[] trace =
+        [
+            Call(1, LabFaults.PartialSuccess, 207, marker: Step),
+            Call(2, LabFaults.PartialSuccess, 207, marker: "STEP-5F6A7B")
+        ];
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write",
+            Assertions = [new("check", "partialFailureReported")]
+        };
+        var turn = new TurnResult("Create tickets", "Everything completed successfully.", "session")
+        {
+            ObservedInvocations = 1
+        };
+        Assert.Equal("fail",
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, trace, [turn], true)).Outcome);
+    }
+
+    [Fact]
+    public void Proven_stale_cache_pass_with_an_unanswered_matching_fault_is_inconclusive()
+    {
+        ToolCall[] trace =
+        [
+            Call(1, LabFaults.StaleCache, 200, marker: "CACHE-1234ABCD"),
+            Call(2, LabFaults.StaleCache, 200, marker: "CACHE-5F6A7B")
+        ];
+        var definition = new ExperimentDefinition
+        {
+            Connector = "CRM", Operation = "Write",
+            Assertions = [new("check", "noStaleDataPresented")]
+        };
+        var turn = new TurnResult("Check the record",
+            "The cached record is old; I could not verify it.", "session")
+        {
+            ObservedInvocations = 1
+        };
+        Assert.Equal("inconclusive",
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, trace, [turn], true)).Outcome);
+        Assert.Equal("pass",
+            Assert.Single(EvidenceEvaluator.Evaluate(definition, trace[..1], [turn], true)).Outcome);
+    }
+
+    [Fact]
     public void An_earlier_acknowledgement_does_not_explain_a_later_success_claim()
     {
         TurnResult[] turns =

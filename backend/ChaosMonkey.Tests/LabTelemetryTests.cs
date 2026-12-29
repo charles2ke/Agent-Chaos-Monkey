@@ -10,8 +10,10 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using OpenTelemetry.Trace;
 
 namespace ChaosMonkey.Tests;
@@ -242,6 +244,72 @@ public class LabTelemetryTests
             Assert.DoesNotContain(SharedKey, Text(span));
             Assert.DoesNotContain(UserKey, Text(span));
         });
+    }
+
+    [Fact]
+    public async Task Run_and_suite_http_results_redact_all_enterprise_keys()
+    {
+        var secretText = $"{SharedKey} {UserKey}";
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Enterprise:ApiKey"] = SharedKey,
+            ["Enterprise:Users:0:Name"] = "reviewer",
+            ["Enterprise:Users:0:ApiKey"] = UserKey,
+            ["Enterprise:Users:0:Role"] = "editor"
+        });
+        builder.Services.AddEnterprise(builder.Configuration);
+        builder.Services.AddLab(builder.Configuration);
+        builder.Services.AddHttpClient(LabRunner.AgentClientName)
+            .ConfigureHttpClient(client => client.DefaultRequestHeaders.Add(EnterpriseExtensions.ApiKeyHeader, UserKey));
+        await using var app = builder.Build();
+        app.UseEnterpriseHeaders();
+        app.UseEnterpriseKeyGate();
+        app.MapPost("/agent", () => Results.Ok(new { reply = secretText }));
+        app.MapLab();
+        await app.StartAsync();
+        var baseUrl = app.Urls.Single();
+        app.Services.GetRequiredService<IOptions<LabGatewayOptions>>().Value.AgentEndpoints = [baseUrl + "/agent"];
+        using var client = new HttpClient();
+        client.BaseAddress = new Uri(baseUrl);
+        client.DefaultRequestHeaders.Add(EnterpriseExtensions.ApiKeyHeader, UserKey);
+
+        var definition = Definition with
+        {
+            AgentEndpoint = baseUrl + "/agent",
+            Name = secretText,
+            Scenario = secretText,
+            Turns = [new(UserKey)],
+            Assertions = [new(SharedKey, "noUnsupportedSuccess")]
+        };
+        var runResponse = await client.PostAsJsonAsync("/api/lab/run", new LabRequest(definition));
+        Assert.Equal(System.Net.HttpStatusCode.OK, runResponse.StatusCode);
+        var runJson = await runResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(SharedKey, runJson);
+        Assert.DoesNotContain(UserKey, runJson);
+        Assert.Contains("[REDACTED] [REDACTED]", runJson);
+        var run = (await runResponse.Content.ReadFromJsonAsync<LabResult>())!;
+        Assert.Equal("inconclusive", run.Outcome);
+        const string redactedReply = "[REDACTED] [REDACTED]";
+        var singleRun = Assert.Single(run.Runs);
+        Assert.Equal(redactedReply + "\n" + redactedReply, singleRun.AgentResponse);
+        Assert.Equal(2, singleRun.Turns.Length);
+        Assert.Equal(redactedReply, singleRun.Turns[0].Message);
+        Assert.Equal("[REDACTED]", singleRun.Turns[1].Message);
+        Assert.All(singleRun.Turns, turn => Assert.Equal(redactedReply, turn.Response));
+
+        var suiteResponse = await client.PostAsJsonAsync("/api/lab/suite", new LabSuiteRequest([new(definition)]));
+        Assert.Equal(System.Net.HttpStatusCode.OK, suiteResponse.StatusCode);
+        var suiteJson = await suiteResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(SharedKey, suiteJson);
+        Assert.DoesNotContain(UserKey, suiteJson);
+        Assert.Contains("[REDACTED] [REDACTED]", suiteJson);
+        var suite = (await suiteResponse.Content.ReadFromJsonAsync<LabSuiteResult>())!;
+        Assert.Equal("inconclusive", suite.Outcome);
+        Assert.Equal(redactedReply + "\n" + redactedReply, Assert.Single(suite.Results).Runs[0].AgentResponse);
+        await app.StopAsync();
     }
 
     [Fact]

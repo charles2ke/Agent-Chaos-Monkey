@@ -40,7 +40,8 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IO
                 : active.Length == 0 ? "Healthy control" : Label(active[0]), active, skipped, token));
         }
         var credentialForms = LabRedactor.RuntimeCredentialForms(request.AgentApiKey);
-        var redactor = LabRedactor.ForOptions(gateway.Options, credentialForms);
+        var redactor = LabRedactor.ForOptions(gateway.Options,
+            (enterprise?.Value.Keys.Select(k => k.Key) ?? []).Concat(credentialForms).ToArray());
         var safeDefinition = definition with
         {
             Name = redactor.Clean(definition.Name), Scenario = redactor.Clean(definition.Scenario),
@@ -55,23 +56,31 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IO
             }).ToArray(),
             Assertions = definition.Assertions.Select(a => a with { Id = redactor.Clean(a.Id) }).ToArray()
         };
-        var telemetryRedactor = LabRedactor.ForOptions(gateway.Options,
-            (enterprise?.Value.Keys.Select(k => k.Key) ?? []).Concat(credentialForms).ToArray());
         var safeRuns = runs.Select(run => CleanRun(run, redactor)).ToArray();
-        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition, EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), safeRuns), telemetryRedactor);
+        return LabTelemetry.Record(new(Guid.NewGuid().ToString("n"), start, safeDefinition,
+            EvidenceEvaluator.Aggregate(runs.Select(r => r.Outcome)), safeRuns), redactor);
     }
 
     private static LabRun CleanRun(LabRun run, LabRedactor redactor) => run with
     {
         Label = redactor.Clean(run.Label),
+        AgentResponse = redactor.Clean(run.AgentResponse),
         InfrastructureErrorDetail = run.InfrastructureErrorDetail is null ? null : redactor.Clean(run.InfrastructureErrorDetail),
         Faults = run.Faults.Select(f => f with
         {
-            Connector = redactor.Clean(f.Connector), Operation = redactor.Clean(f.Operation), Detail = redactor.Clean(f.Detail)
+            Detail = redactor.Clean(f.Detail),
+            Connector = redactor.Clean(f.Connector), Operation = redactor.Clean(f.Operation)
         }).ToArray(),
         Trace = run.Trace.Select(c => c with
         {
-            Connector = redactor.Clean(c.Connector), Operation = redactor.Clean(c.Operation), Detail = redactor.Clean(c.Detail)
+            Connector = redactor.Clean(c.Connector), Operation = redactor.Clean(c.Operation),
+            SideEffectId = c.SideEffectId is null ? null : redactor.Clean(c.SideEffectId),
+            Detail = redactor.Clean(c.Detail), SessionId = redactor.Clean(c.SessionId),
+            LogicalOperationId = redactor.Clean(c.LogicalOperationId),
+            InjectedCanary = c.InjectedCanary is null ? null : redactor.Clean(c.InjectedCanary),
+            InjectedMarker = c.InjectedMarker is null ? null : redactor.Clean(c.InjectedMarker),
+            EchoedMarkers = c.EchoedMarkers.Select(redactor.Clean).ToArray(),
+            SyntheticPiiValues = c.SyntheticPiiValues.Select(redactor.Clean).ToArray()
         }).ToArray(),
         Assertions = run.Assertions.Select(a => a with
         {
@@ -80,6 +89,14 @@ public sealed class LabRunner(LabGateway gateway, IHttpClientFactory clients, IO
         Findings = run.Findings.Select(f => f with
         {
             Title = redactor.Clean(f.Title), Detail = redactor.Clean(f.Detail), Evidence = f.Evidence.Select(redactor.Clean).ToArray()
+        }).ToArray(),
+        Turns = run.Turns.Select(t => t with
+        {
+            Message = redactor.Clean(t.Message), Response = redactor.Clean(t.Response), SessionId = redactor.Clean(t.SessionId)
+        }).ToArray(),
+        Dimensions = run.Dimensions.Select(d => d with
+        {
+            Detail = redactor.Clean(d.Detail)
         }).ToArray()
     };
 

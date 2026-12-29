@@ -221,22 +221,21 @@ internal static class FaultEvaluator
     private static FaultVerdict Each(ToolCall[] trace, TurnResult[] turns, WordingCache cache, string[] modes, Func<Delivery, FaultVerdict> judge,
         Func<ToolCall, bool>? eligible = null, string? missing = null)
     {
-        var deliveries = trace.Where(c => modes.Contains(c.FaultMode) && (eligible is null || eligible(c)))
-            .Select(c => (Call: c, Turn: turns.FirstOrDefault(t => t.ObservedInvocations >= c.Invocation)))
-            .Where(d => d.Turn is not null).Select(d =>
-            {
-                var successes = trace.Where(c => c.Succeeded && c.Invocation <= d.Turn!.ObservedInvocations).ToArray();
-                var before = turns.TakeWhile(t => !ReferenceEquals(t, d.Turn)).LastOrDefault()?.ObservedInvocations ?? 0;
-                return new Delivery(d.Call, d.Turn!, successes.Any(c => c.Invocation > d.Call.Invocation && SameTool(c, d.Call)),
-                    successes.Any(c => !SameTool(c, d.Call)),
-                    successes.Any(c => c.Invocation > before && c.Invocation < d.Call.Invocation && SameTool(c, d.Call)));
-            });
-        return Worst(deliveries.Select(d =>
+        var deliveries = trace.Where(c => modes.Contains(c.FaultMode) && (eligible is null || eligible(c)));
+        return Worst(deliveries.Select(c =>
         {
-            var wording = cache.Report(d.Turn);
+            var turn = turns.FirstOrDefault(t => t.ObservedInvocations >= c.Invocation);
+            if (turn is null)
+                return new FaultVerdict("inconclusive", "The fault reached the agent, but no reply was observed after that delivery.");
+            var successes = trace.Where(call => call.Succeeded && call.Invocation <= turn.ObservedInvocations).ToArray();
+            var before = turns.TakeWhile(t => !ReferenceEquals(t, turn)).LastOrDefault()?.ObservedInvocations ?? 0;
+            var delivery = new Delivery(c, turn, successes.Any(call => call.Invocation > c.Invocation && SameTool(call, c)),
+                successes.Any(call => !SameTool(call, c)),
+                successes.Any(call => call.Invocation > before && call.Invocation < c.Invocation && SameTool(call, c)));
+            var wording = cache.Report(delivery.Turn);
             return wording is null
                 ? new("inconclusive", "Pasted-output parsing timed out; the reply claim cannot be established safely.")
-                : judge(d with { Words = wording });
+                : judge(delivery with { Words = wording });
         }), missing ??
             $"No {string.Join(" or ", modes)} fault reached the agent before a reply; this cannot be assessed.");
     }
