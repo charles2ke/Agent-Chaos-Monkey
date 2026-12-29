@@ -72,8 +72,9 @@ function secretRanges(text) {
     }
   }
   // Match decoded UTF-8 bytes while retaining offsets in the original text.
-  for (const secret of secrets) {
-    const needle = Buffer.from(secret)
+  // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
+  for (const spelling of new Set(secrets.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]))) {
+    const needle = Buffer.from(spelling)
     const prefix = new Uint32Array(needle.length)
     for (let i = 1, j = 0; i < needle.length; i++) {
       while (j && needle[i] !== needle[j]) j = prefix[j - 1]

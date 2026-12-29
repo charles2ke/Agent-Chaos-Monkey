@@ -256,11 +256,13 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
   const mark = (start: number, end: number) => { marks[start]++; marks[end]-- }
   const encoder = new TextEncoder()
   for (const secret of secrets.filter(Boolean)) {
-    for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+    const spellings = [...new Set([secret, JSON.stringify(secret).slice(1, -1)])]
+    for (const spelling of spellings) {
       for (let at = value.indexOf(spelling); at >= 0; at = value.indexOf(spelling, at + 1))
         mark(at, at + spelling.length)
     }
-    const needle = encoder.encode(secret)
+    // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
+    const needles = spellings.map(spelling => encoder.encode(spelling))
     for (const form of [false, true]) {
       const bytes: number[] = []
       const starts: number[] = []
@@ -330,10 +332,12 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
         const item = consume(1)[0]
         emit(form && item.rawPlus ? 32 : item.byte, item.start, item.end)
       }
-      for (let at = 0; at + needle.length <= bytes.length; at++) {
-        let matched = true
-        for (let j = 0; j < needle.length; j++) if (bytes[at + j] !== needle[j]) { matched = false; break }
-        if (matched) mark(starts[at], ends[at + needle.length - 1])
+      for (const needle of needles) {
+        for (let at = 0; at + needle.length <= bytes.length; at++) {
+          let matched = true
+          for (let j = 0; j < needle.length; j++) if (bytes[at + j] !== needle[j]) { matched = false; break }
+          if (matched) mark(starts[at], ends[at + needle.length - 1])
+        }
       }
     }
   }

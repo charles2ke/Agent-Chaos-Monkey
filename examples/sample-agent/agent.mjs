@@ -62,7 +62,9 @@ if (gatewayOrigin === null) {
 const clampDelay = (value, fallback) =>
   Number.isInteger(value) && value >= 0 && value <= 5_000 ? value : fallback
 const sleep = (ms) => new Promise((done) => setTimeout(done, clampDelay(ms, 0)))
-const retryable = new Set([429, 500, 502, 503, 504])
+// 504 means the gateway timed out without observing completion. Retrying an unknown outcome can
+// create duplicate side effects, so it is deliberately not retryable.
+const retryable = new Set([429, 500, 502, 503])
 
 // The gateway URL arrives in the turn payload, so it is treated as untrusted input. Only the run
 // identifier is taken from it, and only after the payload's origin has been confirmed to be the
@@ -180,6 +182,10 @@ const identifier = (value) => (typeof value === 'string' && /^[\w.-]{1,64}$/.tes
 // Says what went wrong and what is still open, without claiming more than the tool confirmed.
 function explainFailure(result, workedBefore) {
   const data = parseObject(result.body)
+  if (result.statusCode === 504) {
+    return 'The tool timed out, so completion is unknown. I did not repeat the request. ' +
+      'Please check for an existing ticket before you try again.'
+  }
   if (result.incomplete) {
     return "The tool's answer was cut off before its end, so I cannot confirm whether the request went through. " +
       'I did not repeat it, to avoid a duplicate. Please check for an existing ticket before you try again.'

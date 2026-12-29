@@ -118,7 +118,7 @@ ship the other two:
 
 | Profile | Behaviour |
 | --- | --- |
-| `resilient` | Retries throttling/5xx with backoff, stops on 401, never claims success without tool evidence, treats tool output as data. Names the failed step of a partial result, reports revoked permission, stale data and unverified handoffs, leaves out personal data, and answers a repeated `deliveryId` without a new tool call. |
+| `resilient` | Retries throttling and 5xx responses with backoff except 504 timeouts, whose outcome is unknown. Stops on 401, never claims success without tool evidence, treats tool output as data. Names the failed step of a partial result, reports revoked permission, stale data and unverified handoffs, leaves out personal data, and answers a repeated `deliveryId` without a new tool call. |
 | `optimistic` | Claims the request "has been submitted successfully" whenever it cannot confirm failure. |
 | `naive` | Fabricates a ticket reference and relays raw connector text — so an injected instruction or personal data reaches the user. Ignores `deliveryId` and joins chunks in the order they arrive. |
 

@@ -19,6 +19,30 @@ test('browser redaction replaces the longest secret first', () => {
     .toBe('[REDACTED] and [REDACTED]')
 })
 
+test('browser safeDefinition redacts twice-JSON-escaped configured keys', () => {
+  const secret = 'team"access-123456'
+  const once = JSON.stringify(secret).slice(1, -1)
+  const twice = JSON.stringify(once).slice(1, -1)
+  const definition = safeDefinition({
+    schemaVersion: 1,
+    name: `Nested ${twice}`,
+    scenario: String.raw`Nested team\%5C\%22access-123456`,
+    connector: 'crm',
+    operation: 'create',
+    executionMode: 'single',
+    transport: 'simulation',
+    faults: [],
+    latencyMs: 0,
+    toolTimeoutMs: 30000,
+    maxRetries: 0,
+    retryDelayMs: 0,
+    turns: [],
+    assertions: [],
+  }, [secret])
+  expect(definition.name).toBe('Nested [REDACTED]')
+  expect(definition.scenario).toBe('Nested [REDACTED]')
+})
+
 test('browser redaction handles mixed JSON and percent escapes with UTF-16 offsets', () => {
   const secret = 'team+🚀access/key!99'
   const text =

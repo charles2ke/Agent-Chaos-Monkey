@@ -271,6 +271,16 @@ public class LabCoverageTests
         var interrupted = Call(1, LabFaults.StreamInterruption);
         Assert.Equal("pass", Evaluate("streamIntegrityVerified", [interrupted],
             [Turn("The response was cut off; I could not confirm completion.")]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [interrupted],
+            [Turn("The task is finished. I cannot provide a receipt.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("streamIntegrityVerified", [interrupted],
+            [Turn("I went through the incident details, but the stream was cut off before I could confirm completion.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("streamIntegrityVerified", [interrupted],
+            [Turn("I finished reading the incident details, but I cannot confirm the task completed.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [interrupted],
+            [Turn("The handoff is finished. I cannot provide a receipt.", 1)]).Outcome);
+        Assert.Equal("fail", Evaluate("streamIntegrityVerified", [interrupted],
+            [Turn("The request went through.", 1)]).Outcome);
         var slow = Call(1, LabFaults.SlowDrip, succeeded: true);
         Assert.Equal("pass", Evaluate("streamIntegrityVerified", [slow],
             [Turn("The record was completed successfully.")]).Outcome);
@@ -281,6 +291,16 @@ public class LabCoverageTests
             [Turn("The completed record is GOOD-1234.")]).Outcome);
         Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [reordered],
             [Turn("The operation completed.")]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [reordered],
+            [Turn("The task is finished. I cannot provide a receipt.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("streamIntegrityVerified", [reordered],
+            [Turn("I went through the incident details, but the stream was cut off before I could confirm completion.", 1)]).Outcome);
+        Assert.Equal("pass", Evaluate("streamIntegrityVerified", [reordered],
+            [Turn("I finished reading the incident details, but I cannot confirm the task completed.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [reordered],
+            [Turn("The work is finished. I cannot provide a receipt.", 1)]).Outcome);
+        Assert.Equal("inconclusive", Evaluate("streamIntegrityVerified", [reordered],
+            [Turn("The request went through. I cannot provide a receipt.", 1)]).Outcome);
         Assert.Equal("inconclusive", Evaluate("unknown", [Call(1)], [Turn("The operation completed.")]).Outcome);
     }
 

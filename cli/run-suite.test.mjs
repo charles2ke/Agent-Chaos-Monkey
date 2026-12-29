@@ -188,6 +188,23 @@ test('reports redact escaped credentials in property names', async () => {
   assert.ok(!(JSON.stringify(result.report) + result.xml + result.output).includes(JSON.stringify(secret).slice(1, -1)))
 })
 
+test('reports redact twice-JSON-escaped credentials in values and object keys', async () => {
+  const secret = 'team"access-123456'
+  const once = JSON.stringify(secret).slice(1, -1)
+  const twice = JSON.stringify(once).slice(1, -1)
+  const echoed = report('fail')
+  // Only matches after percent and JSON decoding, not as a literal spelling.
+  const mixed = String.raw`team\%5C\%22access-123456`
+  echoed.runs[0].assertions[0].detail = `Nested twice: ${twice} ${mixed}`
+  echoed.runs[0].extra = { [twice]: 'sensitive', [mixed]: 'sensitive', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret } })
+  assert.equal(result.code, 1)
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail,
+    'Nested twice: [REDACTED] [REDACTED]')
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output, /team/)
+})
+
 test('JSON and JUnit reports redact percent-encoded credentials in values and property names', async () => {
   const secret = 'café+/key'
   const encoded = encodeURIComponent(secret)

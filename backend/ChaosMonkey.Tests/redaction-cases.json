@@ -1,6 +1,16 @@
 {
   "text": [
     {
+      "input": "Nested twice: team\\\\\\\"access-123456",
+      "secrets": ["team\"access-123456"],
+      "output": "Nested twice: [REDACTED]"
+    },
+    {
+      "input": "Nested mixed: team\\%5C\\%22access-123456",
+      "secrets": ["team\"access-123456"],
+      "output": "Nested mixed: [REDACTED]"
+    },
+    {
       "input": "{\"echo\":\"team\\\"access-123456\"}",
       "secrets": ["team\"access-123456"],
       "output": "{\"echo\":\"[REDACTED]\"}"

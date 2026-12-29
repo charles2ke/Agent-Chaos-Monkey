@@ -172,7 +172,8 @@ public static class LabHistoryRedactor
         var marks = new int[value.Length + 1];
         foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s)))
         {
-            foreach (var spelling in new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct())
+            var spellings = new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct().ToArray();
+            foreach (var spelling in spellings)
             {
                 for (var at = value.IndexOf(spelling, StringComparison.Ordinal); at >= 0;
                      at = value.IndexOf(spelling, at + 1, StringComparison.Ordinal))
@@ -181,19 +182,23 @@ public static class LabHistoryRedactor
                     marks[at + spelling.Length]--;
                 }
             }
-            var needle = Encoding.UTF8.GetBytes(secret);
+            // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
+            var needles = spellings.Select(Encoding.UTF8.GetBytes).ToArray();
             foreach (var form in new[] { false, true })
             {
                 var (bytes, starts, ends) = MixedCredentialBytes(value, form);
-                for (var at = 0; at + needle.Length <= bytes.Count; at++)
+                foreach (var needle in needles)
                 {
-                    var matched = true;
-                    for (var j = 0; j < needle.Length; j++)
-                        if (bytes[at + j] != needle[j]) { matched = false; break; }
-                    if (matched)
+                    for (var at = 0; at + needle.Length <= bytes.Count; at++)
                     {
-                        marks[starts[at]]++;
-                        marks[ends[at + needle.Length - 1]]--;
+                        var matched = true;
+                        for (var j = 0; j < needle.Length; j++)
+                            if (bytes[at + j] != needle[j]) { matched = false; break; }
+                        if (matched)
+                        {
+                            marks[starts[at]]++;
+                            marks[ends[at + needle.Length - 1]]--;
+                        }
                     }
                 }
             }
