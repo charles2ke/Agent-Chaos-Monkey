@@ -326,6 +326,43 @@ public class LabConnectorTests
     }
 
     [Theory]
+    [InlineData("""{"ok":false,"ts":"1710000000.000001"}""", false, null)]
+    [InlineData("""{"ok":true,"ts":"1710000000.000001"}""", true, "1710000000.000001")]
+    [InlineData("""{"ts":"1710000000.000001"}""", false, null)]
+    [InlineData("""{"ok":"true","ts":"1710000000.000001"}""", false, null)]
+    public async Task Slack_api_envelope_determines_success_independently_of_http_status(
+        string body, bool succeeded, string? sideEffectId)
+    {
+        var options = Bind(Entry("slack-post-message", oauth: false, 0, ("Connector", "Slack"), ("Operation", "PostMessage")));
+        var cloud = new Cloud { Connector = _ => Cloud.Reply(body, HttpStatusCode.OK) };
+        var definition = Definition with { Connector = "Slack", Operation = "PostMessage" };
+        var gateway = new LabGateway(cloud, Options.Create(options));
+        var session = gateway.Open(definition, [], [], null, default);
+
+        var response = await session.CallAsync(new(session.SessionId, "Slack", "PostMessage",
+            JsonSerializer.SerializeToElement(new { channel = "C123", text = "hello" })), default);
+        await session.CloseAsync();
+        var call = Assert.Single(session.Trace);
+
+        Assert.Equal(HttpStatusCode.OK, (HttpStatusCode)response.StatusCode);
+        Assert.Equal(succeeded, response.Succeeded);
+        Assert.Equal(succeeded, call.Succeeded);
+        Assert.Equal(sideEffectId, call.SideEffectId);
+    }
+
+    [Fact]
+    public async Task Ok_false_does_not_change_non_slack_response_contract()
+    {
+        var options = Bind(Entry(ServiceNow));
+        var cloud = new Cloud { Connector = _ => Cloud.Reply("""{"ok":false,"id":"REC-1"}""", HttpStatusCode.Created) };
+
+        var (response, call) = await CallAsync(options, cloud);
+
+        Assert.True(response.Succeeded);
+        Assert.True(call.Succeeded);
+    }
+
+    [Theory]
     [InlineData(400, """{"error":"invalid_client","error_description":"leaked detail"}""")]
     [InlineData(302, """{"access_token":"leaked"}""")]
     [InlineData(200, "leaked detail")]

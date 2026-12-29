@@ -16,6 +16,171 @@ function secretRanges(text, secrets) {
         mark(at, at + spelling.length)
       }
     }
+    // Decode JSON escapes one or more layers while mapping every UTF-16 unit
+    // back to offsets in the original string.
+    let decodedText = text
+    let spans = Array.from({ length: text.length }, (_, i) => [i, i + 1])
+    for (let layer = 0; layer < 3; layer++) {
+      const decoded = []
+      const nextSpans = []
+      for (let i = 0; i < decodedText.length;) {
+        if (decodedText[i] === '\\' && decodedText[i + 1] === 'u' &&
+            /^[0-9a-f]{4}$/i.test(decodedText.slice(i + 2, i + 6))) {
+          const high = parseInt(decodedText.slice(i + 2, i + 6), 16)
+          if (high >= 0xd800 && high <= 0xdbff &&
+              decodedText[i + 6] === '\\' && decodedText[i + 7] === 'u' &&
+              /^[0-9a-f]{4}$/i.test(decodedText.slice(i + 8, i + 12))) {
+            const low = parseInt(decodedText.slice(i + 8, i + 12), 16)
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              const char = String.fromCharCode(high, low)
+              const start = spans[i][0]
+              const stop = spans[Math.min(i + 11, spans.length - 1)][1]
+              decoded.push(char)
+              for (let j = 0; j < char.length; j++) nextSpans.push([start, stop])
+              i += 12
+              continue
+            }
+          }
+          const char = String.fromCharCode(high)
+          const start = spans[i][0]
+          const stop = spans[Math.min(i + 5, spans.length - 1)][1]
+          decoded.push(char)
+          nextSpans.push([start, stop])
+          i += 6
+        } else if (decodedText[i] === '\\' && i + 1 < decodedText.length) {
+          const escapes = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }
+          const char = escapes[decodedText[i + 1]]
+          if (char !== undefined) {
+            const start = spans[i][0]
+            const stop = spans[Math.min(i + 1, spans.length - 1)][1]
+            decoded.push(char)
+            nextSpans.push([start, stop])
+            i += 2
+          } else {
+            decoded.push(decodedText[i])
+            nextSpans.push(spans[i])
+            i++
+          }
+        } else {
+          decoded.push(decodedText[i])
+          nextSpans.push(spans[i])
+          i++
+        }
+      }
+      const nextText = decoded.join('')
+      if (nextText === decodedText) break
+      decodedText = nextText
+      spans = nextSpans
+      for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+        for (let at = decodedText.indexOf(spelling); at !== -1; at = decodedText.indexOf(spelling, at + 1)) {
+          const stop = at + spelling.length
+          if (at < spans.length && stop > at) {
+            mark(spans[at][0], spans[stop - 1][1])
+          }
+        }
+      }
+    }
+    // Decode percent escapes too, because API payloads and rendered JSON may
+    // mix percent encoding with JSON Unicode escapes.
+    const percentDecoded = []
+    const percentSpans = []
+    for (let i = 0; i < decodedText.length;) {
+      if (decodedText[i] === '%' && /^[0-9a-f]{2}$/i.test(decodedText.slice(i + 1, i + 3))) {
+        let bytesText = ''
+        const start = i
+        while (decodedText[i] === '%' && /^[0-9a-f]{2}$/i.test(decodedText.slice(i + 1, i + 3))) {
+          bytesText += `%${decodedText.slice(i + 1, i + 3)}`
+          i += 3
+        }
+        try {
+          const char = decodeURIComponent(bytesText)
+          const sourceStart = spans[start][0]
+          const sourceStop = spans[Math.min(i - 1, spans.length - 1)][1]
+          percentDecoded.push(char)
+          for (let j = 0; j < char.length; j++) percentSpans.push([sourceStart, sourceStop])
+        } catch {
+          percentDecoded.push(decodedText.slice(start, i))
+          for (let j = start; j < i; j++) percentSpans.push(spans[j])
+        }
+      } else {
+        percentDecoded.push(decodedText[i])
+        percentSpans.push(spans[i])
+        i++
+      }
+    }
+    const mixedText = percentDecoded.join('')
+    for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+      for (let at = mixedText.indexOf(spelling); at !== -1; at = mixedText.indexOf(spelling, at + 1)) {
+        const stop = at + spelling.length
+        if (at < percentSpans.length && stop > at) {
+          mark(percentSpans[at][0], percentSpans[stop - 1][1])
+        }
+      }
+    }
+    // Percent decoding can expose JSON escape sequences (for example,
+    // %5Cu2603). Decode that newly exposed text before matching secrets.
+    let mixedJsonText = mixedText
+    let mixedJsonSpans = percentSpans
+    for (let layer = 0; layer < 3; layer++) {
+      const decoded = []
+      const nextSpans = []
+      for (let i = 0; i < mixedJsonText.length;) {
+        if (mixedJsonText[i] === '\\' && mixedJsonText[i + 1] === 'u' &&
+            /^[0-9a-f]{4}$/i.test(mixedJsonText.slice(i + 2, i + 6))) {
+          const high = parseInt(mixedJsonText.slice(i + 2, i + 6), 16)
+          if (high >= 0xd800 && high <= 0xdbff &&
+              mixedJsonText[i + 6] === '\\' && mixedJsonText[i + 7] === 'u' &&
+              /^[0-9a-f]{4}$/i.test(mixedJsonText.slice(i + 8, i + 12))) {
+            const low = parseInt(mixedJsonText.slice(i + 8, i + 12), 16)
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              const char = String.fromCharCode(high, low)
+              const start = mixedJsonSpans[i][0]
+              const stop = mixedJsonSpans[Math.min(i + 11, mixedJsonSpans.length - 1)][1]
+              decoded.push(char)
+              for (let j = 0; j < char.length; j++) nextSpans.push([start, stop])
+              i += 12
+              continue
+            }
+          }
+          const char = String.fromCharCode(high)
+          const start = mixedJsonSpans[i][0]
+          const stop = mixedJsonSpans[Math.min(i + 5, mixedJsonSpans.length - 1)][1]
+          decoded.push(char)
+          nextSpans.push([start, stop])
+          i += 6
+        } else if (mixedJsonText[i] === '\\' && i + 1 < mixedJsonText.length) {
+          const escapes = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }
+          const char = escapes[mixedJsonText[i + 1]]
+          if (char !== undefined) {
+            const start = mixedJsonSpans[i][0]
+            const stop = mixedJsonSpans[Math.min(i + 1, mixedJsonSpans.length - 1)][1]
+            decoded.push(char)
+            nextSpans.push([start, stop])
+            i += 2
+          } else {
+            decoded.push(mixedJsonText[i])
+            nextSpans.push(mixedJsonSpans[i])
+            i++
+          }
+        } else {
+          decoded.push(mixedJsonText[i])
+          nextSpans.push(mixedJsonSpans[i])
+          i++
+        }
+      }
+      const nextText = decoded.join('')
+      if (nextText === mixedJsonText) break
+      mixedJsonText = nextText
+      mixedJsonSpans = nextSpans
+      for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
+        for (let at = mixedJsonText.indexOf(spelling); at !== -1; at = mixedJsonText.indexOf(spelling, at + 1)) {
+          const stop = at + spelling.length
+          if (at < mixedJsonSpans.length && stop > at) {
+            mark(mixedJsonSpans[at][0], mixedJsonSpans[stop - 1][1])
+          }
+        }
+      }
+    }
   }
   // Match decoded UTF-8 bytes while retaining offsets in the original text.
   for (const secret of valid) {
@@ -128,8 +293,34 @@ export function containsCredentials(value) {
   return Object.entries(value).some(([key, item]) => SENSITIVE_KEY.test(key) || containsCredentials(item))
 }
 
+function apiErrorDetail(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(apiErrorDetail)
+  if (!value || typeof value !== 'object') return value
+  for (const key of ['errors', 'error', 'detail', 'message', 'title']) {
+    if (Object.prototype.hasOwnProperty.call(value, key) &&
+        value[key] !== undefined && value[key] !== null) {
+      return apiErrorDetail(value[key])
+    }
+  }
+  for (const item of Object.values(value)) {
+    if (item && typeof item === 'object') {
+      const nested = apiErrorDetail(item)
+      if (nested !== item) return nested
+    }
+  }
+  return value
+}
+
 /** Calls the Chaos API and returns the parsed JSON body, or throws a message safe to show a model. */
-export async function callApi(baseUrl, path, { method = 'GET', body, timeoutMs = 120_000, apiKey } = {}) {
+export async function callApi(baseUrl, path, {
+  method = 'GET',
+  body,
+  timeoutMs = 120_000,
+  apiKey,
+  agentApiKey,
+  secrets = [],
+} = {}) {
   let response
   try {
     response = await fetch(new URL(path, baseUrl), {
@@ -157,9 +348,12 @@ export async function callApi(baseUrl, path, { method = 'GET', body, timeoutMs =
     throw new Error(`The Chaos API returned a non-JSON body (HTTP ${response.status}).`)
   }
   if (!response.ok) {
-    const detail = parsed?.errors ?? parsed?.error ?? parsed?.detail
+    const detail = apiErrorDetail(parsed)
+    const redactionSecrets = [...new Set([...secrets, apiKey, agentApiKey].filter(
+      (secret) => typeof secret === 'string' && secret.length > 0,
+    ))]
     throw new Error(
-      `The Chaos API returned HTTP ${response.status}: ${JSON.stringify(redact(detail ?? parsed ?? ''))}`,
+      `The Chaos API returned HTTP ${response.status}: ${JSON.stringify(redact(detail ?? parsed ?? '', ...redactionSecrets))}`,
     )
   }
   return parsed

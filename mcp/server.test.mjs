@@ -60,6 +60,47 @@ test('redact drops escaped secrets and URL credentials in property names', () =>
   assert.deepEqual(output, { safe: 'retained' })
 })
 
+test('redact drops JSON Unicode-escaped secrets in values and keys', () => {
+  const secret = 'abc-\u2603'
+  const escape = [...secret].map((char) => `\\u${char.codePointAt(0).toString(16).padStart(4, '0')}`).join('')
+  assert.deepEqual(redact({
+    [`prefix-${escape}`]: 'unsafe',
+    note: `value-${escape}`,
+    safe: 'retained',
+  }, secret), { note: 'value-[REDACTED]', safe: 'retained' })
+  assert.equal(redact(`A${escape}Z`, secret), 'A[REDACTED]Z')
+  assert.equal(redact(`A\\u0062\\u0063Z`, 'bc'), 'A[REDACTED]Z')
+})
+
+test('redact handles emoji before and inside escaped secrets and object keys', () => {
+  const secret = '🔑-snow'
+  const surrogatePair = '\\uD83D\\uDD11'
+  assert.deepEqual(redact({
+    [`before-🔑-prefix-${surrogatePair}-snow`]: 'unsafe',
+    note: `prefix-🔑-${surrogatePair}-snow`,
+    safe: 'retained',
+  }, secret), { note: 'prefix-🔑-[REDACTED]', safe: 'retained' })
+  assert.equal(redact(`prefix-${surrogatePair}-snow`, secret), 'prefix-[REDACTED]')
+  assert.deepEqual(redact({
+    [`${surrogatePair}-snow-key`]: 'unsafe',
+  }, secret), {})
+})
+
+test('redact handles double JSON serialization and percent plus JSON mixings', () => {
+  const snow = 'snow-\u2603'
+  const doubleSnow = JSON.stringify(JSON.stringify(snow)).slice(1, -1)
+  assert.equal(redact(`double-${doubleSnow}-tail`, snow), 'double-\\"[REDACTED]\\"-tail')
+
+  const secret = 'é!'
+  assert.deepEqual(redact({
+    [`prefix-\\u00e9%21`]: 'unsafe',
+    note: `prefix-\\u00e9%21`,
+    safe: 'retained',
+  }, secret), { note: 'prefix-[REDACTED]', safe: 'retained' })
+  assert.equal(redact('left-%5Cu2603-right', '\u2603'), 'left-[REDACTED]-right')
+  assert.equal(redact('left-%5CuD83D%5CuDD11-right', '🔑'), 'left-[REDACTED]-right')
+})
+
 test('redact removes URL-encoded credentials from values and property names', () => {
   const secret = 'team+access/é!'
   const encoded = encodeURIComponent(secret)
@@ -214,6 +255,38 @@ test('sends the server access key with every call and never returns it', async (
           assert.ok(!text.includes(key))
           assert.ok(!text.includes(JSON.stringify(key).slice(1, -1)))
         }
+      }
+    },
+    { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
+  )
+})
+
+test('API error embedded JSON redacts quoted keys and preserves useful details', async () => {
+  const serverKey = 'server-"quoted"-value'
+  const agentKey = 'agent-\\backslash-value'
+  const embedded = JSON.stringify({
+    [serverKey]: 'server key value',
+    [agentKey]: 'agent key value',
+    detail: 'retry the request',
+  })
+  await withServer(
+    () => ({ status: 422, body: { errors: embedded } }),
+    async (client) => {
+      const output = await client.callTool({ name: 'get_health', arguments: {} })
+      assert.ok(output.isError)
+      const text = output.content[0].text
+      assert.match(text, /HTTP 422/)
+      assert.match(text, /retry the request/)
+      assert.match(text, /\[REDACTED\]/)
+      for (const key of [serverKey, agentKey]) {
+        const jsonInner = JSON.stringify(key).slice(1, -1)
+        const unicodeInner = [...key].map((char) => `\\u${char.codePointAt(0).toString(16).padStart(4, '0')}`).join('')
+        const doubleJsonInner = JSON.stringify(JSON.stringify(key)).slice(1, -1)
+        assert.ok(!text.includes(key))
+        assert.ok(!text.includes(jsonInner))
+        assert.ok(!text.includes(unicodeInner))
+        assert.ok(!text.includes(encodeURIComponent(key)))
+        assert.ok(!text.includes(doubleJsonInner))
       }
     },
     { CHAOS_API_KEY: serverKey, CHAOS_AGENT_API_KEY: agentKey },
@@ -452,6 +525,21 @@ test('surfaces API validation errors as tool errors', async () => {
       })
       assert.ok(result.isError)
       assert.match(result.content[0].text, /HTTP 400/)
+    },
+  )
+})
+
+test('surfaces nested API error messages as tool errors', async () => {
+  await withServer(
+    () => ({
+      status: 422,
+      body: { result: { error: { nested: { detail: 'nested validation failed' } } } },
+    }),
+    async (client) => {
+      const result = await client.callTool({ name: 'get_health', arguments: {} })
+      assert.ok(result.isError)
+      assert.match(result.content[0].text, /HTTP 422/)
+      assert.match(result.content[0].text, /nested validation failed/)
     },
   )
 })

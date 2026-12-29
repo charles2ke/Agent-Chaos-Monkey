@@ -19,6 +19,18 @@ test('browser redaction replaces the longest secret first', () => {
     .toBe('[REDACTED] and [REDACTED]')
 })
 
+test('browser redaction handles mixed JSON and percent escapes with UTF-16 offsets', () => {
+  const secret = 'team+🚀access/key!99'
+  const text =
+    `Before😀 ${String.raw`{"echo":"team\u002B\ud83d\ude80access%2Fkey!99"}`} and team%2B🚀access/key!99 after🧪; ${String.raw`L%5Cu2603\ud83d\ude80R`}`
+  expect(redact(text, [secret, '☃🚀']))
+    .toBe('Before😀 {"echo":"[REDACTED]"} and [REDACTED] after🧪; L[REDACTED]R')
+  expect(safeIdentifier(String.raw`😀team\u002B\ud83d\ude80access%2Fkey!99🚀`, [secret]))
+    .toMatch(/^redacted-id-/)
+  expect(safeIdentifier('team%2B🚀access/key!99', [secret])).toMatch(/^redacted-id-/)
+  expect(safeIdentifier(String.raw`L%5Cu2603\ud83d\ude80R`, ['☃🚀'])).toMatch(/^redacted-id-/)
+})
+
 test('agent keys stay redacted in browser storage after append and clearing', async ({ page }) => {
   const first = 'keyalpha'
   const appended = 'keyalphax'

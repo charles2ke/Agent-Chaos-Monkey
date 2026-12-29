@@ -313,7 +313,7 @@ public static class LabConnectors
         var mapping = new UpstreamOperation
         {
             Connector = entry.Connector, Operation = entry.Operation, Url = url, Method = template.Method, Description = template.Description,
-            SideEffectIdProperty = template.SideEffectIdProperty, ParametersSchema = template.ParametersSchema,
+            TemplateId = template.Id, SideEffectIdProperty = template.SideEffectIdProperty, ParametersSchema = template.ParametersSchema,
             BearerToken = entry.BearerToken, FromCatalogue = true
         };
         if (entry.OAuth is null)

@@ -120,5 +120,6 @@ vendors' documentation, but the project's tests run them only against a local st
 - **ServiceNow** turns the client credentials grant off by default; see the template's OAuth link. The new record's ID
   is nested in the response, so the gateway records no side-effect ID.
 - **Salesforce** sandboxes have a longer host name than the template allows. Use a handwritten operation for them.
-- **Slack** reports most errors as HTTP 200 with `"ok": false`. The gateway goes by the HTTP status, so it counts such
-  a call as successful.
+- **Slack** reports most errors as HTTP 200 with `"ok": false`. For the Slack catalogue template, only an explicit
+  boolean `"ok": true` confirms success; `false`, missing, or a non-boolean value does not, even with a successful
+  HTTP status. Other connectors retain the gateway's existing response contract.

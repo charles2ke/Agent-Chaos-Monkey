@@ -58,6 +58,7 @@ const token = process.env.CHAOS_AGENT_API_KEY
 // The Chaos API's own access key, needed when the server sets Enterprise:ApiKey.
 const serverKey = process.env.CHAOS_API_KEY
 const secrets = [token, serverKey].filter(Boolean)
+const jsonEscapeChars = { '"': 34, '\\': 92, '/': 47, b: 8, f: 12, n: 10, r: 13, t: 9 }
 function secretRanges(text) {
   const ranges = []
   if (secrets.length === 0) return ranges
@@ -92,18 +93,65 @@ function secretRanges(text) {
         }
         position++
       }
-      for (let i = 0; i < text.length;) {
-        const start = i
-        if (text[i] === '%' && /^[0-9a-f]{2}$/i.test(text.slice(i + 1, i + 3))) {
-          i += 3
-          feed(parseInt(text.slice(start + 1, i), 16), start, i)
+      let sourceAt = 0
+      const pending = []
+      const readSourceByte = () => {
+        if (sourceAt >= text.length) return
+        const start = sourceAt
+        if (text[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(text.slice(sourceAt + 1, sourceAt + 3))) {
+          sourceAt += 3
+          pending.push({ byte: parseInt(text.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false })
         } else {
-          const point = text.codePointAt(i)
+          const point = text.codePointAt(sourceAt)
           const char = String.fromCodePoint(point)
-          i += char.length
-          if (point < 128) feed(form && point === 43 ? 32 : point, start, i)
-          else for (const byte of Buffer.from(char)) feed(byte, start, i)
+          sourceAt += char.length
+          if (point < 128) pending.push({ byte: point, start, end: sourceAt, rawPlus: point === 43 })
+          else for (const byte of Buffer.from(char)) pending.push({ byte, start, end: sourceAt, rawPlus: false })
         }
+      }
+      const peek = (offset) => {
+        while (pending.length <= offset && sourceAt < text.length) readSourceByte()
+        return pending[offset]
+      }
+      const consume = (count) => pending.splice(0, count)
+      const hexUnit = (offset) => {
+        let digits = ''
+        for (let i = 0; i < 4; i++) {
+          const item = peek(offset + i)
+          if (!item || item.byte > 127) return null
+          digits += String.fromCharCode(item.byte)
+        }
+        return /^[0-9a-f]{4}$/i.test(digits) ? parseInt(digits, 16) : null
+      }
+      while (peek(0)) {
+        const first = peek(0)
+        const second = peek(1)
+        if (first.byte === 92 && second?.byte === 117) {
+          const high = hexUnit(2)
+          if (high !== null) {
+            let point = high, count = 6, last = peek(5)
+            if (high >= 0xd800 && high <= 0xdbff && peek(6)?.byte === 92 && peek(7)?.byte === 117) {
+              const low = hexUnit(8)
+              if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
+                point = 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
+                count = 12
+                last = peek(11)
+              }
+            }
+            consume(count)
+            for (const byte of Buffer.from(String.fromCodePoint(point))) feed(byte, first.start, last.end)
+            continue
+          }
+        } else if (first.byte === 92 && second) {
+          const escaped = jsonEscapeChars[String.fromCharCode(second.byte)]
+          if (escaped !== undefined) {
+            consume(2)
+            feed(escaped, first.start, second.end)
+            continue
+          }
+        }
+        const item = consume(1)[0]
+        feed(form && item.rawPlus ? 32 : item.byte, item.start, item.end)
       }
     }
   }

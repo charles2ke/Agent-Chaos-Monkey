@@ -188,7 +188,7 @@ function failure(message) {
 /** Runs an API call and converts any failure into a tool error the model can act on. */
 async function tool(path, options) {
   try {
-    return json(await callApi(baseUrl, path, { timeoutMs, apiKey, ...options }))
+    return json(await callApi(baseUrl, path, { timeoutMs, apiKey, agentApiKey, ...options }))
   } catch (error) {
     return failure(error.message)
   }
@@ -377,6 +377,7 @@ server.registerTool(
             method: 'POST',
             timeoutMs,
             apiKey,
+            agentApiKey,
             body: { definition: test.definition, ...(agentApiKey ? { agentApiKey } : {}) },
           }),
         )

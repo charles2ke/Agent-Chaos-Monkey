@@ -139,6 +139,7 @@ public sealed class UpstreamOperation
     /// <summary>Client credentials that are exchanged for a short-lived access token; an alternative to BearerToken.</summary>
     public OAuthClient? OAuth { get; set; }
     internal bool FromCatalogue { get; init; }
+    internal string? TemplateId { get; init; }
     public string? SideEffectIdProperty { get; set; }
     /// <summary>Tool description shown to chat-model agents whose tool loop the harness hosts.</summary>
     public string? Description { get; set; }

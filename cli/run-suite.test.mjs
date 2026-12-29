@@ -185,6 +185,26 @@ test('JSON and JUnit reports redact strict RFC3986 spellings', async () => {
   assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, 'Seen [REDACTED].')
 })
 
+test('JSON and JUnit reports redact mixed JSON and percent escapes in values and keys', async () => {
+  const secret = 'team+access/key!99'
+  const echoed = report('fail')
+  echoed.runs[0].assertions[0].detail =
+    `Before😀 ${String.raw`{"echo":"team\u002Baccess/key!99"}`} and team%2Baccess/key!99 after🧪; ${String.raw`L%5Cu2603\ud83d\ude80R`}`
+  echoed.runs[0].extra = {
+    [String.raw`😀team\u002Baccess/key!99🚀`]: 'escaped key',
+    'team%2Baccess/key!99': 'partially encoded key',
+    [String.raw`L%5Cu2603\ud83d\ude80R`]: 'percent-encoded JSON escape key',
+    safe: 'retained',
+  }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: secret, CHAOS_AGENT_API_KEY: '☃🚀' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail,
+    'Before😀 {"echo":"[REDACTED]"} and [REDACTED] after🧪; L[REDACTED]R')
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output,
+    /team(?:\\u002B|%2B)access(?:%2F|\/)key!99|%5Cu2603(?:\\ud83d\\ude80|🚀)/)
+})
+
 test('JSON and JUnit reports redact form-encoded credentials', async () => {
   const secret = 'a b~c'
   const encoded = new URLSearchParams([['', secret]]).toString().slice(1)

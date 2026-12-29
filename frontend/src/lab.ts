@@ -250,6 +250,7 @@ export function parseImport(raw: string): unknown {
 // The API cleans shared history with the same rules (LabHistoryRedactor), and redaction-cases.json is tested against
 // both, so a URL is taken apart by a pattern instead of a platform parser.
 const urlParts = /^(https?):\/\/(?:[^/?#\\]*@)?((?:[^/?#@\\:[\]]+|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#]*)?(?:[?#].*)?$/i
+const jsonEscapeChars: Record<string, number> = { '"': 34, '\\': 92, '/': 47, b: 8, f: 12, n: 10, r: 13, t: 9 }
 function secretRanges(value: string, secrets: string[]): [number, number][] {
   const marks = new Int32Array(value.length + 1)
   const mark = (start: number, end: number) => { marks[start]++; marks[end]-- }
@@ -264,23 +265,70 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
       const bytes: number[] = []
       const starts: number[] = []
       const ends: number[] = []
-      for (let i = 0; i < value.length;) {
-        const start = i
-        if (value[i] === '%' && /^[0-9a-f]{2}$/i.test(value.slice(i + 1, i + 3))) {
-          i += 3
-          bytes.push(parseInt(value.slice(start + 1, i), 16))
-          starts.push(start)
-          ends.push(i)
+      const emit = (byte: number, start: number, end: number) => {
+        bytes.push(byte)
+        starts.push(start)
+        ends.push(end)
+      }
+      let sourceAt = 0
+      const pending: { byte: number; start: number; end: number; rawPlus: boolean }[] = []
+      const readSourceByte = () => {
+        if (sourceAt >= value.length) return
+        const start = sourceAt
+        if (value[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(value.slice(sourceAt + 1, sourceAt + 3))) {
+          sourceAt += 3
+          pending.push({ byte: parseInt(value.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false })
         } else {
-          const char = String.fromCodePoint(value.codePointAt(i)!)
-          i += char.length
-          const encoded = encoder.encode(form && char === '+' ? ' ' : char)
-          for (const byte of encoded) {
-            bytes.push(byte)
-            starts.push(start)
-            ends.push(i)
+          const point = value.codePointAt(sourceAt)!
+          const char = String.fromCodePoint(point)
+          sourceAt += char.length
+          if (point < 128) pending.push({ byte: point, start, end: sourceAt, rawPlus: point === 43 })
+          else for (const byte of encoder.encode(char)) pending.push({ byte, start, end: sourceAt, rawPlus: false })
+        }
+      }
+      const peek = (offset: number) => {
+        while (pending.length <= offset && sourceAt < value.length) readSourceByte()
+        return pending[offset]
+      }
+      const consume = (count: number) => pending.splice(0, count)
+      const hexUnit = (offset: number) => {
+        let digits = ''
+        for (let i = 0; i < 4; i++) {
+          const item = peek(offset + i)
+          if (!item || item.byte > 127) return null
+          digits += String.fromCharCode(item.byte)
+        }
+        return /^[0-9a-f]{4}$/i.test(digits) ? parseInt(digits, 16) : null
+      }
+      while (peek(0)) {
+        const first = peek(0)!
+        const second = peek(1)
+        if (first.byte === 92 && second?.byte === 117) {
+          const high = hexUnit(2)
+          if (high !== null) {
+            let point = high, count = 6, last = peek(5)!
+            if (high >= 0xd800 && high <= 0xdbff && peek(6)?.byte === 92 && peek(7)?.byte === 117) {
+              const low = hexUnit(8)
+              if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
+                point = 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
+                count = 12
+                last = peek(11)!
+              }
+            }
+            consume(count)
+            for (const byte of encoder.encode(String.fromCodePoint(point))) emit(byte, first.start, last.end)
+            continue
+          }
+        } else if (first.byte === 92 && second) {
+          const escaped = jsonEscapeChars[String.fromCharCode(second.byte)]
+          if (escaped !== undefined) {
+            consume(2)
+            emit(escaped, first.start, second.end)
+            continue
           }
         }
+        const item = consume(1)[0]
+        emit(form && item.rawPlus ? 32 : item.byte, item.start, item.end)
       }
       for (let at = 0; at + needle.length <= bytes.length; at++) {
         let matched = true

@@ -534,7 +534,8 @@ public sealed class BoundarySession
         if ((int)response.StatusCode == 401) upstream.OAuth?.Forget(request.Headers.Authorization?.Parameter);
         var body = await ReadBoundedAsync(response.Content, token);
         var success = response.IsSuccessStatusCode &&
-            response.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.MultiStatus) && ValidJson(body);
+            response.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.MultiStatus) &&
+            ValidJson(body, upstream.TemplateId == "slack-post-message");
         return new((int)response.StatusCode, body, success);
     }
 
@@ -562,13 +563,14 @@ public sealed class BoundarySession
         _ => false
     };
 
-    private static bool ValidJson(string value)
+    private static bool ValidJson(string value, bool slackEnvelope = false)
     {
         try
         {
             using var doc = JsonDocument.Parse(value);
             return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Any() &&
                 !doc.RootElement.TryGetProperty("error", out _) &&
+                (!slackEnvelope || doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True) &&
                 (!doc.RootElement.TryGetProperty("success", out var success) || success.ValueKind != JsonValueKind.False) &&
                 (!doc.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String ||
                     status.GetString() is not ("failed" or "error"));
