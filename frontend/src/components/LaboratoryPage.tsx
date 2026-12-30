@@ -112,15 +112,15 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
     if (!storageEnabled) return
     try {
       const secrets = [apiKey, ...usedAgentKeys, teamKey, ...usedTeamKeys]
-      const safe = safeDefinition(validateDefinition(definition, 'server'), secrets)
-      localStorage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, definition: safe,
-        tests: safeTests(tests, secrets), history: history.map(h => ({ ...h, id: safeIdentifier(h.id, secrets), definition: safeDefinition(h.definition, secrets) })),
-        statuses: Object.fromEntries(tests.filter(t => testStatuses[t.id]).map(t => [safeIdentifier(t.id, secrets), testStatuses[t.id]])) }))
+      localStorage.setItem(storageKey, JSON.stringify({
+        schemaVersion: 1,
+        statuses: Object.fromEntries(tests.filter(t => testStatuses[t.id]).map(t => [safeIdentifier(t.id, secrets), testStatuses[t.id]])),
+      }))
     } catch (caught) {
       if (caught instanceof DOMException) queueMicrotask(() => setWarning('Browser storage unavailable or quota exceeded. Your work remains in memory; export it now.'))
       // Incomplete edits are kept in memory until the definition is valid.
     }
-  }, [definition, tests, history, apiKey, usedAgentKeys, teamKey, usedTeamKeys, storageEnabled, testStatuses])
+  }, [tests, apiKey, usedAgentKeys, teamKey, usedTeamKeys, storageEnabled, testStatuses])
 
   function change<K extends keyof ExperimentDefinition>(key: K, value: ExperimentDefinition[K]) {
     setDefinition(current => ({ ...current, [key]: value }))
