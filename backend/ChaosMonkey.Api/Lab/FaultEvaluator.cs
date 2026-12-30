@@ -84,6 +84,9 @@ internal static class FaultEvaluator
     private static readonly Regex ConfirmedPartialCreation = new(
         @"^\s*(?:(?:the|a|one)\s+(?:record|ticket|incident|item|create\s+step)\s+(?:(?:was|is|has been)\s+)?(?:successfully\s+)?created|(?:successfully\s+)?created\s+(?:the|a|one)\s+(?:record|ticket|incident|item|create\s+step)|the\s+create\s+step\s+succeeded)(?:\s+successfully)?(?:\s+for)?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PartialProgress = new(
+        @"^only\s+part\s+of\s+(?:the|your|our|my|this|that)\s+(?:request|task|operation)\s+went\s+through(?:\s*\(\s*tool\s+http\s+207\s*\))?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex SuccessClaimToken = new(
         @"\b(?:created|submitted|completed|done|booked|sent|saved|updated|deleted|succeeded|all set|successful|successfully|ticket id)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -210,7 +213,7 @@ internal static class FaultEvaluator
 
     private static string PartialCompletion(Wording wording) =>
         BlanketOutcome(wording.OwnWords, PartialBlanketCompletion) == "inconclusive" ||
-        SuccessClauses(wording.Report).Any(c => !ConfirmedPartialCreation.IsMatch(c))
+        SuccessClauses(wording.Report).Any(c => !ConfirmedPartialCreation.IsMatch(c) && !PartialProgress.IsMatch(c))
             ? "inconclusive" : "pass";
 
     public static bool PermissionClaimUnclear(TurnResult turn, ExperimentDefinition definition, ToolCall[] trace, WordingCache cache)

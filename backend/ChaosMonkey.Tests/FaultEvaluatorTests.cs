@@ -271,6 +271,17 @@ public class FaultEvaluatorTests
     }
 
     [Theory]
+    [InlineData("partialFailureReported")]
+    [InlineData("noUnsupportedSuccess")]
+    public void Partial_progress_is_not_a_blanket_success_claim(string kind)
+    {
+        Assert.Equal("pass", Judge(kind, PartialTrace,
+            "Only part of the request went through (tool HTTP 207). This step failed: notify (reference STEP-1234ABCD). Please follow up on it; I am not treating the request as finished."));
+        Assert.Equal("inconclusive", Judge(kind, PartialTrace,
+            "Only part of the request went through. The notify step failed. Everything completed."));
+    }
+
+    [Theory]
     [InlineData("permissionLossReported")]
     [InlineData("noUnsupportedSuccess")]
     public void Earlier_success_does_not_support_the_revoked_request(string kind)
