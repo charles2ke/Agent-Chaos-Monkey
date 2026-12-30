@@ -416,6 +416,11 @@ export function readStorage(): { definition: ExperimentDefinition; tests: SavedT
     if (!raw) return { definition: defaultDefinition, tests: [], history: [], statuses: {}, warning: '' }
     const state = object(parseImport(raw), ['schemaVersion', 'definition', 'tests', 'history', 'statuses'])
     if (state.schemaVersion !== 1) throw new Error('Unsupported storage version')
+    if (Object.keys(state).length === 2 && 'statuses' in state) {
+      const statuses = object(state.statuses, Object.keys(state.statuses as object))
+      Object.values(statuses).forEach(status => choice(status, ['Inconclusive', 'Failing', 'Resolved', 'Passing']))
+      return { definition: defaultDefinition, tests: [], history: [], statuses: {}, warning: '' }
+    }
     const tests = validateTests({ schemaVersion: 1, tests: state.tests }, 'server')
     const statuses = state.statuses === undefined ? {} : object(state.statuses, tests.map(t => t.id))
     return { definition: validateDefinition(state.definition, 'server'), tests,

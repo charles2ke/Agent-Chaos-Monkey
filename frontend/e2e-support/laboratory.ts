@@ -174,6 +174,20 @@ export function laboratoryTests(staticBuild: boolean) {
     await expect(page.getByRole('region', { name: 'Evidence report' })).toBeVisible()
   })
 
+  test('recovers storage written without laboratory data', async ({ page }) => {
+    await page.evaluate(() => localStorage.setItem('chaos-monkey.laboratory.v1', JSON.stringify({
+      schemaVersion: 1, statuses: { 'old-test': 'Passing' },
+    })))
+    await page.reload()
+    await goToTab(page, 'Laboratory')
+    await expect(page.getByText(/Saved storage is unavailable or corrupt/)).toHaveCount(0)
+    await page.getByLabel('Experiment name', { exact: true }).fill('Recovered experiment')
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('chaos-monkey.laboratory.v1'))).toContain('Recovered experiment')
+    await page.reload()
+    await goToTab(page, 'Laboratory')
+    await expect(page.getByLabel('Experiment name', { exact: true })).toHaveValue('Recovered experiment')
+  })
+
   test('repeat trials report a pass rate with its sample size for every assertion', async ({ page }) => {
     const trials = page.getByRole('spinbutton', { name: 'Trials', exact: true })
     const results = page.getByRole('region', { name: 'Trial results' })
