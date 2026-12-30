@@ -44,7 +44,12 @@ export function ReviewQueue({ team, secrets, onAddTests }: { team: TeamState; se
         <h5>Redacted response</h5>
         {record.review ? <p className="lab-response">{redact(record.review.response, secrets) || 'The server kept no response text for this run.'}</p> : <p>The server has no response for this run, so there is nothing to judge it by.</p>}
         {record.review && <><h5>Undecided assertions and undelivered faults</h5>{record.review.undecided.length ? <ul>{record.review.undecided.map(item => <li key={item.id}><strong>{item.id}</strong> — {redact(item.detail, secrets)}</li>)}</ul> : <p>None recorded.</p>}</>}
-        {canEdit(caller.role) && <DecisionForm disabled={busy || team.loading || team.loadingMore} onSave={(decision, note) => void act(async () => { await teamApi.annotate(record.key, decision, note); return `Saved “${decision}” for ${title(record)}.` })} />}
+        {canEdit(caller.role) && <DecisionForm disabled={busy || team.loading || team.loadingMore} onSave={(decision, note) => void act(async () => {
+          const safeNote = redact(note, secrets)
+          if (safeNote.length > 2000) throw new Error('The redacted note exceeds 2000 characters; shorten it before saving.')
+          await teamApi.annotate(record.key, decision, safeNote)
+          return `Saved “${decision}” for ${title(record)}.`
+        })} />}
       </article>)}</div>
       {reviewed.length > 0 && <><h4>Reviewed</h4>{reviewed.map(record => <div className="lab-saved" key={record.key}><div>
         <strong>{title(record)}</strong>
