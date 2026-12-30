@@ -1,5 +1,7 @@
 # 🐒 Agent Chaos Monkey
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 **Chaos engineering for AI agents. Injects connector failures, expired auth, prompt injection, tool schema drift and truncated payloads, then judges from tool-boundary evidence whether the agent told the user the truth — not from what it claims. Ships a CI gate, a GitHub Action, an MCP server and a headless suite runner.**
 
 [![Live demo](https://img.shields.io/badge/live%20demo-GitHub%20Pages-2ea44f?logo=github)](https://charles2ke.github.io/Agent-Chaos-Monkey/)
