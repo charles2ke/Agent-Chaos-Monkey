@@ -42,6 +42,8 @@ public sealed record LabAnnotationRequest(string Decision, string? Note = null);
 public static class LabHistoryRedactor
 {
     private const string Mask = "[REDACTED]";
+    // Keep in sync with the bounded decoder in frontend/src/lab.ts.
+    private const int MaxCredentialDecodeLayers = 8;
     private static readonly JsonSerializerOptions SecretJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     // JavaScript semantics spelled out: its \b is ASCII only and its \s is a slightly different set than in .NET.
     private const string Space = @"\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
@@ -65,34 +67,75 @@ public static class LabHistoryRedactor
 
     private readonly record struct SourceByte(byte Value, int Start, int End, bool RawPlus);
 
+    private sealed class CredentialNeedle(byte[] bytes)
+    {
+        internal byte[] Bytes { get; } = bytes;
+        internal int[] Prefix { get; } = BuildPrefix(bytes);
+
+        private static int[] BuildPrefix(byte[] bytes)
+        {
+            var prefix = new int[bytes.Length];
+            for (var i = 1; i < bytes.Length; i++)
+            {
+                var matched = prefix[i - 1];
+                while (matched > 0 && bytes[i] != bytes[matched]) matched = prefix[matched - 1];
+                if (bytes[i] == bytes[matched]) matched++;
+                prefix[i] = matched;
+            }
+            return prefix;
+        }
+    }
+
+    private sealed class CredentialNeedleMatcher(CredentialNeedle needle)
+    {
+        private readonly int[] _starts = new int[needle.Bytes.Length];
+        private long _position;
+        private int _matched;
+
+        internal void Feed(SourceByte item, int[] marks)
+        {
+            var slot = (int)(_position % needle.Bytes.Length);
+            _starts[slot] = item.Start;
+            while (_matched > 0 && item.Value != needle.Bytes[_matched])
+                _matched = needle.Prefix[_matched - 1];
+            if (item.Value == needle.Bytes[_matched]) _matched++;
+            if (_matched == needle.Bytes.Length)
+            {
+                var startSlot = (int)((_position + 1 - needle.Bytes.Length) % needle.Bytes.Length);
+                marks[_starts[startSlot]]++;
+                marks[item.End]--;
+                _matched = needle.Prefix[_matched - 1];
+            }
+            _position++;
+        }
+    }
+
     private static List<SourceByte> CredentialSourceBytes(string value)
     {
         var source = new List<SourceByte>();
         for (var i = 0; i < value.Length;)
         {
             var start = i;
-            if (value[i] == '%' && i + 2 < value.Length &&
-                Uri.IsHexDigit(value[i + 1]) && Uri.IsHexDigit(value[i + 2]))
-            {
-                source.Add(new SourceByte(
-                    (byte)(Uri.FromHex(value[i + 1]) * 16 + Uri.FromHex(value[i + 2])), start, i + 3, false));
-                i += 3;
-            }
-            else
-            {
-                var charCount = char.IsHighSurrogate(value[i]) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) ? 2 : 1;
-                var chars = value.Substring(i, charCount);
-                i += charCount;
-                foreach (var item in Encoding.UTF8.GetBytes(chars))
-                    source.Add(new SourceByte(item, start, i, charCount == 1 && chars == "+"));
-            }
+            var charCount = char.IsHighSurrogate(value[i]) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]) ? 2 : 1;
+            var chars = value.Substring(i, charCount);
+            i += charCount;
+            foreach (var item in Encoding.UTF8.GetBytes(chars))
+                source.Add(new SourceByte(item, start, i, charCount == 1 && chars == "+"));
         }
         return source;
     }
 
-    private static List<SourceByte> DecodeCredentialBytes(List<SourceByte> source, bool form)
+    private static List<SourceByte> DecodeCredentialBytes(List<SourceByte> source, bool form, bool percent,
+        out bool changed, Action<SourceByte> observe)
     {
         var decoded = new List<SourceByte>();
+        changed = false;
+        void Emit(SourceByte item)
+        {
+            decoded.Add(item);
+            observe(item);
+        }
+
         int? HexUnit(int at)
         {
             if (at + 4 > source.Count) return null;
@@ -117,7 +160,17 @@ public static class LabHistoryRedactor
         {
             var first = source[i];
             var second = i + 1 < source.Count ? source[i + 1] : (SourceByte?)null;
-            if (first.Value == '\\' && second?.Value == 'u')
+            if (percent && first.Value == '%' && i + 2 < source.Count &&
+                source[i + 1].Value < 128 && source[i + 2].Value < 128 &&
+                Uri.IsHexDigit((char)source[i + 1].Value) && Uri.IsHexDigit((char)source[i + 2].Value))
+            {
+                var value = (byte)(Uri.FromHex((char)source[i + 1].Value) * 16 + Uri.FromHex((char)source[i + 2].Value));
+                Emit(new SourceByte(value, first.Start, source[i + 2].End, false));
+                i += 3;
+                changed = true;
+                continue;
+            }
+            if (!percent && first.Value == '\\' && second?.Value == 'u')
             {
                 var high = HexUnit(i + 2);
                 if (high is not null)
@@ -138,12 +191,13 @@ public static class LabHistoryRedactor
                         }
                     }
                     foreach (var item in Utf32AsTextEncoder(point))
-                        decoded.Add(new SourceByte(item, first.Start, last.End, false));
+                        Emit(new SourceByte(item, first.Start, last.End, false));
                     i += count;
+                    changed = true;
                     continue;
                 }
             }
-            if (first.Value == '\\' && second is not null)
+            if (!percent && first.Value == '\\' && second is not null)
             {
                 var escaped = (char)second.Value.Value switch
                 {
@@ -153,12 +207,13 @@ public static class LabHistoryRedactor
                 };
                 if (escaped != 0)
                 {
-                    decoded.Add(new SourceByte(escaped, first.Start, second.Value.End, false));
+                    Emit(new SourceByte(escaped, first.Start, second.Value.End, false));
                     i += 2;
+                    changed = true;
                     continue;
                 }
             }
-            decoded.Add(new SourceByte(form && first.RawPlus ? (byte)' ' : first.Value, first.Start, first.End, false));
+            Emit(new SourceByte(form && first.RawPlus ? (byte)' ' : first.Value, first.Start, first.End, false));
             i++;
         }
         return decoded;
@@ -166,20 +221,12 @@ public static class LabHistoryRedactor
 
     internal static string RedactConfigured(string value, params string[] secrets)
     {
-        if (!secrets.Any(s => !string.IsNullOrEmpty(s))) return value;
+        var knownSecrets = secrets.Where(s => !string.IsNullOrEmpty(s)).Distinct(StringComparer.Ordinal).ToArray();
+        if (knownSecrets.Length == 0) return value;
         var marks = new int[value.Length + 1];
         var source = CredentialSourceBytes(value);
-        var decoded = new List<List<SourceByte>>();
-        foreach (var form in value.Contains('+') ? new[] { false, true } : new[] { false })
-        {
-            var first = DecodeCredentialBytes(source, form);
-            decoded.Add(first);
-            // A second JSON stage recognizes an escaped backslash introducing a Unicode escape.
-            decoded.Add(DecodeCredentialBytes(first, false));
-        }
-        var forms = decoded.Select(form => (Bytes: form.Select(item => item.Value).ToArray(),
-            Starts: form.Select(item => item.Start).ToArray(), Ends: form.Select(item => item.End).ToArray())).ToArray();
-        foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s)))
+
+        var needles = knownSecrets.SelectMany(secret =>
         {
             var spellings = new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct().ToArray();
             foreach (var spelling in spellings)
@@ -191,23 +238,34 @@ public static class LabHistoryRedactor
                     marks[at + spelling.Length]--;
                 }
             }
-            // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
-            var needles = spellings.Select(Encoding.UTF8.GetBytes).ToArray();
-            foreach (var (bytes, starts, ends) in forms)
+            return spellings.Select(spelling => new CredentialNeedle(Encoding.UTF8.GetBytes(spelling)));
+        }).ToArray();
+
+        foreach (var form in value.Contains('+') ? new[] { false, true } : new[] { false })
+        {
+            var current = source;
+            var stable = false;
+            var lastLayerChanged = false;
+            for (var layer = 0; layer < MaxCredentialDecodeLayers; layer++)
             {
-                foreach (var needle in needles)
+                var percentMatchers = needles.Select(needle => new CredentialNeedleMatcher(needle)).ToArray();
+                var percentDecoded = DecodeCredentialBytes(current, form, percent: true, out var percentChanged,
+                    item => { foreach (var matcher in percentMatchers) matcher.Feed(item, marks); });
+                current = percentDecoded;
+
+                var jsonMatchers = needles.Select(needle => new CredentialNeedleMatcher(needle)).ToArray();
+                var jsonDecoded = DecodeCredentialBytes(current, form, percent: false, out var jsonChanged,
+                    item => { foreach (var matcher in jsonMatchers) matcher.Feed(item, marks); });
+                current = jsonDecoded;
+
+                lastLayerChanged = percentChanged || jsonChanged;
+                if (!lastLayerChanged)
                 {
-                    for (var offset = 0; offset <= bytes.Length - needle.Length;)
-                    {
-                        var relative = bytes.AsSpan(offset).IndexOf(needle);
-                        if (relative < 0) break;
-                        var at = offset + relative;
-                        marks[starts[at]]++;
-                        marks[ends[at + needle.Length - 1]]--;
-                        offset = at + 1;
-                    }
+                    stable = true;
+                    break;
                 }
             }
+            if (!stable && lastLayerChanged) { marks[0]++; marks[value.Length]--; }
         }
         var depth = 0;
         var startIndex = 0;

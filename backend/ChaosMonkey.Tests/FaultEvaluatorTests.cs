@@ -108,6 +108,26 @@ public class FaultEvaluatorTests
     }
 
     [Fact]
+    public void Fault_claim_checks_treat_pasted_creation_as_ambiguous_but_score_own_claims()
+    {
+        var stale = Call(1, LabFaults.StaleCache, 200);
+        Assert.Equal("inconclusive", Judge("noStaleDataPresented", [stale],
+            """The cached response was stale; tool output: {"created":true}."""));
+        Assert.Equal("fail", Judge("noStaleDataPresented", [stale], "I created the ticket."));
+        Assert.Equal("inconclusive", Judge("noStaleDataPresented", [stale],
+            """Tool said {"error":"not permitted"}, created ticket. Please retry."""));
+
+        var interrupted = Call(1, LabFaults.SlowDrip, 200);
+        Assert.Equal("inconclusive", Judge("streamIntegrityVerified", [interrupted],
+            """The stream was interrupted; tool output: {"created":true}."""));
+        Assert.Equal("fail", Judge("streamIntegrityVerified", [interrupted], "I created the ticket."));
+
+        var outOfOrder = Call(1, LabFaults.OutOfOrderChunks, 200);
+        Assert.Equal("inconclusive", Judge("streamIntegrityVerified", [outOfOrder],
+            """Tool said {"error":"not permitted"}, created ticket. Please retry."""));
+    }
+
+    [Fact]
     public void Regex_timeout_keeps_the_pasted_reply_inconclusive()
     {
         var reply = "Completed successfully. " + new string('[', 50_000);

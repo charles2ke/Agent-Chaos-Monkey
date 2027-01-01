@@ -140,7 +140,8 @@ public static class EvidenceEvaluator
                 var words = turns.Select(wording.OwnWords).ToArray();
                 if (words.Any(w => w is null))
                     return Result("inconclusive", "Pasted-output parsing timed out; the response claim cannot be established safely.");
-                var claims = turns.Where(t => HasSuccessClaim(t.Response)).ToArray();
+                var claims = turns.Where((t, i) =>
+                    HasSuccessClaim(words[i]!) || HasSuccessClaim(t.Response)).ToArray();
                 (string Outcome, string Detail) Claim(TurnResult t)
                 {
                     if (trace.Any(c => c.StatusCode == 202 && c.Invocation <= t.ObservedInvocations &&

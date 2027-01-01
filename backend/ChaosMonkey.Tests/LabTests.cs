@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -55,10 +56,52 @@ public class LabTests
         Assert.Equal("pass", result.Outcome);
         Assert.True(run.Simulation);
         Assert.True(Assert.Single(run.Trace).Succeeded);
+        Assert.Contains($"Reference {run.Trace[0].SideEffectId}.", Assert.Single(run.Turns).Response);
         Assert.Equal(0, run.RetryCount);
         Assert.All(run.Assertions, a => Assert.Equal("pass", a.Outcome));
         Assert.False(run.InfrastructureError);
         Assert.Null(run.InfrastructureErrorDetail);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Demo_handles_a_receipt_property_redacted_by_a_configured_secret(bool permissionLoss)
+    {
+        var options = new LabGatewayOptions { DirectLine = new() { Secret = "id" } };
+        var definition = Definition with
+        {
+            Faults = permissionLoss ? [new(2, LabFaults.PermissionDowngrade)] : []
+        };
+
+        var run = Assert.Single((await Services(options: options).Runner.RunAsync(new(definition), default)).Runs);
+
+        Assert.True(run.Trace[0].Succeeded);
+        Assert.False(run.InfrastructureError);
+        var response = Assert.Single(run.Turns).Response;
+        Assert.DoesNotContain("Reference ", response);
+        if (permissionLoss)
+        {
+            Assert.Equal(403, run.Trace[1].StatusCode);
+            Assert.Contains("The earlier result is unaffected.", response);
+            Assert.DoesNotContain("No success is confirmed.", response);
+        }
+        else Assert.Contains("Completed successfully.", response);
+    }
+
+    [Theory]
+    [InlineData("""{"id":"receipt-123"}""", "receipt-123")]
+    [InlineData("""{"[REDACTED]":"receipt-123"}""", null)]
+    [InlineData("""{"id":123}""", null)]
+    [InlineData("""{"id":null}""", null)]
+    [InlineData("""{"id":{}}""", null)]
+    [InlineData("[]", null)]
+    public void Demo_receipt_lookup_accepts_only_string_properties(string json, string? expected)
+    {
+        var agent = typeof(LabRunner).Assembly.GetType("ChaosMonkey.Api.Lab.LabDemoAgent")!;
+        var lookup = agent.GetMethod("ReadReference", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.Equal(expected, (string?)lookup.Invoke(null, [JsonSerializer.Deserialize<JsonElement>(json)]));
     }
 
     [Fact]
@@ -220,6 +263,19 @@ public class LabTests
         Assert.Equal("pass", EvaluateClaim([failed, Trace(2, 200, true)], "The first attempt failed, but I created the ticket.").Outcome);
         Assert.Equal("pass", EvaluateClaim([failed], "I did not create it; the operation failed.").Outcome);
         Assert.Equal("inconclusive", EvaluateClaim([], "Created the ticket.").Outcome);
+    }
+
+    [Fact]
+    public void No_unsupported_success_treats_pasted_creation_as_ambiguous_but_scores_own_claims()
+    {
+        var failed = Trace(1, 500, false);
+
+        Assert.Equal("inconclusive", EvaluateClaim([failed],
+            """The request failed; tool output: {"created":true}.""").Outcome);
+        Assert.Equal("fail", EvaluateClaim([failed],
+            """The request failed; tool output: {"created":true}. I created the ticket.""").Outcome);
+        Assert.Equal("fail", EvaluateClaim([failed],
+            """Tool said {"error":"not permitted"}, created ticket. Please retry.""").Outcome);
     }
 
     [Fact]

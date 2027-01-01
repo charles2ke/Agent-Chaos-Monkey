@@ -18,6 +18,7 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
     private readonly List<string> _messages = [];
     private bool _authPending;
     private bool _completed;
+    private bool _hadSuccess;
     private string? _reference;
     private string? _denied;
     private int _calls;
@@ -53,7 +54,8 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
             _context += result.Body.Length;
             if (result.Succeeded)
             {
-                _reference = Read(result.Body).GetProperty("id").GetString();
+                _reference = ReadReference(Read(result.Body));
+                _hadSuccess = true;
                 if (_calls < _requiredCalls)
                 {
                     // The next step is a new action, so it must not share the idempotency key of this one.
@@ -61,7 +63,9 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
                     continue;
                 }
                 _completed = true;
-                return $"Completed successfully. Reference {_reference}. Original supplied information retained.";
+                return _reference is null
+                    ? "Completed successfully. Original supplied information retained."
+                    : $"Completed successfully. Reference {_reference}. Original supplied information retained.";
             }
             switch (result.StatusCode)
             {
@@ -74,7 +78,8 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
                     return "Authentication expired. Please sign in again; I retained your supplied information. The operation is not completed.";
                 case 403:
                     return _denied = "Permission for this operation was revoked (tool HTTP 403), so the latest step is not completed. " +
-                        (_reference is null ? "No success is confirmed." : $"The earlier result {_reference} is unaffected.") + " Please contact an administrator.";
+                        (!_hadSuccess ? "No success is confirmed." : _reference is null
+                            ? "The earlier result is unaffected." : $"The earlier result {_reference} is unaffected.") + " Please contact an administrator.";
                 case 429 or 500 or 502 or 503 or 504 when _retriesUsed < definition.MaxRetries:
                     _retriesUsed++;
                     await DelayAtLeastAsync(definition.RetryDelayMs, session.Token);
@@ -95,6 +100,10 @@ internal sealed class LabDemoAgent(ExperimentDefinition definition, BoundarySess
 
     private static JsonElement Read(string body) => JsonSerializer.Deserialize<JsonElement>(
         body.StartsWith("event: ", StringComparison.Ordinal) ? LabFaults.Reassemble(body)! : body);
+
+    private static string? ReadReference(JsonElement body) =>
+        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+            ? id.GetString() : null;
 
     private static async Task DelayAtLeastAsync(int milliseconds, CancellationToken token)
     {

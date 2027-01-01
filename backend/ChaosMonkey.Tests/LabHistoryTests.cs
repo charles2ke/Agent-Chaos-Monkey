@@ -107,6 +107,26 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public void Nested_percent_secret_is_redacted_from_recorded_history_and_annotations()
+    {
+        const string nested = "prefix-operator%252Dkey-000001-suffix";
+        const string expected = "prefix-[REDACTED]-suffix";
+        var history = Store();
+        history.Record(Result(1, "inconclusive", Healthy with { Scenario = nested }), Ada);
+
+        var record = history.Find(Key(Records(List(history))[0]))!;
+        var annotation = history.Annotate(record, new("pass", nested), Ada)!;
+
+        Assert.Equal(expected, annotation.Note);
+        var returned = Assert.Single(Records(List(history)));
+        Assert.Equal(expected, Entry(returned).GetProperty("definition").GetProperty("scenario").GetString());
+        Assert.Equal(expected, returned.GetProperty("annotations")[0].GetProperty("note").GetString());
+        var persisted = string.Join("", Directory.GetFiles(_folder, "*.json").Select(File.ReadAllText));
+        Assert.DoesNotContain(Admin, persisted);
+        Assert.DoesNotContain(nested, persisted);
+    }
+
+    [Fact]
     public void Runtime_redactor_masks_nested_unicode_escape_with_source_boundaries()
     {
         var redactor = new LabRedactor(["operator-key-000001"]);

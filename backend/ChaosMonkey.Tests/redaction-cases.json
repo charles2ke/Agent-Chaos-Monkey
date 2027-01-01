@@ -166,6 +166,31 @@
       "input": "a\\fb\\nc\\rd\\te",
       "secrets": ["a\fb\nc\rd\te"],
       "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-key%252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-team+access%255C%2522%252Bkey-suffix",
+      "secrets": ["team access\"+key"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "😀prefix-%25F0%259F%2594%2591%252Fvalue-suffix🚀",
+      "secrets": ["🔑/value"],
+      "output": "😀prefix-[REDACTED]-suffix🚀"
+    },
+    {
+      "input": "prefix-key%2525252525252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-key%25252525252525252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "[REDACTED]"
     }
   ],
   "identifiers": [
