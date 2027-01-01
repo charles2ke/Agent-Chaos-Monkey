@@ -121,6 +121,24 @@ public class LabStreamingTests
         await gateway.CloseAsync(session);
     }
 
+    [Theory]
+    [InlineData("application/json, text/event-stream;q=0", "application/json")]
+    [InlineData("application/json", "application/json")]
+    [InlineData("application/json, TEXT/Event-Stream;q=0.5", "text/event-stream")]
+    public async Task Http_callback_streams_only_to_callers_that_accept_server_sent_events(string accept, string expected)
+    {
+        await using var app = await StartHost();
+        using var client = app.GetTestClient();
+        var session = Open(app);
+
+        using var request = Request(session);
+        request.Headers.Accept.ParseAdd(accept);
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(expected, response.Content.Headers.ContentType!.MediaType);
+        await app.Services.GetRequiredService<LabGateway>().CloseAsync(session);
+    }
+
     [Fact]
     public async Task Websocket_limits_connections_messages_and_escaped_markers()
     {

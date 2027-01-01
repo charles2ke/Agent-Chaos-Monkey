@@ -191,6 +191,9 @@ export class ApiError extends Error {
   }
 }
 
+/** Lets a caller that can ask for less tell an oversized answer from other failures. */
+export class ResponseTooLargeError extends Error {}
+
 /** Calls a Laboratory endpoint and returns its unvalidated JSON, or undefined for an empty answer. */
 export async function labRequest(
   path: string,
@@ -224,7 +227,7 @@ export async function labRequest(
               : `Request failed ${status}. Check endpoint configuration and backend logs.`,
       )
     }
-    if (text.length > maxLength) throw new Error('The response exceeds the safe display limit')
+    if (text.length > maxLength) throw new ResponseTooLargeError('The response exceeds the safe display limit')
     return text ? JSON.parse(text) : undefined
   } catch (caught) {
     if (timeout.aborted && !signal?.aborted)

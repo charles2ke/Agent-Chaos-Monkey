@@ -7,7 +7,7 @@ import type { Assertion, ExecutionSource, ExperimentDefinition, LabResult, Saved
 import { simulateLab } from '../labSimulation'
 import { teamApi } from '../teamLab'
 import type { Readiness } from '../teamLab'
-import { maxTrials } from '../trials'
+import { completeTrial, maxTrials } from '../trials'
 import { useTeamHistory } from '../useTeamHistory'
 import { AgentProfileHint, AgentProfileOptions } from './AgentProfiles'
 import { ReviewQueue } from './ReviewQueue'
@@ -213,6 +213,9 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
           if (controller.signal.aborted) break
         }
         const next = await runOnce(validated, controller.signal)
+        // The offline simulation is complete by construction; only a backend report can arrive with parts missing.
+        const reported = validated.transport !== 'simulation' || backendSimulation
+        if (planned > 1 && reported && !completeTrial(validated, next)) throw new Error('A trial report is missing or repeats a configured assertion or matrix cell, so it was not counted.')
         results.push(next); remember(next)
         if (next.runs.some(run => run.infrastructureError)) {
           stopped = 'infrastructure-error'
@@ -443,6 +446,7 @@ export function LaboratoryPage({ agentProfiles = [], onAccessGranted }: { agentP
       {result && <section className="lab-card lab-results" aria-label="Evidence report">
         <h3>03 / Evidence report <span className={`lab-outcome lab-outcome--${result.outcome === 'fail' ? 'fail' : result.runs.some(run => run.infrastructureError) || (trialReport?.stopped && trialReport.results.some(item => item.id === result.id) && result.outcome === 'pass') ? 'inconclusive' : result.outcome}`}>{result.outcome === 'fail' ? 'fail' : result.runs.some(run => run.infrastructureError) || (trialReport?.stopped && trialReport.results.some(item => item.id === result.id) && result.outcome === 'pass') ? 'incomplete' : result.outcome}</span></h3>
         <p>{result.definition.name} · {result.definition.agentVersion || 'unversioned'} · evaluator evidence v1</p>
+        {(trialReport?.results ?? [result]).some(item => item.sharedHistoryRecorded === false) && <p role="alert" className="lab-error">The server could not confirm that this evidence was saved to the shared history. Export anything you need to keep and ask an administrator to check the history storage.</p>}
         <div className="lab-run-grid">{result.runs.map(run => <article className="lab-run" key={run.id}>
           <h4>{run.label}</h4><strong>{run.simulation ? 'SIMULATED' : 'LIVE / OBSERVATION REQUIRED'} · {run.outcome}</strong>
           {run.infrastructureError && run.infrastructureErrorDetail && <p className="lab-hint">Infrastructure error: {redact(run.infrastructureErrorDetail, secrets)}</p>}

@@ -95,14 +95,11 @@ export function useTeamHistory(enabled: boolean): TeamState {
   }, [fail, store])
   useEffect(() => {
     if (!enabled) return
+    // Going through reload() hands this request's outcome to a caller whose refresh it supersedes.
     let active = true
-    const request = ++latest.current
-    void teamApi.history().then(
-      history => { if (active && request === latest.current) store(history, '') },
-      caught => { if (active && request === latest.current) fail(caught) },
-    )
+    queueMicrotask(() => { if (active) void reload() })
     return () => { active = false; clear() }
-  }, [enabled, clear, fail, store])
+  }, [enabled, clear, reload])
   return { ...state, loading: refreshing || enabled && !state.history && !state.error, loadingMore, reload, loadMore }
 }
 

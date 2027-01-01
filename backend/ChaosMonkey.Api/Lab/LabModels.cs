@@ -39,7 +39,12 @@ public sealed record SavedTest(ExperimentDefinition Definition);
 public sealed record LabSuiteRequest(SavedTest[] Tests);
 public sealed record LabSuiteResult(LabResult[] Results, string Outcome);
 public sealed record LabResult(string Id, DateTimeOffset StartedAt, ExperimentDefinition Definition,
-    string Outcome, LabRun[] Runs);
+    string Outcome, LabRun[] Runs)
+{
+    /// <summary>False when shared history is on but this result could not be saved to it; otherwise left out.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SharedHistoryRecorded { get; init; }
+}
 public sealed record FaultEvidence(int Invocation, string Mode, string State, string Detail)
 {
     public string Connector { get; init; } = "";

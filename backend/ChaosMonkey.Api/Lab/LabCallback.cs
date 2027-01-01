@@ -44,7 +44,9 @@ internal static class LabCallback
             }
             await SendAsync(LabFaults.Frame(chunk), token);
         }
-        var streams = http.Request.Headers.Accept.ToString().Contains(EventStream, StringComparison.OrdinalIgnoreCase);
+        // A quality of zero refuses a media type, so naming it is not enough.
+        var streams = http.Request.GetTypedHeaders().Accept.Any(accept =>
+            accept.MediaType.Equals(EventStream, StringComparison.OrdinalIgnoreCase) && accept.Quality is null or > 0);
         try
         {
             var result = await session.CallAsync(call, http.RequestAborted, streams ? StreamAsync : null);

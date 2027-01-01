@@ -522,6 +522,33 @@ for (const newerFails of [false, true]) {
   })
 }
 
+test('a key change during a decision does not leave the review queue busy', async ({ page }) => {
+  const server = await mockServer(page, { holdAnnotation: true })
+  await openLaboratory(page)
+  await useKey(page)
+  await queue(page).getByLabel('Decision').selectOption('unclear')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+  await server.annotationRequestStarted
+
+  await page.getByLabel('Team access key (memory only)').fill(`${teamKey} edited`)
+  let held = false
+  let postWriteStarted!: () => void
+  const postWrite = new Promise<void>(resolve => { postWriteStarted = resolve })
+  await page.route('**/api/lab/history?*', route => {
+    if (held) return route.fallback()
+    held = true
+    postWriteStarted()
+  })
+  server.releaseAnnotation()
+  await postWrite
+  await page.getByLabel('Team access key (memory only)').fill(teamKey)
+  await page.getByRole('button', { name: 'Use key' }).click()
+
+  // The reload that the newer request superseded must not leave the page loading.
+  await expect(queue(page).getByText(/Earlier decisions/)).toBeVisible()
+  await expect(queue(page).getByRole('button', { name: 'Save decision' })).toBeEnabled()
+})
+
 test('pagination reaches older records after deletion and a fully invalid page', async ({ page }) => {
   const records = Array.from({ length: 205 }, (_, index) =>
     index >= 105 ? { ...record(index + 1, [100]), surprise: true } :
@@ -885,7 +912,7 @@ test('a user assertion named like the whole-run row keeps separate statistics', 
       ...simulated, definition, outcome: 'fail',
       runs: [{
         ...run, label: 'Single run', outcome: 'fail',
-        assertions: [{ ...run.assertions[0], id: '(whole run)', outcome: 'fail' }],
+        assertions: run.assertions.map((assertion, index) => index === 0 ? { ...assertion, outcome: 'fail' } : assertion),
         findings: [{ severity: 'critical', title: 'Uncovered finding', detail: 'Unexpected critical result', evidence: [] }],
       }],
     } })
@@ -1287,6 +1314,81 @@ test('failed trace judging cannot reuse a cancelled passing trial as its baselin
   })
   expect(baseline).toBeUndefined()
   expect(runs).toBe(3)
+})
+
+test('an unclear decision stays in the review queue until somebody settles it', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  await openLaboratory(page)
+
+  await queue(page).getByLabel('Decision').selectOption('unclear')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+
+  await expect(queue(page).getByText(/Earlier decisions/)).toBeVisible()
+  await expect(queue(page).getByRole('button', { name: 'Save decision' })).toBeVisible()
+  await queue(page).getByLabel('Decision').selectOption('fail')
+  await queue(page).getByRole('button', { name: 'Save decision' }).click()
+  await expect(queue(page).getByRole('button', { name: 'Save decision' })).toHaveCount(0)
+})
+
+test('oversized history and labelled-case responses are read again in smaller parts', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  const padding = ' '.repeat(10_000_001)
+  const limits: string[] = []
+  await page.route('**/api/lab/history?*', route => {
+    const limit = new URL(route.request().url()).searchParams.get('limit')!
+    limits.push(`history ${limit}`)
+    return Number(limit) > 25 ? route.fulfill({ contentType: 'application/json', body: padding }) : route.fallback()
+  })
+  const tests = Array.from({ length: 60 }, (_, index) => ({ id: `labelled-${index}`, name: `Case ${index}`, definition: undecided, baselineOutcome: 'fail' }))
+  await page.route('**/api/lab/history/labelled-cases?*', route => {
+    const query = new URL(route.request().url()).searchParams
+    const limit = Number(query.get('limit'))
+    const offset = Number(query.get('offset'))
+    limits.push(`cases ${limit}@${offset}`)
+    return limit > 25 ? route.fulfill({ contentType: 'application/json', body: padding })
+      : route.fulfill({ json: { schemaVersion: 1, tests: tests.slice(offset, offset + limit) } })
+  })
+
+  await openLaboratory(page)
+  await expect(team(page).getByText(/Showing 5 of 5 records/)).toBeVisible()
+  await queue(page).getByRole('button', { name: 'Add labelled cases to the local suite' }).click()
+
+  await expect(queue(page).getByText(/Added 60 cases to the saved regression tests/)).toBeVisible()
+  expect(limits).toContain('history 25')
+  expect(limits.filter(item => item.startsWith('cases'))).toEqual(['cases 100@0', 'cases 50@0', 'cases 25@0', 'cases 25@25', 'cases 25@50'])
+})
+
+test('a trial with a missing assertion result is not counted', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  await page.route('**/api/lab/run', route => {
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: { ...result, runs: result.runs.map(run => ({ ...run, simulation: false, assertions: run.assertions.slice(1) })) } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('spinbutton', { name: 'Trials', exact: true }).fill('3')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  await expect(page.getByRole('alert')).toContainText('so it was not counted')
+  await expect(page.getByRole('region', { name: 'Trial results' })).toHaveCount(0)
+})
+
+test('a result that did not reach the shared history says so', async ({ page }) => {
+  await mockServer(page, { protectedServer: false })
+  await page.route('**/api/lab/run', route => {
+    const { definition } = route.request().postDataJSON()
+    const result: LabResult = { ...simulateLab({ ...definition, transport: 'simulation' }), definition }
+    return route.fulfill({ json: { ...result, sharedHistoryRecorded: false } })
+  })
+
+  await openLaboratory(page)
+  await page.getByLabel('Agent endpoint', { exact: true }).fill('https://agent.example/run')
+  await page.getByRole('button', { name: 'Run laboratory experiment' }).click()
+
+  await expect(page.getByRole('region', { name: 'Evidence report' }).getByRole('alert'))
+    .toContainText('could not confirm that this evidence was saved')
 })
 
 test('labelled cases accept large responses and incompatible score layouts are not compared', async ({ page }) => {

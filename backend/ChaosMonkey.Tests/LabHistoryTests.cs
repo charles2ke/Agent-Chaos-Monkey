@@ -189,6 +189,8 @@ public sealed class LabHistoryTests : IDisposable
         Assert.True(open.GetProperty("baseline").GetBoolean());
         Assert.Equal("inconclusive", Entry(open).GetProperty("outcome").GetString());
         Assert.Equal(("fail", "ada"), (open.GetProperty("annotations")[0].GetProperty("decision").GetString(), open.GetProperty("annotations")[0].GetProperty("author").GetString()));
+        Assert.Empty((await viewer.GetFromJsonAsync<JsonElement>("/api/lab/history/labelled-cases?limit=0&offset=1")).GetProperty("tests").EnumerateArray());
+        Assert.Single((await viewer.GetFromJsonAsync<JsonElement>("/api/lab/history/labelled-cases?limit=500&offset=-1")).GetProperty("tests").EnumerateArray());
         var labelled = (await viewer.GetFromJsonAsync<JsonElement>("/api/lab/history/labelled-cases")).GetProperty("tests")[0];
         Assert.Equal(("fail", $"labelled-{open.GetProperty("experiment").GetString()}"), (labelled.GetProperty("baselineOutcome").GetString(), labelled.GetProperty("id").GetString()));
 
@@ -536,6 +538,9 @@ public sealed class LabHistoryTests : IDisposable
 
         var labelled = JsonSerializer.SerializeToElement(history.LabelledCases(), Json).GetProperty("tests")
             .EnumerateArray().ToArray();
+        var parts = new[] { 0, 4 }.SelectMany(offset => JsonSerializer.SerializeToElement(history.LabelledCases(4, offset), Json)
+            .GetProperty("tests").EnumerateArray()).Select(item => item.GetRawText());
+        Assert.Equal(labelled.Select(item => item.GetRawText()), parts);
         foreach (var testCase in cases)
         {
             var entry = Assert.Single(labelled, item => item.GetProperty("name").GetString() == testCase.Name);
@@ -550,13 +555,17 @@ public sealed class LabHistoryTests : IDisposable
     public void Damaged_files_and_a_failing_disk_do_not_cost_results()
     {
         var history = Store();
-        history.Record(Result(1), Ada);
+        var saved = Result(1);
+        Assert.Same(saved, history.Record(saved, Ada));
+        Assert.DoesNotContain("sharedHistoryRecorded", JsonSerializer.Serialize(saved, Json));
         File.WriteAllText(Path.Combine(_folder, $"r-{0:x16}-{new string('0', 32)}.json"), "{");
         Assert.Single(Records(List(history)));
 
         Directory.Delete(_folder, recursive: true);
         var result = Result(2);
-        Assert.Same(result, history.Record(result, Ada));
+        var unrecorded = history.Record(result, Ada);
+        Assert.Equal(result with { SharedHistoryRecorded = false }, unrecorded);
+        Assert.Contains("\"sharedHistoryRecorded\":false", JsonSerializer.Serialize(unrecorded, Json));
         Assert.False(Directory.Exists(_folder));
     }
 

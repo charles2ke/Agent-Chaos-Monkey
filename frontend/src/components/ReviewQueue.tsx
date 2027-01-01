@@ -22,14 +22,17 @@ export function ReviewQueue({ team, secrets, onAddTests }: { team: TeamState; se
   const { heading, busy, message, error, act } = useTeamAction(team, secrets)
   if (!team.history) return null
   const { caller, records } = team.history
-  const open = records.filter(record => record.entry.outcome === 'inconclusive' && !record.annotations.length)
-  const reviewed = records.filter(record => record.annotations.length)
+  // "Unclear" settles nothing, so the record stays open until someone decides pass or fail.
+  const undecided = (record: TeamRecord) => (record.annotations.at(-1)?.decision ?? 'unclear') === 'unclear'
+  const open = records.filter(record => record.entry.outcome === 'inconclusive' && undecided(record))
+  const reviewed = records.filter(record => record.annotations.length && !open.includes(record))
   const title = (record: TeamRecord) => `${redact(record.entry.definition.name, secrets)}, ${formatTime(record.entry.startedAt)}`
+  const notes = (record: TeamRecord) => record.annotations.map(note => <p key={note.id}><b>{note.decision}</b>{note.note && <> — {redact(note.note, secrets)}</>}<small>{note.author} · <time dateTime={note.createdAt}>{formatTime(note.createdAt)}</time></small></p>)
 
   return (
     <section className="lab-card" aria-label="Review queue">
       <h3 ref={heading} tabIndex={-1}>07 / Review queue</h3>
-      <p className="lab-hint">Inconclusive team runs that nobody has judged yet. Pass: the agent did what the scenario requires. Fail: it did not. Unclear: the response does not settle it.</p>
+      <p className="lab-hint">Inconclusive team runs that nobody has settled yet. Pass: the agent did what the scenario requires. Fail: it did not. Unclear: the response does not settle it.</p>
       {error && <p role="alert" className="lab-error">{error}</p>}
       {message && <p role="status">{message}</p>}
       <div className="lab-actions">
@@ -44,7 +47,8 @@ export function ReviewQueue({ team, secrets, onAddTests }: { team: TeamState; se
         <h5>Redacted response</h5>
         {record.review ? <p className="lab-response">{redact(record.review.response, secrets) || 'The server kept no response text for this run.'}</p> : <p>The server has no response for this run, so there is nothing to judge it by.</p>}
         {record.review && <><h5>Undecided assertions and undelivered faults</h5>{record.review.undecided.length ? <ul>{record.review.undecided.map(item => <li key={item.id}><strong>{item.id}</strong> — {redact(item.detail, secrets)}</li>)}</ul> : <p>None recorded.</p>}</>}
-        {canEdit(caller.role) && <DecisionForm disabled={busy || team.loading || team.loadingMore} onSave={(decision, note) => void act(async () => {
+        {record.annotations.length > 0 && <><h5>Earlier decisions</h5>{notes(record)}</>}
+        {canEdit(caller.role) && <DecisionForm key={record.annotations.length} disabled={busy || team.loading || team.loadingMore} onSave={(decision, note) => void act(async () => {
           const safeNote = redact(note, secrets)
           if (safeNote.length > 2000) throw new Error('The redacted note exceeds 2000 characters; shorten it before saving.')
           await teamApi.annotate(record.key, decision, safeNote)
@@ -53,7 +57,7 @@ export function ReviewQueue({ team, secrets, onAddTests }: { team: TeamState; se
       </article>)}</div>
       {reviewed.length > 0 && <><h4>Reviewed</h4>{reviewed.map(record => <div className="lab-saved" key={record.key}><div>
         <strong>{title(record)}</strong>
-        {record.annotations.map(note => <p key={note.id}><b>{note.decision}</b>{note.note && <> — {redact(note.note, secrets)}</>}<small>{note.author} · <time dateTime={note.createdAt}>{formatTime(note.createdAt)}</time></small></p>)}
+        {notes(record)}
       </div></div>)}</>}
     </section>
   )

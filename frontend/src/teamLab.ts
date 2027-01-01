@@ -1,4 +1,4 @@
-import { labRequest } from './api'
+import { labRequest, ResponseTooLargeError } from './api'
 import { absent, boolean, choice, list, number, object, outputText, text, timestamp, validateHistory, validateResult, validateTests } from './lab'
 import type { HistoryEntry, LabResult, SavedTest } from './lab'
 
@@ -86,12 +86,39 @@ export function validateTraceImport(value: unknown): { test: SavedTest; notes: s
 }
 
 const history = '/api/lab/history'
+const maxPageLength = 10_000_000
+/** Long definitions can make a full page too large to accept, so the same records are then asked for in smaller pages. */
+async function sizedRequest(path: (limit: number) => string, limit: number): Promise<{ body: unknown; limit: number }> {
+  for (;;) {
+    try { return { body: await labRequest(path(limit), { maxLength: maxPageLength }), limit } }
+    catch (caught) {
+      if (!(caught instanceof ResponseTooLargeError) || limit === 1) throw caught
+      limit = Math.floor(limit / 2)
+    }
+  }
+}
+async function labelledCases(): Promise<SavedTest[]> {
+  const tests = new Map<string, SavedTest>()
+  // The server offers at most 100 cases. A review saved between two pages can repeat one, so they are kept by id.
+  for (let offset = 0, size = 100; offset < 100;) {
+    const page = await sizedRequest(limit => `${history}/labelled-cases?limit=${limit}&offset=${offset}`, size)
+    const added = validateTests(page.body, 'server')
+    for (const test of added) tests.set(test.id, test)
+    if (added.length < page.limit) break
+    offset += page.limit
+    size = page.limit
+  }
+  return [...tests.values()]
+}
 export const teamApi = {
   readiness: async () => validateReadiness(await labRequest('/api/health/ready')),
   /** Any protected endpoint tells a valid key from a wrong one. */
   checkAccess: async () => { await labRequest('/api/lab/capabilities') },
-  history: async (cursor: string | null = null) => validateTeamHistory(await labRequest(
-    `${history}?limit=${historyLimit}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`, { maxLength: 10_000_000 })),
+  history: async (cursor: string | null = null) => {
+    const page = await sizedRequest(limit =>
+      `${history}?limit=${limit}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`, historyLimit)
+    return validateTeamHistory(page.body, page.limit)
+  },
   importHistory: async (entries: HistoryEntry[]) => {
     const r = object(await labRequest(`${history}/import`, { method: 'POST', body: { schemaVersion: 1, history: entries } }), ['imported', 'skipped'])
     return { imported: number(r.imported, 100), skipped: number(r.skipped, 100) }
@@ -100,7 +127,7 @@ export const teamApi = {
   annotate: async (key: string, decision: Decision, note: string) =>
     validateAnnotation(await labRequest(`${history}/${key}/annotations`, { method: 'POST', body: { decision, note } })),
   remove: async (key: string) => { await labRequest(`${history}/${key}`, { method: 'DELETE' }) },
-  labelledCases: async () => validateTests(await labRequest(`${history}/labelled-cases`, { maxLength: 10_000_000 }), 'server'),
+  labelledCases,
   importTrace: async (trace: unknown) => validateTraceImport(await labRequest('/api/lab/traces/import', { method: 'POST', body: trace })),
   shadow: async (trace: unknown): Promise<LabResult> =>
     validateResult(await labRequest('/api/lab/shadow', { method: 'POST', body: { trace }, timeoutMs: 180_000 })),

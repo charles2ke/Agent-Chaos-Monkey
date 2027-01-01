@@ -121,6 +121,10 @@ public static class LabTraces
             yield return "operationSucceeded is only supported for 2xx responses other than 202 and 207.";
         if (call.StartedAt is null) yield return "startedAt is required.";
         if (call.DurationMs is not (>= 0 and <= 10_000_000)) yield return "durationMs must be 0..10000000.";
+        // The end of a call is calculated in its own offset and compared in UTC, so both have to exist.
+        else if (call.StartedAt is { } start &&
+                 (DateTime.MaxValue - (start.DateTime > start.UtcDateTime ? start.DateTime : start.UtcDateTime)).TotalMilliseconds < call.DurationMs)
+            yield return "startedAt plus durationMs is beyond the last supported date.";
         if (new[] { call.SideEffectId, call.SessionId, call.LogicalOperationId }.Any(id => id?.Length > 1000))
             yield return "sideEffectId, sessionId and logicalOperationId must not exceed 1000 characters.";
     }

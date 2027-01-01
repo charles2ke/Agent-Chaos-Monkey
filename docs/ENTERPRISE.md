@@ -93,13 +93,16 @@ definition, outcome and score, redacted by the same rules as a browser export; i
 | Route | Role | Purpose |
 | --- | --- | --- |
 | `GET /api/lab/history?limit=100` | viewer | Newest records with author, baseline and review decisions (up to 1000) |
-| `GET /api/lab/history/labelled-cases` | viewer | Reviewed runs as a suite, to be run as regression tests |
+| `GET /api/lab/history/labelled-cases` | viewer | Reviewed runs as a suite, to be run as regression tests (up to 100; `limit` and `offset` read it in parts) |
 | `POST /api/lab/history/import` | editor | Add exported records |
 | `PUT /api/lab/history/{key}/baseline` | editor | Make a record the baseline of its definition |
 | `POST /api/lab/history/{key}/annotations` | editor | Judge an inconclusive run as `pass`, `fail` or `unclear`, with a note |
 | `DELETE /api/lab/history/{key}` | admin | Delete a record for everyone |
 
-A decision is stored next to the record; the recorded outcome never changes.
+A decision is stored next to the record; the recorded outcome never changes. A run whose latest decision is `unclear`
+stays in the review queue.
+When a run or shadow result can't be saved, for example because the volume is full, the response still carries the
+result and adds `"sharedHistoryRecorded": false`, and Laboratory shows a warning.
 Labelled cases use a stable experiment ID, so a later review of the same experiment updates its case when imported again.
 Cases imported with the older record-based IDs need to be removed from a local suite once to avoid duplicates.
 For older records, pass the response's `nextCursor` as the `cursor` query parameter until it is null.

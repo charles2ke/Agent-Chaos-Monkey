@@ -88,8 +88,11 @@ The stack generates the key, and every API call except the health checks needs i
   that into the `X-Api-Key` header. The API checks the key; the UI's static files are not protected by it. If you
   mistype the key, API calls return 401: open a new private window and sign in again.
 - **Scripts:** send `X-Api-Key`, as above.
-- **Agents that call the tool gateway back:** they send their run's own token in an `Authorization` header, which
-  passes through unchanged.
+- **Agents that call the tool gateway back:** this template does not enable live agent transports. It leaves the
+  Laboratory gateway off and sets no public callback URL or agent allowlist, so you first have to add
+  `LabGateway__Enabled`, `LabGateway__PublicBaseUrl` (the stack's HTTPS URL) and the allowed agent endpoints to the
+  task's environment (see [Opt-in gateway integration](../README.md#opt-in-gateway-integration)). The callbacks then
+  send their run's own token in an `Authorization` header, which passes through CloudFront unchanged.
 
 To change the key, store a new one and restart the task:
 

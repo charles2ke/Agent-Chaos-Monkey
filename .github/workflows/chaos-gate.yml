@@ -63,6 +63,10 @@ on:
         type: string
         required: false
         default: 'true'
+    secrets:
+      CHAOS_API_KEY:
+        description: 'Access key (editor role) for an API that requires one.'
+        required: false
     outputs:
       outcome:
         description: 'Overall suite outcome.'
@@ -119,6 +123,8 @@ jobs:
       - name: Run Chaos Monkey suite
         id: chaos
         uses: charles2ke/agent-chaos-monkey@v1
+        env:
+          CHAOS_API_KEY: ${{ secrets.CHAOS_API_KEY }}
         with:
           suite: ${{ inputs.suite }}
           baseline: ${{ inputs.baseline }}

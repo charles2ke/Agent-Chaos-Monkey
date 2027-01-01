@@ -161,6 +161,14 @@ jobs:
       pull-requests: write
 ```
 
+For an external API that requires an access key, set `start-api: 'false'` and `api-url`, and pass the key as a secret
+of the reusable workflow:
+
+```yaml
+    secrets:
+      CHAOS_API_KEY: ${{ secrets.CHAOS_API_KEY }}
+```
+
 ## Refreshing the committed baseline
 
 The baseline at `examples/baseline/agent-regression-baseline.json` is the raw

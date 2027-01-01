@@ -323,7 +323,10 @@ public sealed class LabHistory
         .SelectMany(s => LabRedactor.CredentialForms(s))
         .Distinct(StringComparer.Ordinal).OrderByDescending(s => s.Length).ToArray();
 
-    /// <summary>Records a finished result and returns it unchanged. A full or unreachable disk never costs the caller the result.</summary>
+    /// <summary>
+    /// Records a finished result and returns it. A full or unreachable disk never costs the caller the result, which is
+    /// then marked so that the caller learns that the shared record may be missing.
+    /// </summary>
     public LabResult Record(LabResult result, EnterpriseCaller caller, string source = "run")
     {
         if (!Enabled) return result;
@@ -335,6 +338,7 @@ public sealed class LabHistory
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _logger.LogError(ex, "Result {Id} could not be added to the shared history.", result.Id);
+            return result with { SharedHistoryRecorded = false };
         }
         return result;
     }
@@ -414,7 +418,7 @@ public sealed class LabHistory
     }
 
     /// <summary>Reviewed inconclusive results as a suite: the latest pass or fail decision per experiment is its expected outcome.</summary>
-    public object LabelledCases()
+    public object LabelledCases(int limit = 100, int offset = 0)
     {
         var records = Files("r-*.json").Where(f => ValidCursor(Path.GetFileName(f)))
             .ToLookup(f => Path.GetFileNameWithoutExtension(f)[^32..]);
@@ -426,7 +430,7 @@ public sealed class LabHistory
                     (Record: records[files.Key].Select(Read<LabHistoryRecord>).FirstOrDefault(), Review: review)))
                 .Where(x => x.Record is not null && x.Review.Decision != "unclear")
                 .GroupBy(x => x.Record!.Experiment).Select(g => g.MaxBy(x => x.Review.CreatedAt))
-                .OrderByDescending(x => x.Review.CreatedAt).Take(100).Select(x => new
+                .OrderByDescending(x => x.Review.CreatedAt).Take(100).Skip(offset).Take(limit).Select(x => new
                 {
                     id = $"labelled-{x.Record!.Experiment}",
                     name = Cut(x.Record.Entry.Definition.Name, 120),
@@ -566,7 +570,9 @@ public static class LabHistoryEndpoints
             cursor is not null && !LabHistory.ValidCursor(cursor)
                 ? Results.BadRequest(new { error = "Invalid history cursor." })
                 : Results.Ok(history.List(http.Caller(), Math.Clamp(limit ?? 100, 1, 1000), cursor)));
-        group.MapGet("/labelled-cases", () => Results.Ok(history.LabelledCases()));
+        // Definitions can be large, so a client can read the same list in smaller parts.
+        group.MapGet("/labelled-cases", (int? limit, int? offset) =>
+            Results.Ok(history.LabelledCases(Math.Clamp(limit ?? 100, 1, 100), Math.Max(offset ?? 0, 0))));
         group.MapPost("/import", (JsonElement body, HttpContext http) =>
         {
             var (imported, skipped, errors) = history.Import(body, http.Caller());

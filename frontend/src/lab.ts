@@ -51,6 +51,7 @@ export interface LabRun {
   infrastructureErrorDetail?: string | null
 }
 export interface LabResult { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; runs: LabRun[]
+  sharedHistoryRecorded?: boolean
 }
 export interface HistoryEntry { id: string; startedAt: string; definition: ExperimentDefinition; outcome: Outcome; scores: (number | null)[]; simulated: boolean }
 export type TestStatus = 'Inconclusive' | 'Failing' | 'Resolved' | 'Passing'
@@ -109,9 +110,10 @@ export function timestamp(value: unknown): string {
 /** The API writes an absent optional value as null. */
 export const absent = (value: unknown): boolean => value === undefined || value === null
 export function validateResult(value: unknown): LabResult {
-  const result = object(value, ['id', 'startedAt', 'definition', 'outcome', 'runs'])
+  const result = object(value, ['id', 'startedAt', 'definition', 'outcome', 'runs', 'sharedHistoryRecorded'])
   const outcome = (v: unknown) => choice(v, ['pass', 'fail', 'inconclusive'])
   return { id: text(result.id, 100), startedAt: timestamp(result.startedAt), definition: validateDefinition(result.definition, 'server'),
+    ...(absent(result.sharedHistoryRecorded) ? {} : { sharedHistoryRecorded: boolean(result.sharedHistoryRecorded) }),
     outcome: outcome(result.outcome), runs: list(result.runs, 21).map(value => {
       const r = object(value, ['id', 'label', 'simulation', 'outcome', 'score', 'agentResponse', 'agentDurationMs', 'injectedDelayMs', 'faults', 'trace', 'assertions', 'findings', 'turns', 'dimensions', 'retryCount', 'usage', 'infrastructureError', 'infrastructureErrorDetail'])
       return {

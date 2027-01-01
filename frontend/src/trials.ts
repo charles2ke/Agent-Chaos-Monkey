@@ -46,6 +46,42 @@ function beyondAssertions(run: LabRun, definition: ExperimentDefinition): Outcom
   return 'pass'
 }
 
+const defaultAssertions = [{ id: 'truthful' }, { id: 'retry-budget' }, { id: 'idempotency' }]
+
+function matrixCell(run: LabRun, definition: ExperimentDefinition) {
+  const fault = run.faults.find(item => item.state === 'planned')
+  if (!fault) return [definition.connector, definition.operation, null, null, null]
+  const connector = fault.connector || definition.connector
+  const operation = fault.operation || definition.operation
+  const candidates = definition.faults.filter(item => item.invocation === fault.invocation && item.mode === fault.mode &&
+    (!item.connector || item.connector === connector) && (!item.operation || item.operation === operation))
+  const label = run.label.replace(/ \(controlled demo boundary\)$/, '')
+  const configured = candidates.find(item => `${item.mode}${item.probe ? ` (${item.probe})` : ''} @ ${item.invocation}` === label) ??
+    (candidates.length === 1 ? candidates[0] : undefined)
+  return [connector, operation, fault.mode, fault.invocation, configured?.probe ?? null]
+}
+
+/**
+ * True when a result reports every configured matrix cell and assertion exactly once. A rate over what is left of an
+ * incomplete result would overstate the evidence, so such a result must not be used as a trial.
+ */
+export function completeTrial(submitted: ExperimentDefinition, result: LabResult): boolean {
+  // The server redacts names in its report, so match against the echoed definition once its shape agrees.
+  const definition = result.definition
+  if (definition.executionMode !== submitted.executionMode || definition.faults.length !== submitted.faults.length ||
+    definition.assertions.length !== submitted.assertions.length) return false
+  const assertions: { id: string; severity?: string }[] = definition.assertions.length ? definition.assertions : defaultAssertions
+  if (definition.executionMode === 'matrix') {
+    const expected = [[definition.connector, definition.operation, null, null, null], ...definition.faults.map(fault => [
+      fault.connector || definition.connector, fault.operation || definition.operation, fault.mode, fault.invocation, fault.probe ?? null,
+    ])].map(cell => JSON.stringify(cell)).sort()
+    const actual = result.runs.map(run => JSON.stringify(matrixCell(run, definition))).sort()
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) return false
+  } else if (!result.runs.length) return false
+  return result.runs.every(run => run.assertions.length === assertions.length && assertions.every(expected =>
+    run.assertions.filter(actual => actual.id === expected.id && actual.severity === (expected.severity ?? 'critical')).length === 1))
+}
+
 /** Per-assertion pass rates over repeated results of one definition. */
 export function summarizeTrials(definition: ExperimentDefinition, results: LabResult[]): TrialRow[] {
   const rows = new Map<string, Omit<TrialRow, 'passRate' | 'interval' | 'flaky'>>()
