@@ -248,6 +248,48 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task Inconclusive_shadow_history_redacts_definition_and_response_suffix()
+    {
+        const string suffix = "abcdefghijklmnopqrstuvwx!tail-value";
+        using var host = new ApiHost(
+            ("LabHistory:Path", _folder),
+            ("Enterprise:ApiKey", Admin),
+            ("Enterprise:Users:0:Name", "vic"),
+            ("Enterprise:Users:0:ApiKey", Viewer),
+            ("Enterprise:Users:1:Name", "ada"),
+            ("Enterprise:Users:1:ApiKey", Editor),
+            ("Enterprise:Users:1:Role", "editor"),
+            ("LabGateway:Operations:0:BearerToken", suffix));
+        using var editor = host.Client(Editor);
+        var body = new
+        {
+            trace = new
+            {
+                schemaVersion = 1,
+                name = $"Laptop {suffix}",
+                scenario = $"Create a ticket with {suffix}",
+                response = $"The ticket status is unknown. suffix:{suffix}",
+                calls = new[] { new { connector = "ServiceNow", operation = "CreateIncident", statusCode = 202, startedAt = "2026-12-01T09:00:00Z", durationMs = 180 } }
+            }
+        };
+
+        var shadow = await Body(await editor.PostAsJsonAsync("/api/lab/shadow", body));
+        Assert.Equal("inconclusive", shadow.GetProperty("outcome").GetString());
+        Assert.DoesNotContain(suffix, shadow.GetProperty("runs")[0].GetProperty("agentResponse").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(suffix, shadow.GetProperty("definition").GetProperty("name").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(suffix, shadow.GetProperty("definition").GetProperty("scenario").GetString(), StringComparison.Ordinal);
+
+        var record = Assert.Single(Records(await editor.GetFromJsonAsync<JsonElement>("/api/lab/history")));
+        Assert.DoesNotContain(suffix, record.GetRawText());
+        Assert.DoesNotContain(suffix, record.GetProperty("review").GetProperty("response").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("!tail-value", record.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("!tail-value", record.GetProperty("review").GetProperty("response").GetString(), StringComparison.Ordinal);
+        var entry = Entry(record);
+        Assert.DoesNotContain(suffix, entry.GetProperty("definition").GetProperty("name").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(suffix, entry.GetProperty("definition").GetProperty("scenario").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Exported_history_is_validated_and_redacted_again_on_import()
     {
         using var host = Host();

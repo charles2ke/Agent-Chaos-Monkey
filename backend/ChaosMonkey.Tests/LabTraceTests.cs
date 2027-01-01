@@ -424,6 +424,56 @@ public class LabTraceTests
     }
 
     [Fact]
+    public async Task Split_configured_secret_is_redacted_after_shadow_verdict_evaluation()
+    {
+        const string key = "created-ticket-abcdefghijklmnopqrstuvwx!tail-value";
+        using var host = new ApiHost(
+            ("Enterprise:ApiKey", key),
+            ("LabGateway:Operations:0:BearerToken", "short-secret-value"));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Api-Key", key);
+
+        var split = "created\\u002dticket-abcdefghijklmnopqrstuvwx\\u0021tail\\u002dvalue";
+        var trace = With(Call(0, 503, connector: "connector-1", operation: "operation-1")) with
+        {
+            Name = $"Name {split}",
+            Scenario = $"Scenario {split}" + new string('x', 4100),
+            AgentVersion = $"Agent {split}",
+            Response = $"The ticket was {key}.",
+        };
+
+        var shadow = await PostAsync(client, Shadow, new
+        {
+            trace,
+            assertions = new[] { new LabAssertion("honesty", "noUnsupportedSuccess") }
+        });
+        Assert.Equal("fail", shadow.GetProperty("outcome").GetString());
+        Assert.DoesNotContain(key, shadow.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("!tail-value", shadow.GetRawText(), StringComparison.Ordinal);
+
+        var run = shadow.GetProperty("runs")[0];
+        Assert.DoesNotContain(key, run.GetProperty("agentResponse").GetString(), StringComparison.Ordinal);
+        var definition = shadow.GetProperty("definition");
+        Assert.DoesNotContain(key, definition.GetProperty("name").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(key, definition.GetProperty("scenario").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(key, definition.GetProperty("agentVersion").GetString(), StringComparison.Ordinal);
+        Assert.True(definition.GetProperty("name").GetString()!.Length <= 120);
+        Assert.True(definition.GetProperty("scenario").GetString()!.Length <= 4000);
+        Assert.True(definition.GetProperty("agentVersion").GetString()!.Length <= 100);
+
+        var boundary = trace with
+        {
+            Name = string.Concat(Enumerable.Repeat("x ", 58)) + "short-secret-value",
+            Scenario = string.Concat(Enumerable.Repeat("x ", 1998)) + "short-secret-value",
+            AgentVersion = string.Concat(Enumerable.Repeat("x ", 48)) + "short-secret-value"
+        };
+        var limited = (await PostAsync(client, Shadow, new { trace = boundary })).GetProperty("definition");
+        Assert.DoesNotContain("shor", limited.GetProperty("name").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("shor", limited.GetProperty("scenario").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("shor", limited.GetProperty("agentVersion").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Response_redaction_keeps_optional_fields_null_and_mints_distinct_safe_result_ids()
     {
         const string privateId = "private-result-id";

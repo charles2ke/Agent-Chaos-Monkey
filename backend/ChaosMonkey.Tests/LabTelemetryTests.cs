@@ -433,6 +433,33 @@ public class LabTelemetryTests
     }
 
     [Fact]
+    public async Task Shadow_spans_scrub_configured_secret_before_generic_redaction()
+    {
+        const string secret = "abcdefghijklmnopqrstuvwx!tail-value";
+        var spans = new List<Activity>();
+        using var listener = Listen(spans);
+        using var host = new ApiHost(
+            ("Enterprise:ApiKey", SharedKey),
+            ("LabGateway:Operations:0:BearerToken", secret));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add(EnterpriseExtensions.ApiKeyHeader, SharedKey);
+        var response = await client.PostAsJsonAsync("/api/lab/shadow", new
+        {
+            trace = new
+            {
+                schemaVersion = 1, name = $"Trace {secret}", scenario = "Create a ticket",
+                response = "The ticket was created.",
+                calls = new[] { new { connector = "CRM", operation = "Create", statusCode = 503, startedAt = Start, durationMs = 180 } }
+            }
+        });
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<LabResult>())!;
+        var tree = Of(result, spans);
+        Assert.Equal("Trace [REDACTED]", tree.Single(span => span.DisplayName == "chaos.experiment").GetTagItem("chaos.experiment.name"));
+        Assert.All(tree, span => Assert.DoesNotContain("!tail-value", Text(span), StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Nothing_happens_without_a_listener()
     {
         var unreadable = new LabResult("id", Start, null!, "fail", null!);

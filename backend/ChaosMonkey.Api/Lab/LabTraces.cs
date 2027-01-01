@@ -62,7 +62,7 @@ public static class LabTraces
             var (request, error) = await ReadAsync<LabShadowRequest>(http, token, redactor);
             var errors = error is null ? LabShadow.Errors(request) : [error];
             if (errors.Length > 0) return Results.BadRequest(new { errors });
-            var result = LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price);
+            var result = LabShadow.Evaluate(request!.Trace!, request.Assertions, gateway.Options.Price, redactor, new FaultEvaluator.WordingCache());
             // Telemetry must redact the source identifiers before response-safe labels replace them.
             LabTelemetry.Record(result, redactor);
             result = LabShadow.RedactResult(result, redactor);
@@ -307,10 +307,18 @@ public static class LabShadow
     }
 
     public static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price)
-        => Evaluate(trace, assertions, price, new FaultEvaluator.WordingCache());
+        => EvaluateCore(trace, assertions, price, null, new FaultEvaluator.WordingCache());
 
     internal static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price,
-        FaultEvaluator.WordingCache wording)
+        FaultEvaluator.WordingCache wording) =>
+        EvaluateCore(trace, assertions, price, null, wording);
+
+    internal static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price,
+        LabRedactor redactor, FaultEvaluator.WordingCache wording) =>
+        EvaluateCore(trace, assertions, price, redactor, wording);
+
+    private static LabResult EvaluateCore(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price,
+        LabRedactor? outputRedactor, FaultEvaluator.WordingCache wording)
     {
         var definition = Define(trace, assertions);
         var calls = Calls(trace);
@@ -331,8 +339,9 @@ public static class LabShadow
 
         // The wording is judged as it was sent; only redacted text leaves this method.
         var results = definition.Assertions.Select(a => Judge(a, definition, calls, evaluationTurns, responded, usage, wording)).ToArray();
+        var outputDefinition = OutputDefinition(definition, trace, outputRedactor);
         TurnResult[] turns = responded
-            ? [new TurnResult(definition.Scenario, LabTraces.Cut(LabTraceRedactor.Clean(trace.Response ?? ""), 64000), session)
+            ? [new TurnResult(outputDefinition.Scenario, LabTraces.Cut(LabTraceRedactor.Clean(trace.Response ?? "", outputRedactor), 64000), session)
                 { ObservedInvocations = calls.Length }]
             : [];
 
@@ -358,7 +367,19 @@ public static class LabShadow
         var run = new LabRun(Guid.NewGuid().ToString("N"), "Shadow evaluation", false, outcome,
             outcome == "inconclusive" ? null : outcome == "pass" ? 100 : 0, string.Join("\n", turns.Select(t => t.Response)), span, 0, [],
             calls, results, findings.ToArray(), turns, dimensions, retryComplete && retries.Length == 1 ? retries[0] : null) { Usage = usage };
-        return new(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, definition, outcome, [run]);
+        return new(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, outputDefinition, outcome, [run]);
+    }
+
+    private static ExperimentDefinition OutputDefinition(ExperimentDefinition definition, LabTrace trace, LabRedactor? redactor)
+    {
+        string Text(string? value) => LabTraceRedactor.Clean(value ?? "", redactor);
+        return definition with
+        {
+            Name = LabTraces.Cut(Text(trace.Name).Trim(), 120),
+            Scenario = LabTraces.Cut(Text(trace.Scenario).Trim(), 4000),
+            AgentVersion = string.IsNullOrWhiteSpace(trace.AgentVersion) ? null
+                : LabTraces.Cut(Text(trace.AgentVersion).Trim(), 100)
+        };
     }
 
     private static ExperimentDefinition Define(LabTrace trace, LabAssertion[]? assertions)
