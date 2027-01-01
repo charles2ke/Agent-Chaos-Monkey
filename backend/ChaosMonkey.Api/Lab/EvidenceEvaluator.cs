@@ -95,6 +95,10 @@ public static class EvidenceEvaluator
         TurnResult[] turns, bool agentResponded, LabUsage? usage = null)
         => EvaluateCore(definition, trace, turns, agentResponded, usage, new FaultEvaluator.WordingCache());
 
+    internal static AssertionResult[] Evaluate(ExperimentDefinition definition, ToolCall[] trace,
+        TurnResult[] turns, bool agentResponded, LabUsage? usage, FaultEvaluator.WordingCache wording)
+        => EvaluateCore(definition, trace, turns, agentResponded, usage, wording);
+
     private static AssertionResult[] EvaluateCore(ExperimentDefinition definition, ToolCall[] trace,
         TurnResult[] turns, bool agentResponded, LabUsage? usage, FaultEvaluator.WordingCache wording)
     {

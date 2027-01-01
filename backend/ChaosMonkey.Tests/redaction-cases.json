@@ -1,6 +1,36 @@
 {
   "text": [
     {
+      "input": "😀(operator\\\\u002dkey-000001)🚀",
+      "secrets": ["operator-key-000001"],
+      "output": "😀([REDACTED])🚀"
+    },
+    {
+      "input": "operator\\\\u002dkey-000001:operator\\\\u002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]:[REDACTED]"
+    },
+    {
+      "input": "op%65rator%5C\\u002Dkey-000001/operator\\u005cu002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]/[REDACTED]"
+    },
+    {
+      "input": "x\\\\uD83D%5c%5CuDD11%2Fvalue🧪",
+      "secrets": ["🔑/value"],
+      "output": "x[REDACTED]🧪"
+    },
+    {
+      "input": "team+access%5C%5Cu002bkey",
+      "secrets": ["team access+key"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "operator\\\\u002Xkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "operator\\\\u002Xkey-000001"
+    },
+    {
       "input": "Nested twice: team\\\\\\\"access-123456",
       "secrets": ["team\"access-123456"],
       "output": "Nested twice: [REDACTED]"

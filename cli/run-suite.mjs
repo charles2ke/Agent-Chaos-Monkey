@@ -81,10 +81,10 @@ function secretRanges(text) {
       if (needle[i] === needle[j]) j++
       prefix[i] = j
     }
-    for (const form of [false, true]) {
+    const matcher = () => {
       const starts = new Uint32Array(needle.length)
       let position = 0, matched = 0
-      const feed = (byte, start, end) => {
+      return ({ byte, start, end }) => {
         starts[position % needle.length] = start
         while (matched && byte !== needle[matched]) matched = prefix[matched - 1]
         if (byte === needle[matched]) matched++
@@ -94,24 +94,31 @@ function secretRanges(text) {
         }
         position++
       }
-      let sourceAt = 0
-      const pending = []
-      const readSourceByte = () => {
-        if (sourceAt >= text.length) return
+    }
+    function* sourceBytes() {
+      for (let sourceAt = 0; sourceAt < text.length;) {
         const start = sourceAt
         if (text[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(text.slice(sourceAt + 1, sourceAt + 3))) {
           sourceAt += 3
-          pending.push({ byte: parseInt(text.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false })
+          yield { byte: parseInt(text.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false }
         } else {
           const point = text.codePointAt(sourceAt)
           const char = String.fromCodePoint(point)
           sourceAt += char.length
-          if (point < 128) pending.push({ byte: point, start, end: sourceAt, rawPlus: point === 43 })
-          else for (const byte of Buffer.from(char)) pending.push({ byte, start, end: sourceAt, rawPlus: false })
+          if (point < 128) yield { byte: point, start, end: sourceAt, rawPlus: point === 43 }
+          else for (const byte of Buffer.from(char)) yield { byte, start, end: sourceAt, rawPlus: false }
         }
       }
+    }
+    function* decode(source, form) {
+      const pending = []
+      let done = false
       const peek = (offset) => {
-        while (pending.length <= offset && sourceAt < text.length) readSourceByte()
+        while (pending.length <= offset && !done) {
+          const next = source.next()
+          done = next.done
+          if (!done) pending.push(next.value)
+        }
         return pending[offset]
       }
       const consume = (count) => pending.splice(0, count)
@@ -140,20 +147,32 @@ function secretRanges(text) {
               }
             }
             consume(count)
-            for (const byte of Buffer.from(String.fromCodePoint(point))) feed(byte, first.start, last.end)
+            for (const byte of Buffer.from(String.fromCodePoint(point)))
+              yield { byte, start: first.start, end: last.end, rawPlus: false }
             continue
           }
         } else if (first.byte === 92 && second) {
           const escaped = jsonEscapeChars[String.fromCharCode(second.byte)]
           if (escaped !== undefined) {
             consume(2)
-            feed(escaped, first.start, second.end)
+            yield { byte: escaped, start: first.start, end: second.end, rawPlus: false }
             continue
           }
         }
         const item = consume(1)[0]
-        feed(form && item.rawPlus ? 32 : item.byte, item.start, item.end)
+        yield { byte: form && item.rawPlus ? 32 : item.byte, start: item.start, end: item.end, rawPlus: false }
       }
+    }
+    for (const form of [false, true]) {
+      const firstMatch = matcher(), secondMatch = matcher()
+      // Tap the first stage while the second pulls it; each decoder buffers at most 12 bytes.
+      function* firstStage() {
+        for (const item of decode(sourceBytes(), form)) {
+          firstMatch(item)
+          yield item
+        }
+      }
+      for (const item of decode(firstStage(), false)) secondMatch(item)
     }
   }
   let depth = 0, start = 0

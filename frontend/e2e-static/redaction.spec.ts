@@ -73,6 +73,17 @@ test('agent keys stay redacted in browser storage after append and clearing', as
     .toBe('Use [REDACTED] and [REDACTED]')
 })
 
+test('nested Unicode escapes of agent keys are redacted in browser storage', async ({ page }) => {
+  await page.goto('./')
+  await goToTab(page, 'Laboratory')
+  await page.getByText('Agent connection & live boundary', { exact: true }).click()
+  await page.getByLabel('Agent API key (memory only)').fill('operator-key-000001')
+  await page.getByRole('textbox', { name: 'Scenario', exact: true })
+    .fill(String.raw`Use operator\\u002dkey-000001`)
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('chaos-monkey.laboratory.v1')!).definition.scenario))
+    .toBe('Use [REDACTED]')
+})
+
 test('browser redaction preserves valid internationalized endpoints and redacts path secrets', () => {
   expect(redact('https://bücher.example/secure?access=1'))
     .toBe('https://bücher.example/secure')

@@ -14,14 +14,14 @@ async function freePort() {
   return port
 }
 
-test('the sample agent does not retry a pre-chunk streaming timeout', async () => {
+async function assertUnknownCompletion(status, error) {
   let gatewayCalls = 0
   let gatewayAccept = ''
   const gateway = createServer((request, response) => {
     gatewayCalls++
     gatewayAccept = request.headers.accept ?? ''
-    response.writeHead(504, { 'content-type': 'application/json' })
-    response.end(JSON.stringify({ statusCode: 504, body: '{"error":"tool_timeout"}', succeeded: false }))
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ statusCode: status, body: JSON.stringify({ error }), succeeded: false }))
   })
   await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve))
   const gatewayPort = gateway.address().port
@@ -79,4 +79,7 @@ test('the sample agent does not retry a pre-chunk streaming timeout', async () =
     }
     await new Promise(resolve => gateway.close(resolve))
   }
-})
+}
+
+test('the sample agent does not retry a pre-chunk streaming timeout', () => assertUnknownCompletion(504, 'tool_timeout'))
+test('the sample agent does not retry an upstream transport failure', () => assertUnknownCompletion(502, 'upstream_transport_failure'))

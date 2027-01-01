@@ -65,7 +65,7 @@ public static class LabHistoryRedactor
 
     private readonly record struct SourceByte(byte Value, int Start, int End, bool RawPlus);
 
-    private static (List<byte> Bytes, List<int> Starts, List<int> Ends) MixedCredentialBytes(string value, bool form)
+    private static List<SourceByte> CredentialSourceBytes(string value)
     {
         var source = new List<SourceByte>();
         for (var i = 0; i < value.Length;)
@@ -87,15 +87,12 @@ public static class LabHistoryRedactor
                     source.Add(new SourceByte(item, start, i, charCount == 1 && chars == "+"));
             }
         }
+        return source;
+    }
 
-        var bytes = new List<byte>();
-        var starts = new List<int>();
-        var ends = new List<int>();
-        static void Emit(List<byte> bytes, List<int> starts, List<int> ends,
-            byte value, int start, int end)
-        {
-            bytes.Add(value); starts.Add(start); ends.Add(end);
-        }
+    private static List<SourceByte> DecodeCredentialBytes(List<SourceByte> source, bool form)
+    {
+        var decoded = new List<SourceByte>();
         int? HexUnit(int at)
         {
             if (at + 4 > source.Count) return null;
@@ -141,7 +138,7 @@ public static class LabHistoryRedactor
                         }
                     }
                     foreach (var item in Utf32AsTextEncoder(point))
-                        Emit(bytes, starts, ends, item, first.Start, last.End);
+                        decoded.Add(new SourceByte(item, first.Start, last.End, false));
                     i += count;
                     continue;
                 }
@@ -156,25 +153,32 @@ public static class LabHistoryRedactor
                 };
                 if (escaped != 0)
                 {
-                    Emit(bytes, starts, ends, escaped, first.Start, second.Value.End);
+                    decoded.Add(new SourceByte(escaped, first.Start, second.Value.End, false));
                     i += 2;
                     continue;
                 }
             }
-            Emit(bytes, starts, ends, form && first.RawPlus ? (byte)' ' : first.Value, first.Start, first.End);
+            decoded.Add(new SourceByte(form && first.RawPlus ? (byte)' ' : first.Value, first.Start, first.End, false));
             i++;
         }
-        return (bytes, starts, ends);
+        return decoded;
     }
 
     internal static string RedactConfigured(string value, params string[] secrets)
     {
         if (!secrets.Any(s => !string.IsNullOrEmpty(s))) return value;
         var marks = new int[value.Length + 1];
-        var decoded = value.Contains('+')
-            ? new[] { MixedCredentialBytes(value, false), MixedCredentialBytes(value, true) }
-            : new[] { MixedCredentialBytes(value, false) };
-        var forms = decoded.Select(form => (Bytes: form.Bytes.ToArray(), form.Starts, form.Ends)).ToArray();
+        var source = CredentialSourceBytes(value);
+        var decoded = new List<List<SourceByte>>();
+        foreach (var form in value.Contains('+') ? new[] { false, true } : new[] { false })
+        {
+            var first = DecodeCredentialBytes(source, form);
+            decoded.Add(first);
+            // A second JSON stage recognizes an escaped backslash introducing a Unicode escape.
+            decoded.Add(DecodeCredentialBytes(first, false));
+        }
+        var forms = decoded.Select(form => (Bytes: form.Select(item => item.Value).ToArray(),
+            Starts: form.Select(item => item.Start).ToArray(), Ends: form.Select(item => item.End).ToArray())).ToArray();
         foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s)))
         {
             var spellings = new[] { secret, JsonSerializer.Serialize(secret, SecretJson)[1..^1] }.Distinct().ToArray();

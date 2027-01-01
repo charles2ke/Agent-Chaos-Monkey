@@ -264,18 +264,26 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
     }
     // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
     const needles = spellings.map(spelling => encoder.encode(spelling))
-    for (const form of [false, true]) {
+    let previous: { byte: number; start: number; end: number; rawPlus: boolean }[] = []
+    // Retain both stages: the second handles a JSON-escaped backslash introducing \u.
+    for (const [form, pass] of [[false, 0], [false, 1], [true, 0], [true, 1]] as const) {
       const bytes: number[] = []
       const starts: number[] = []
       const ends: number[] = []
+      const next: typeof previous = []
       const emit = (byte: number, start: number, end: number) => {
         bytes.push(byte)
         starts.push(start)
         ends.push(end)
+        if (pass === 0) next.push({ byte, start, end, rawPlus: false })
       }
       let sourceAt = 0
       const pending: { byte: number; start: number; end: number; rawPlus: boolean }[] = []
       const readSourceByte = () => {
+        if (pass === 1) {
+          if (sourceAt < previous.length) pending.push(previous[sourceAt++])
+          return
+        }
         if (sourceAt >= value.length) return
         const start = sourceAt
         if (value[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(value.slice(sourceAt + 1, sourceAt + 3))) {
@@ -290,7 +298,7 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
         }
       }
       const peek = (offset: number) => {
-        while (pending.length <= offset && sourceAt < value.length) readSourceByte()
+        while (pending.length <= offset && sourceAt < (pass === 0 ? value.length : previous.length)) readSourceByte()
         return pending[offset]
       }
       const consume = (count: number) => pending.splice(0, count)
@@ -340,6 +348,7 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
           if (matched) mark(starts[at], ends[at + needle.length - 1])
         }
       }
+      previous = next
     }
   }
   const ranges: [number, number][] = []

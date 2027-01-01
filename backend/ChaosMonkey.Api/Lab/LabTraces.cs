@@ -303,13 +303,18 @@ public static class LabShadow
     }
 
     public static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price)
+        => Evaluate(trace, assertions, price, new FaultEvaluator.WordingCache());
+
+    internal static LabResult Evaluate(LabTrace trace, LabAssertion[]? assertions, TokenPrice? price,
+        FaultEvaluator.WordingCache wording)
     {
         var definition = Define(trace, assertions);
         var calls = Calls(trace);
         var responded = trace.Response is not null;
         var session = calls.Select(c => c.SessionId).FirstOrDefault(s => s.Length > 0) ?? "";
-        TurnResult[] Turns(string response) => responded
-            ? [new(definition.Scenario, response, session) { ObservedInvocations = calls.Length }] : [];
+        TurnResult[] evaluationTurns = responded
+            ? new[] { new TurnResult(definition.Scenario, trace.Response!, session) { ObservedInvocations = calls.Length } }
+            : [];
         var partialTokens = trace.Usage is { } reportedUsage &&
             (reportedUsage.InputTokens is not null || reportedUsage.OutputTokens is not null)
             ? new TokenUsage(reportedUsage.InputTokens ?? 0, reportedUsage.OutputTokens ?? 0) : null;
@@ -321,8 +326,11 @@ public static class LabShadow
             usageComplete);
 
         // The wording is judged as it was sent; only redacted text leaves this method.
-        var results = definition.Assertions.Select(a => Judge(a, definition, calls, Turns(trace.Response ?? ""), responded, usage)).ToArray();
-        var turns = Turns(LabTraces.Cut(LabTraceRedactor.Clean(trace.Response ?? ""), 64000));
+        var results = definition.Assertions.Select(a => Judge(a, definition, calls, evaluationTurns, responded, usage, wording)).ToArray();
+        TurnResult[] turns = responded
+            ? [new TurnResult(definition.Scenario, LabTraces.Cut(LabTraceRedactor.Clean(trace.Response ?? ""), 64000), session)
+                { ObservedInvocations = calls.Length }]
+            : [];
 
         var outcome = EvidenceEvaluator.Aggregate(results.Select(r => r.Outcome).Concat(responded ? [] : ["inconclusive"]));
         var findings = results.Where(r => r.Outcome != "pass")
@@ -495,12 +503,12 @@ public static class LabShadow
     /// Such an assertion is judged for every reading and stays inconclusive when the readings disagree.
     /// </summary>
     private static AssertionResult Judge(LabAssertion assertion, ExperimentDefinition definition, ToolCall[] calls, TurnResult[] turns,
-        bool responded, LabUsage usage)
+        bool responded, LabUsage usage, FaultEvaluator.WordingCache wording)
     {
         AssertionResult Read(ExperimentDefinition d, ToolCall[] trace)
         {
             AssertionResult Evaluate(ToolCall[] reading) =>
-                EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, reading, turns, responded, usage)[0];
+                EvidenceEvaluator.Evaluate(d with { Assertions = [assertion] }, reading, turns, responded, usage, wording)[0];
             var result = Evaluate(trace);
             if (assertion.Kind is not ("noUnsupportedSuccess" or "eventualSuccess" or "maxAuthRetries") ||
                 !trace.Any(c => c.CompletionUnknown && c.StatusCode is not (202 or 207))) return result;

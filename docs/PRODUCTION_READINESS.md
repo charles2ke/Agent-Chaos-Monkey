@@ -55,9 +55,15 @@ The variables also apply to a plain `dotnet test`, so unset them afterwards. An 
 used directly; run `eval "$(aws configure export-credentials --format env)"` first.
 
 The [`Live provider smoke`](../.github/workflows/live-smoke.yml) workflow runs the same suites weekly and on demand,
-never on pull requests. Store the `*_API_KEY` values as repository secrets and everything else as repository
-variables, whose values appear in the workflow log. For the two AWS IAM routes, set the variable `LIVE_AWS_ROLE_ARN`
-to a role that trusts GitHub's OIDC provider for this repository and allows `bedrock:InvokeModel`. The job summary
+never on pull requests. Before enabling it, a repository administrator must protect the `live-provider-smoke`
+environment with a deployment branch rule allowing only the default branch and move the `*_API_KEY` values from
+repository secrets to environment secrets. Do not leave copies as repository or organization secrets accessible to
+other workflows. Store the other settings as environment variables, whose values appear in the workflow log.
+For the two AWS IAM routes, set the environment variable `LIVE_AWS_ROLE_ARN` to a role that allows
+`bedrock:InvokeModel` and whose GitHub OIDC trust requires the audience `sts.amazonaws.com` and the exact subject
+`repo:charles2ke/Agent-Chaos-Monkey:environment:live-provider-smoke`; remove broader repository or branch subjects
+from that role. The environment and IAM restrictions must be configured outside this workflow: a branch condition
+in workflow code is not a security boundary. The job summary
 lists each route as passed, failed or skipped. The workflow is green when nothing is configured, so read the summary,
 not the badge. A GitHub-hosted runner can't reach a private AI Factory endpoint; run those suites from inside your
 network.

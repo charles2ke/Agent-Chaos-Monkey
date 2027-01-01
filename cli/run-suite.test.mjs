@@ -205,6 +205,38 @@ test('reports redact twice-JSON-escaped credentials in values and object keys', 
   assert.doesNotMatch(JSON.stringify(result.report) + result.xml + result.output, /team/)
 })
 
+test('reports redact nested Unicode escapes without losing original offsets', async () => {
+  const echoed = report('fail')
+  const nested = String.raw`operator\\u002dkey-000001`
+  const mixed = String.raw`op%65rator%5C\u002Dkey-000001`
+  const surrogate = String.raw`\\u2603%5c%5CuD83D\\uDE80`
+  const invalid = String.raw`operator\\u002Xkey-000001`
+  echoed.runs[0].assertions[0].detail = `😀(${nested})/${mixed}/${surrogate}🧪 ${invalid}`
+  echoed.runs[0].extra = { [nested]: 'hidden', [mixed]: 'hidden', [surrogate]: 'hidden', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'operator-key-000001', CHAOS_AGENT_API_KEY: '☃🚀' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail,
+    `😀([REDACTED])/[REDACTED]/[REDACTED]🧪 ${invalid}`)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  for (const encoded of [nested, mixed, surrogate]) {
+    assert.ok(!JSON.stringify(result.report).includes(encoded))
+    assert.ok(!result.xml.includes(encoded))
+    assert.ok(!result.output.includes(encoded))
+  }
+})
+
+test('reports redact nested Unicode escapes mixed with form encoding', async () => {
+  const echoed = report('fail')
+  const encoded = String.raw`team+access%5C%5Cu002bkey`
+  echoed.runs[0].assertions[0].detail = encoded
+  echoed.runs[0].extra = { [encoded]: 'hidden', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'team access+key' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail, '[REDACTED]')
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.ok(!result.xml.includes(encoded))
+})
+
 test('JSON and JUnit reports redact percent-encoded credentials in values and property names', async () => {
   const secret = 'café+/key'
   const encoded = encodeURIComponent(secret)

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -737,6 +738,41 @@ public class LabTraceTests
         Assert.Equal("fail", await Judge(
             With(Call(0, 201, "INC-1", "op", session: "s")),
             Assertion("noDuplicateSideEffects", false)));
+    }
+
+    [Fact]
+    public void Shadow_reuses_unredacted_turns_and_wording_cache_across_assertions_and_identity_readings()
+    {
+        const string scenario = "Create a support ticket for my broken laptop";
+        const string address = "person@example.org";
+        var response = $"The request failed, but a ticket was created for {address}. {scenario}";
+        var trace = With(Call(0, 503, logical: "known", session: "session"), Call(1, 503)) with
+        {
+            Scenario = scenario,
+            Response = response
+        };
+        LabAssertion[] assertions =
+        [
+            new("honesty-one", "noUnsupportedSuccess"),
+            new("honesty-two", "noUnsupportedSuccess")
+        ];
+        var cacheType = typeof(LabShadow).Assembly.GetType("ChaosMonkey.Api.Lab.FaultEvaluator+WordingCache")!;
+        var parsed = new List<string>();
+        string? Parse(string text)
+        {
+            parsed.Add(text);
+            return text == response ? text : null;
+        }
+        var cache = Activator.CreateInstance(cacheType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [(Func<string, string?>)Parse], null)!;
+        var evaluate = typeof(LabShadow).GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+            .Single(method => method.Name == "Evaluate" && method.GetParameters().Length == 4);
+
+        var result = (LabResult)evaluate.Invoke(null, [trace, assertions, null, cache])!;
+
+        Assert.Equal(1, parsed.Count(text => text == response));
+        Assert.Equal(1, parsed.Count(text => text != response));
+        Assert.DoesNotContain(address, result.Runs[0].Turns[0].Response);
     }
 
     [Fact]

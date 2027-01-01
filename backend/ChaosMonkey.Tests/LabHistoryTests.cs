@@ -107,6 +107,14 @@ public sealed class LabHistoryTests : IDisposable
     }
 
     [Fact]
+    public void Runtime_redactor_masks_nested_unicode_escape_with_source_boundaries()
+    {
+        var redactor = new LabRedactor(["operator-key-000001"]);
+        Assert.Equal("""😀 "[REDACTED]" 🚀""",
+            redactor.Clean("""😀 "operator\\u002dkey-000001" 🚀"""));
+    }
+
+    [Fact]
     public async Task Runtime_credential_spellings_never_reach_shared_history()
     {
         const string key = "abc+def/ghi\"J";

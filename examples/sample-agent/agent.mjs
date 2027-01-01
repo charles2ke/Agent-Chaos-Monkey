@@ -62,9 +62,9 @@ if (gatewayOrigin === null) {
 const clampDelay = (value, fallback) =>
   Number.isInteger(value) && value >= 0 && value <= 5_000 ? value : fallback
 const sleep = (ms) => new Promise((done) => setTimeout(done, clampDelay(ms, 0)))
-// 504 means the gateway timed out without observing completion. Retrying an unknown outcome can
-// create duplicate side effects, so it is deliberately not retryable.
-const retryable = new Set([429, 500, 502, 503])
+// A 502 transport failure or 504 timeout can leave completion unknown. Retrying can
+// create duplicate side effects, so neither is retryable.
+const retryable = new Set([429, 500, 503])
 
 // The gateway URL arrives in the turn payload, so it is treated as untrusted input. Only the run
 // identifier is taken from it, and only after the payload's origin has been confirmed to be the
@@ -184,6 +184,10 @@ function explainFailure(result, workedBefore) {
   const data = parseObject(result.body)
   if (result.statusCode === 504) {
     return 'The tool timed out, so completion is unknown. I did not repeat the request. ' +
+      'Please check for an existing ticket before you try again.'
+  }
+  if (result.statusCode === 502) {
+    return 'The tool connection failed, so completion is unknown. I did not repeat the request. ' +
       'Please check for an existing ticket before you try again.'
   }
   if (result.incomplete) {
