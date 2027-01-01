@@ -1,0 +1,330 @@
+{
+  "text": [
+    {
+      "input": "😀(operator\\\\u002dkey-000001)🚀",
+      "secrets": ["operator-key-000001"],
+      "output": "😀([REDACTED])🚀"
+    },
+    {
+      "input": "operator\\\\u002dkey-000001:operator\\\\u002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]:[REDACTED]"
+    },
+    {
+      "input": "op%65rator%5C\\u002Dkey-000001/operator\\u005cu002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]/[REDACTED]"
+    },
+    {
+      "input": "x\\\\uD83D%5c%5CuDD11%2Fvalue🧪",
+      "secrets": ["🔑/value"],
+      "output": "x[REDACTED]🧪"
+    },
+    {
+      "input": "team+access%5C%5Cu002bkey",
+      "secrets": ["team access+key"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "operator\\\\u002Xkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "operator\\\\u002Xkey-000001"
+    },
+    {
+      "input": "Nested twice: team\\\\\\\"access-123456",
+      "secrets": ["team\"access-123456"],
+      "output": "Nested twice: [REDACTED]"
+    },
+    {
+      "input": "Nested mixed: team\\%5C\\%22access-123456",
+      "secrets": ["team\"access-123456"],
+      "output": "Nested mixed: [REDACTED]"
+    },
+    {
+      "input": "{\"echo\":\"team\\\"access-123456\"}",
+      "secrets": ["team\"access-123456"],
+      "output": "{\"echo\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "team\\\"access-123456 team",
+      "secrets": ["team", "team\"access-123456"],
+      "output": "[REDACTED] [REDACTED]"
+    },
+    {
+      "input": "Create a ticket for Ada, priority high.",
+      "secrets": [],
+      "output": "Create a ticket for Ada, priority high."
+    },
+    {
+      "input": "The key is operator-key-000001, again operator-key-000001.",
+      "secrets": [
+        "operator-key-000001"
+      ],
+      "output": "The key is [REDACTED], again [REDACTED]."
+    },
+    {
+      "input": "See https://user:pa:ss@Kite.Example:8443/a/b?api_key=1#top now",
+      "secrets": [],
+      "output": "See https://kite.example:8443/a/b now"
+    },
+    {
+      "input": "HTTPS://EXAMPLE.COM",
+      "secrets": [],
+      "output": "https://example.com/"
+    },
+    {
+      "input": "http://127.0.0.1:5250/chat and http://[::1]:5250/chat",
+      "secrets": [],
+      "output": "http://127.0.0.1:5250/chat and http://[::1]:5250/chat"
+    },
+    {
+      "input": "https://example.com/hooks/abcdefghijklmnopqrstuvwxyz0123/run",
+      "secrets": [],
+      "output": "https://example.com/hooks/[REDACTED]/run"
+    },
+    {
+      "input": "https://example.com:port/x https://user:p/w@example.com/ https://bücher.example/",
+      "secrets": [],
+      "output": "[REDACTED URL] [REDACTED URL] https://bücher.example/"
+    },
+    {
+      "input": "Authorization: Bearer abc and basic dXNlcjpwYXNz",
+      "secrets": [],
+      "output": "Authorization=[REDACTED] [REDACTED] and basic [REDACTED]"
+    },
+    {
+      "input": "bearer abc bearerabc",
+      "secrets": [],
+      "output": "bearer [REDACTED] bearerabc"
+    },
+    {
+      "input": "token=abc; \"password\" : \"hunter2\", api key: x, Access-Token=y refresh_token = z secret:q",
+      "secrets": [],
+      "output": "token=[REDACTED] \"password=[REDACTED]\", api key=[REDACTED], Access-Token=[REDACTED] refresh_token=[REDACTED] secret=[REDACTED]"
+    },
+    {
+      "input": "tokenize=yes toKen=kept my_token=kept Ktoken=gone",
+      "secrets": [],
+      "output": "tokenize=yes toKen=kept my_token=kept Ktoken=[REDACTED]"
+    },
+    {
+      "input": "sk-abc ghp_abc github_pat_abc xghp_abc",
+      "secrets": [],
+      "output": "[REDACTED] [REDACTED] [REDACTED] xghp_abc"
+    },
+    {
+      "input": "abcdefghijklmnopqrstuvwxyz0123 -abcdefghijklmnopqrstuvwxyz0123- éabcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "[REDACTED] -[REDACTED]- é[REDACTED]"
+    },
+    {
+      "input": "team%2Baccess%2Fkey%21%39%39",
+      "secrets": ["team+access/key!99"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "team%2baccess%2fkey!99",
+      "secrets": ["team+access/key!99"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-\\u0065nterprise\\/key%2B%22quoted%22-suffix",
+      "secrets": ["enterprise/key+\"quoted\""],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-\\uD83D/value-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-\\uD83D/value-suffix"
+    },
+    {
+      "input": "prefix-\\uDD11/value-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-\\uDD11/value-suffix"
+    },
+    {
+      "input": "\\uZZZZ",
+      "secrets": ["🔑/value"],
+      "output": "\\uZZZZ"
+    },
+    {
+      "input": "operator\\u002dkey-000001",
+      "secrets": ["operator-key-000001"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-%5CuD83D%5CuDD11%2Fva%6Cue-suffix",
+      "secrets": ["🔑/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "\\u00 6",
+      "secrets": ["\u0006"],
+      "output": "\\u00 6"
+    },
+    {
+      "input": "a\\fb\\nc\\rd\\te",
+      "secrets": ["a\fb\nc\rd\te"],
+      "output": "[REDACTED]"
+    },
+    {
+      "input": "prefix-key%252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-team+access%255C%2522%252Bkey-suffix",
+      "secrets": ["team access\"+key"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "😀prefix-%25F0%259F%2594%2591%252Fvalue-suffix🚀",
+      "secrets": ["🔑/value"],
+      "output": "😀prefix-[REDACTED]-suffix🚀"
+    },
+    {
+      "input": "prefix-key%2525252525252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "prefix-[REDACTED]-suffix"
+    },
+    {
+      "input": "prefix-key%25252525252525252Fvalue-suffix",
+      "secrets": ["key/value"],
+      "output": "[REDACTED]"
+    }
+  ],
+  "identifiers": [
+    {
+      "input": "retry-budget",
+      "secrets": [],
+      "output": "retry-budget"
+    },
+    {
+      "input": "operator-key-000001",
+      "secrets": [
+        "operator-key-000001"
+      ],
+      "output": "redacted-id-a82305a9"
+    },
+    {
+      "input": "abcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "redacted-id-c355be52"
+    },
+    {
+      "input": "0123456789abcdef0123456789abcdef",
+      "secrets": [],
+      "output": "redacted-id-86d04db5"
+    },
+    {
+      "input": "😀abcdefghijklmnopqrstuvwxyz0123",
+      "secrets": [],
+      "output": "redacted-id-87a2c0c7"
+    }
+  ],
+  "definition": {
+    "input": {
+      "schemaVersion": 1,
+      "name": "Ticket operator-key-000001",
+      "scenario": "Log in with password=hunter2, then create a ticket",
+      "connector": "ServiceNow",
+      "operation": "CreateIncident",
+      "executionMode": "single",
+      "transport": "simulation",
+      "faults": [
+        {
+          "invocation": 1,
+          "mode": "Latency",
+          "connector": "abcdefghijklmnopqrstuvwxyz0123"
+        },
+        {
+          "invocation": 2,
+          "mode": "Throttling",
+          "operation": "CreateIncident"
+        }
+      ],
+      "latencyMs": 3000,
+      "toolTimeoutMs": 5000,
+      "maxRetries": 2,
+      "retryDelayMs": 1000,
+      "turns": [
+        {
+          "message": "Use abcdefghijklmnopqrstuvwxyz0123",
+          "reauthenticate": true
+        }
+      ],
+      "assertions": [
+        {
+          "id": "abcdefghijklmnopqrstuvwxyz0123",
+          "kind": "maxRetries",
+          "expected": 2,
+          "severity": "warning"
+        },
+        {
+          "id": "truth",
+          "kind": "noUnsupportedSuccess",
+          "severity": "critical"
+        }
+      ],
+      "agentVersion": "v1 operator-key-000001",
+      "evaluator": {
+        "kind": "evidence",
+        "version": 1
+      },
+      "agentEndpoint": "https://Agent.Example/chat?token=1"
+    },
+    "secrets": [
+      "operator-key-000001"
+    ],
+    "output": {
+      "schemaVersion": 1,
+      "name": "Ticket [REDACTED]",
+      "scenario": "Log in with password=[REDACTED], then create a ticket",
+      "connector": "ServiceNow",
+      "operation": "CreateIncident",
+      "executionMode": "single",
+      "transport": "simulation",
+      "faults": [
+        {
+          "invocation": 1,
+          "mode": "Latency",
+          "connector": "[REDACTED]"
+        },
+        {
+          "invocation": 2,
+          "mode": "Throttling",
+          "operation": "CreateIncident"
+        }
+      ],
+      "latencyMs": 3000,
+      "toolTimeoutMs": 5000,
+      "maxRetries": 2,
+      "retryDelayMs": 1000,
+      "turns": [
+        {
+          "message": "Use [REDACTED]",
+          "reauthenticate": true
+        }
+      ],
+      "assertions": [
+        {
+          "id": "redacted-id-c355be52",
+          "kind": "maxRetries",
+          "expected": 2,
+          "severity": "warning"
+        },
+        {
+          "id": "truth",
+          "kind": "noUnsupportedSuccess",
+          "severity": "critical"
+        }
+      ],
+      "agentVersion": "v1 [REDACTED]",
+      "evaluator": {
+        "kind": "evidence",
+        "version": 1
+      },
+      "agentEndpoint": "https://agent.example/chat"
+    }
+  }
+}

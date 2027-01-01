@@ -10,7 +10,7 @@ namespace ChaosMonkey.Api.Enterprise;
 /// <summary>
 /// Wires the deployment guardrails onto the host: every response carries a correlation identifier
 /// and conservative security headers, callers are held to a request budget, and an optional shared
-/// key protects everything except the probes used by orchestrators.
+/// key or a key per user protects everything except the probes used by orchestrators.
 /// </summary>
 public static class EnterpriseExtensions
 {
@@ -46,6 +46,8 @@ public static class EnterpriseExtensions
             })
             .Validate(EnterpriseOptions.IsValid,
                 $"Enterprise options require non-negative rate limit permits, a 1..{EnterpriseOptions.MaxRateLimitWindowSeconds} second window, and a safe non-reserved correlation header name.")
+            .Validate(EnterpriseOptions.HasValidUsers,
+                $"Each Enterprise:Users entry requires a unique Name (letters, digits, '.', '_', '-' or '@'), a unique ApiKey of at least {EnterpriseOptions.MinUserKeyLength} printable characters without spaces, and the Role viewer, editor or admin.")
             .ValidateOnStart();
 
         services.AddRateLimiter(limiter =>
@@ -105,26 +107,49 @@ public static class EnterpriseExtensions
         app.Use(async (context, next) =>
         {
             var options = Options(context);
-            if (options.RequiresApiKey && !IsProbe(context.Request.Path) &&
-                !IsGatewayCallback(context.Request.Path) && !HasValidKey(context, options.ApiKey!))
+            if (options.RequiresApiKey && !IsProbe(context.Request.Path) && !IsGatewayCallback(context.Request.Path))
             {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                await context.Response.WriteAsJsonAsync(new { error = $"A valid {ApiKeyHeader} header is required." })
-                    .ConfigureAwait(false);
-                return;
+                if (Authenticate(context, options) is not { } caller)
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    await context.Response.WriteAsJsonAsync(new { error = $"A valid {ApiKeyHeader} header is required." })
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                if (caller.Role == EnterpriseRoles.Viewer && !IsRead(context.Request.Method))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(new { error = "The viewer role can only read." })
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                context.Items[nameof(EnterpriseCaller)] = caller;
             }
 
             await next(context).ConfigureAwait(false);
         });
     }
 
-    private static bool HasValidKey(HttpContext context, string expected)
+    /// <summary>Who sent the request, as established by the key gate.</summary>
+    public static EnterpriseCaller Caller(this HttpContext context) =>
+        context.Items[nameof(EnterpriseCaller)] as EnterpriseCaller ?? EnterpriseCaller.Anonymous;
+
+    private static bool IsRead(string method) =>
+        HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
+
+    private static EnterpriseCaller? Authenticate(HttpContext context, EnterpriseOptions options)
     {
-        var presented = context.Request.Headers[ApiKeyHeader].ToString();
-        // Fixed-time comparison so a rejected key leaks nothing about the configured one.
-        return CryptographicOperations.FixedTimeEquals(
-            SHA256.HashData(Encoding.UTF8.GetBytes(presented)),
-            SHA256.HashData(Encoding.UTF8.GetBytes(expected)));
+        var presented = SHA256.HashData(Encoding.UTF8.GetBytes(context.Request.Headers[ApiKeyHeader].ToString()));
+        EnterpriseCaller? caller = null;
+        // Fixed-time comparison with every key, so a rejected one leaks nothing about those configured.
+        foreach (var (key, candidate) in options.Keys)
+        {
+            if (CryptographicOperations.FixedTimeEquals(presented, SHA256.HashData(Encoding.UTF8.GetBytes(key)))) caller = candidate;
+        }
+
+        return caller;
     }
 
     /// <summary>

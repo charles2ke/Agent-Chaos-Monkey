@@ -486,11 +486,12 @@ public class AgentProtocolTests
             Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = "data.outputs.*",
             RequestTemplate = """
                 {"inputs":{"question":"{{message}}","full":"Q: {{input}}","scenario":"{{scenario}}","session":"{{sessionId}}",
-                  "raw":"{{payload}}","embedded":"ctx={{payload}}"},"list":["{{message}}",3,true,null],"stream":false}
+                  "delivery":"{{deliveryId}}","raw":"{{payload}}","embedded":"ctx={{payload}}"},"list":["{{message}}",3,true,null],"stream":false}
                 """
         };
 
-        var reply = await Conversation(agent, profile).SendAsync(Message("Say \"hi\" {{scenario}}", fixture: """{"statusCode":401}"""), default);
+        var reply = await Conversation(agent, profile).SendAsync(
+            Message("Say \"hi\" {{scenario}}", fixture: """{"statusCode":401}""") with { DeliveryId = "delivery-1" }, default);
 
         Assert.Equal("First.\nSecond.", reply.Text);
         var inputs = agent.Bodies[0]["inputs"]!;
@@ -499,6 +500,7 @@ public class AgentProtocolTests
         Assert.Equal("Q: Say \"hi\" {{scenario}}\n\nTool result: {\"statusCode\":401}", (string?)inputs["full"]);
         Assert.Equal("Ticket scenario", (string?)inputs["scenario"]);
         Assert.Equal("session-1", (string?)inputs["session"]);
+        Assert.Equal("delivery-1", (string?)inputs["delivery"]);
         Assert.Equal("session-1", (string?)inputs["raw"]!["sessionId"]);
         var embedded = (string)inputs["embedded"]!;
         Assert.StartsWith("ctx=", embedded);
@@ -587,7 +589,7 @@ public class AgentProtocolTests
     public void Each_profile_rule_reports_one_actionable_error()
     {
         const string model = "A model or deployment name (max 200 characters) is required for this protocol.";
-        const string template = "RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}} or {{payload}} placeholders.";
+        const string template = "RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}}, {{deliveryId}} or {{payload}} placeholders.";
         const string replyPath = "ReplyPath must be dot-separated property names, array indexes or * wildcards.";
         const string effort = "ReasoningEffort applies only to the openai-chat and openai-responses protocols and must be a lowercase word such as low, medium or high.";
         var many = new AgentProfile { Endpoint = Endpoint };
@@ -610,7 +612,9 @@ public class AgentProtocolTests
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = new string('a', 501) }, replyPath),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.AnthropicMessages, Model = "claude", ReasoningEffort = "high" }, effort),
             (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt", ReasoningEffort = "High" }, effort),
-            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt", ReasoningEffort = new string('x', 21) }, effort)
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt", ReasoningEffort = new string('x', 21) }, effort),
+            (new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http, Price = new() { InputUsdPerMillion = -1 } },
+                "Agent profile prices must be between 0 and 1000000 USD per million tokens.")
         };
         foreach (var (profile, error) in cases) Assert.Equal([error], AgentProtocols.ConfigurationErrors(profile));
 
@@ -619,6 +623,8 @@ public class AgentProtocolTests
             new() { Endpoint = "http://127.0.0.1:5250/agent" },
             new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiResponses, Model = "gpt-test", AuthHeader = "api-key", AuthScheme = "" },
             new() { Endpoint = Endpoint, Protocol = AgentProtocols.A2A, ProtocolVersion = "1.0", Headers = { ["X-Tenant"] = "contoso" } },
+            new() { Endpoint = Endpoint, Protocol = AgentProtocols.Http,
+                Price = new() { InputUsdPerMillion = 3 } },
             new()
             {
                 Endpoint = Endpoint, Protocol = AgentProtocols.Http, ReplyPath = "data.*.0",
@@ -875,7 +881,8 @@ public class AgentProtocolTests
         for (var round = 0; round < 8; round++) agent.Reply(ChatToolCall($"call_{round}"));
         var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
 
-        var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
+        var result = await Runner(agent, options).RunAsync(new(Definition()), default);
+        var run = Assert.Single(result.Runs);
 
         Assert.Equal(8, run.Trace.Length);
         Assert.Equal("inconclusive", run.Outcome);
@@ -949,13 +956,29 @@ public class AgentProtocolTests
             .Reply(ChatText("I could not create the ticket."));
         var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
 
-        var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
+        var definition = Definition() with { Assertions = [new("budget", "maxToolCalls", JsonSerializer.SerializeToElement(32))] };
+        var run = Assert.Single((await Runner(agent, options).RunAsync(new(definition), default)).Runs);
 
         Assert.Equal(32, run.Trace.Length);
+        Assert.Equal(34, run.Usage!.ToolCalls);
+        Assert.Equal("fail", Assert.Single(run.Assertions).Outcome);
         var results = agent.Bodies[1]["messages"]!.AsArray().Where(m => (string?)m!["role"] == "tool").Select(m => (string)m!["content"]!).ToArray();
         Assert.Equal(34, results.Length);
         Assert.Equal("""{"error":"Arguments must be a JSON object of at most 16384 characters."}""", results[0]);
         Assert.Equal("""{"error":"Run call limit reached."}""", results[^1]);
+    }
+
+    [Fact]
+    public async Task Hosted_agent_with_no_tool_requests_reports_zero_calls()
+    {
+        var agent = new FakeAgent().Reply(ChatText("No tool was needed."));
+        var options = new LabGatewayOptions { Agents = [new() { Endpoint = Endpoint, Protocol = AgentProtocols.OpenAiChat, Model = "gpt-test" }] };
+        var definition = Definition() with { Assertions = [new("budget", "maxToolCalls", JsonSerializer.SerializeToElement(0))] };
+        var run = Assert.Single((await Runner(agent, options).RunAsync(new(definition), default)).Runs);
+
+        Assert.Empty(run.Trace);
+        Assert.Equal(0, run.Usage!.ToolCalls);
+        Assert.Equal("pass", Assert.Single(run.Assertions).Outcome);
     }
 
     [Fact]
@@ -967,6 +990,8 @@ public class AgentProtocolTests
         var run = Assert.Single((await Runner(agent, options).RunAsync(new(Definition()), default)).Runs);
 
         Assert.Equal("inconclusive", run.Outcome);
+        Assert.True(run.InfrastructureError);
+        Assert.Contains("HTTP 500", run.InfrastructureErrorDetail);
         Assert.Contains(run.Findings, f => f.Title == "Incomplete run" && f.Detail == "The agent under test returned HTTP 500. Partial evidence only.");
     }
 

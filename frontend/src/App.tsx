@@ -40,21 +40,28 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const [assistantRun, setAssistantRun] = useState<AssistantRun | null>(null)
   const [stopRequested, setStopRequested] = useState(false)
+  const serverInfoGeneration = useRef(0)
   const executionLocked = useRef(false)
   const stopAfterCurrent = useRef(false)
   const workspaceInert = navOpen || undefined
 
-  useEffect(() => {
-    api.chaosModes().then(setModes).catch(() => setModes([]))
+  // Runs again once the Laboratory has a valid team access key, because a protected server refuses these requests before.
+  const loadServerInfo = useCallback(() => {
+    const generation = ++serverInfoGeneration.current
+    const isCurrent = () => generation === serverInfoGeneration.current
+    api.chaosModes().then(value => { if (isCurrent()) setModes(value) }).catch(() => { if (isCurrent()) setModes([]) })
     api
       .evaluator()
       .then((info) => {
+        if (!isCurrent()) return
         setEvaluator(info)
         setEvaluatorModel((current) => current || info.model)
       })
-      .catch(() => setEvaluator(null))
-    api.agentProfiles().then(setAgentProfiles).catch(() => setAgentProfiles([]))
+      .catch(() => { if (isCurrent()) setEvaluator(null) })
+    api.agentProfiles().then(value => { if (isCurrent()) setAgentProfiles(value) }).catch(() => { if (isCurrent()) setAgentProfiles([]) })
   }, [])
+
+  useEffect(() => loadServerInfo(), [loadServerInfo])
 
   const closeNav = useCallback(() => {
     setNavOpen(false)
@@ -326,7 +333,7 @@ export default function App() {
           hidden={activeTab !== 'Laboratory'}
           inert={workspaceInert}
         >
-          <LaboratoryPage agentProfiles={agentProfiles} />
+          <LaboratoryPage agentProfiles={agentProfiles} onAccessGranted={loadServerInfo} />
         </main>
       </div>
     </div>

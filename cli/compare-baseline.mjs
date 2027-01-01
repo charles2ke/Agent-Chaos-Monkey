@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { percent } from './trials.mjs'
 
 const usage = 'node cli/compare-baseline.mjs <current-results.json> [--baseline <baseline.json>] [--output <markdown-path>] [--title <text>]'
 const args = process.argv.slice(2)
@@ -25,6 +26,8 @@ try {
 
 const outcomeIcons = { pass: '✅', fail: '❌', inconclusive: '⚠️', 'infrastructure-error': '🚨' }
 const scoreForOutcome = { pass: 100, fail: 0, inconclusive: null, 'infrastructure-error': null }
+const MAX_MARKDOWN_LENGTH = 60_000
+const MARKDOWN_TRUNCATION_NOTE = '\n\n> Report truncated to fit the 60,000-character comment limit. See the JSON report for omitted details.\n'
 
 function cell(value) {
   return String(value ?? '').replace(/[|\r\n]/g, ' ').slice(0, 300)
@@ -116,6 +119,25 @@ function formatDelta(current, baseline) {
   return diff > 0 ? `+${diff}` : String(diff)
 }
 
+/** Pass rates from a run with --trials. Assertions that passed every time are only counted. */
+function passRates(report) {
+  const rows = report.results.flatMap(test => (test.trials?.assertions ?? []).map(row => ({ ...row, test: test.name, count: test.trials.count })))
+  if (!rows.length) return []
+  const notable = rows.filter(row => row.passed < row.samples || row.gate !== 'pass')
+  const lines = ['#### Pass rates', '',
+    `${rows.length - notable.length} of ${rows.length} assertions passed in all ${rows[0].count} trials.`, '']
+  if (!notable.length) return lines
+  lines.push('| Gate | Test | Run | Assertion | Pass rate | 95% interval | Inconclusive | Baseline |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |')
+  for (const row of notable) {
+    const advisory = row.severity === 'critical' ? '' : ' (warning only)'
+    lines.push(`| ${outcomeIcons[row.gate] ?? ''} ${cell(row.gate)}${advisory} | ${cell(row.test)} | ${cell(row.run)} | ${cell(row.assertionId)} | ` +
+      `${percent(row.passRate)} (${row.passed}/${row.samples}) | ${row.interval.map(percent).join(' – ')} | ${row.inconclusive} | ` +
+      `${row.baselinePassRate === undefined ? '—' : percent(row.baselinePassRate)} |`)
+  }
+  return [...lines, '']
+}
+
 function buildMarkdown(currentReport, baselineReport, { title, baselinePresent, baselineError }) {
   const current = summarize(currentReport)
   const lines = []
@@ -164,6 +186,8 @@ function buildMarkdown(currentReport, baselineReport, { title, baselinePresent, 
   }
   lines.push('')
 
+  lines.push(...passRates(currentReport))
+
   lines.push('#### Per-dimension scores')
   lines.push('')
   lines.push('| Test | Dimension | Current | Baseline | Δ | Change | Detail |')
@@ -183,7 +207,12 @@ function buildMarkdown(currentReport, baselineReport, { title, baselinePresent, 
     }
   }
   lines.push('')
-  return lines.join('\n')
+  const markdown = lines.join('\n')
+  const maxMarkdownLength = MAX_MARKDOWN_LENGTH - 1
+  if (markdown.length <= maxMarkdownLength) return markdown
+  const end = markdown.lastIndexOf('\n', maxMarkdownLength - MARKDOWN_TRUNCATION_NOTE.length)
+  const cutoff = end > 0 ? end : maxMarkdownLength - MARKDOWN_TRUNCATION_NOTE.length
+  return markdown.slice(0, cutoff) + MARKDOWN_TRUNCATION_NOTE
 }
 
 try {

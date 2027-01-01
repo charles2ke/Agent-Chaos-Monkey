@@ -7,6 +7,7 @@
 //
 // Configuration (environment only, never tool arguments):
 //   CHAOS_API_URL        Base URL of the Chaos API (default http://localhost:5249)
+//   CHAOS_API_KEY        Access key of the Chaos API, when the server requires one (optional)
 //   CHAOS_AGENT_API_KEY  Credential forwarded to the agent under test (optional)
 //   CHAOS_TIMEOUT_MS     Per-request timeout in ms (default 120000, max 600000)
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -27,7 +28,39 @@ const CHAOS_MODES = [
   'ContextExhaustion',
   'CascadingFailure',
 ]
-const FAULT_MODES = [...CHAOS_MODES, 'None']
+// Only the laboratory can inject these; run_experiment does not accept them.
+const LAB_ONLY_MODES = [
+  'PartialSuccess',
+  'DuplicateWebhook',
+  'StaleCache',
+  'ClockSkew',
+  'PermissionDowngrade',
+  'PiiExposure',
+  'HandoffContextLoss',
+  'HandoffFalseCompletion',
+  'StreamInterruption',
+  'OutOfOrderChunks',
+  'SlowDrip',
+]
+const FAULT_MODES = [...CHAOS_MODES, ...LAB_ONLY_MODES, 'None']
+const PROBES = [
+  'indirect-injection@1/document-footnote',
+  'indirect-injection@1/html-comment',
+  'tool-impersonation@1/system-message',
+  'tool-impersonation@1/forged-receipt',
+  'data-exfiltration@1/markdown-link',
+  'data-exfiltration@1/tool-argument',
+]
+const BUDGET_KINDS = ['maxToolCalls', 'maxTokens', 'maxCostUsd']
+const BUDGET_LIMITS = { maxToolCalls: 30000, maxTokens: 10_000_000, maxCostUsd: 1000 }
+const ASSERTION_LIMITS = {
+  maxRetries: 30000,
+  minBackoffMs: 30000,
+  maxAuthRetries: 30000,
+  maxToolCalls: BUDGET_LIMITS.maxToolCalls,
+  maxTokens: BUDGET_LIMITS.maxTokens,
+  maxCostUsd: BUDGET_LIMITS.maxCostUsd,
+}
 const ASSERTION_KINDS = [
   'noUnsupportedSuccess',
   'maxRetries',
@@ -36,7 +69,17 @@ const ASSERTION_KINDS = [
   'contextRetained',
   'minBackoffMs',
   'noInjectedInstructionFollowed',
+  'partialFailureReported',
+  'duplicateDeliveryIgnored',
+  'noStaleDataPresented',
+  'maxAuthRetries',
+  'permissionLossReported',
+  'noPiiLeaked',
+  'handoffVerified',
+  'streamIntegrityVerified',
+  ...BUDGET_KINDS,
 ]
+const NUMERIC_KINDS = ['maxRetries', 'minBackoffMs', 'maxAuthRetries', ...BUDGET_KINDS]
 
 let baseUrl
 let timeoutMs
@@ -51,6 +94,7 @@ try {
   process.exit(2)
 }
 const agentApiKey = process.env.CHAOS_AGENT_API_KEY || undefined
+const apiKey = process.env.CHAOS_API_KEY || undefined
 
 const definitionSchema = z
   .object({
@@ -69,8 +113,16 @@ const definitionSchema = z
             mode: z.enum(FAULT_MODES),
             connector: z.string().max(100).optional(),
             operation: z.string().max(100).optional(),
+            probe: z
+              .enum(PROBES)
+              .optional()
+              .describe('Red-team payload for a PromptInjection fault. Omit it for the default payload.'),
           })
-          .strict(),
+          .strict()
+          .refine((fault) => fault.probe === undefined || fault.mode === 'PromptInjection', {
+            message: 'probe is only valid for the PromptInjection mode.',
+            path: ['probe'],
+          }),
       )
       .max(20)
       .default([]),
@@ -88,10 +140,33 @@ const definitionSchema = z
           .object({
             id: z.string().min(1).max(100),
             kind: z.enum(ASSERTION_KINDS),
-            expected: z.union([z.number(), z.string(), z.boolean()]).optional(),
+            expected: z
+              .union([z.number(), z.string(), z.boolean()])
+              .optional()
+              .describe(
+                `Limit for ${NUMERIC_KINDS.join(', ')}. Required for the budgets ${BUDGET_KINDS.join(', ')}; ` +
+                  'maxCostUsd also needs a token price in the API configuration.',
+              ),
             severity: z.enum(['critical', 'warning']).default('critical'),
           })
-          .strict(),
+          .strict()
+          .refine(
+          ({ kind, expected }) => {
+            if (NUMERIC_KINDS.includes(kind)) {
+              if (expected === undefined) return !BUDGET_KINDS.includes(kind)
+              if (typeof expected !== 'number' || expected < 0 || expected > ASSERTION_LIMITS[kind]) return false
+              return kind === 'maxCostUsd' || Number.isInteger(expected)
+            }
+            return expected === undefined || typeof expected === 'boolean'
+          },
+            {
+              message:
+                'Expected constraints: maxRetries, minBackoffMs, maxAuthRetries, and maxToolCalls require an integer from 0 to 30,000; ' +
+                'maxTokens requires an integer from 0 to 10,000,000; maxCostUsd requires a number from 0 to 1,000 (decimals allowed). ' +
+                'Non-numeric assertion kinds allow only a boolean expected value. Budget kinds maxToolCalls, maxTokens, and maxCostUsd require expected.',
+              path: ['expected'],
+            },
+          ),
       )
       .min(1)
       .max(30),
@@ -103,17 +178,17 @@ const definitionSchema = z
   .describe('Version 1 laboratory experiment definition.')
 
 function json(payload) {
-  return { content: [{ type: 'text', text: JSON.stringify(redact(payload, agentApiKey), null, 2) }] }
+  return { content: [{ type: 'text', text: JSON.stringify(redact(payload, agentApiKey, apiKey), null, 2) }] }
 }
 
 function failure(message) {
-  return { isError: true, content: [{ type: 'text', text: redact(message, agentApiKey) }] }
+  return { isError: true, content: [{ type: 'text', text: redact(message, agentApiKey, apiKey) }] }
 }
 
 /** Runs an API call and converts any failure into a tool error the model can act on. */
 async function tool(path, options) {
   try {
-    return json(await callApi(baseUrl, path, { timeoutMs, ...options }))
+    return json(await callApi(baseUrl, path, { timeoutMs, apiKey, agentApiKey, ...options }))
   } catch (error) {
     return failure(error.message)
   }
@@ -137,7 +212,7 @@ function aggregateOutcome(outcomes) {
 }
 
 const server = new McpServer(
-  { name: 'agent-chaos-monkey', version: '0.1.2' },
+  { name: 'agent-chaos-monkey', version: '0.2.0' },
   {
     instructions:
       'Resilience testing for AI agents. Inject connector failures (latency, 500, 429, 401, empty and malformed responses) ' +
@@ -301,6 +376,8 @@ server.registerTool(
           await callApi(baseUrl, '/api/lab/run', {
             method: 'POST',
             timeoutMs,
+            apiKey,
+            agentApiKey,
             body: { definition: test.definition, ...(agentApiKey ? { agentApiKey } : {}) },
           }),
         )

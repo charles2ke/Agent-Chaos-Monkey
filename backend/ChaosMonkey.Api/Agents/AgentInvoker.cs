@@ -139,7 +139,8 @@ public sealed class AgentInvoker
             (_, _, _) => Task.FromResult(output), redactor, 3);
         var reply = await conversation.SendAsync(new AgentMessage(request.Scenario, request.Scenario,
             Guid.NewGuid().ToString("n"), payload, output.Content,
-            new AgentToolSeed(tool, new JsonObject { ["request"] = request.Scenario }, output)), cancellationToken).ConfigureAwait(false);
+            new AgentToolSeed(tool, new JsonObject { ["request"] = request.Scenario }, output), Guid.NewGuid().ToString()),
+            cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Serialize(new { reply = redactor.Clean(reply.Text), protocol = profile.Protocol, toolCalls = reply.ToolCalls });
     }
 

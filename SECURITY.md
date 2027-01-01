@@ -119,13 +119,15 @@ advisory link above and we will triage it.
   effects if the upstream honors it.
 - **Keep secrets out of source and artifacts.** Supply credentials at runtime through
   environment variables or a secret store, never committed settings or suite files.
-  For CLI/MCP agent credentials, use `CHAOS_AGENT_API_KEY`; do not embed credentials
+  For the CLI and MCP server, use `CHAOS_AGENT_API_KEY` for the agent under test and
+  `CHAOS_API_KEY` for a protected Chaos Monkey API; do not embed credentials
   in MCP tool arguments.
 - **Minimize sensitive inputs.** Configured remote agents receive experiment inputs.
   The optional LLM judge receives scenario, connector-result, and agent-response
   content. Review the destination and its data-handling policy before enabling it.
 - **Review stored and exported data.** Laboratory history is stored in the current
-  browser/origin. Redaction of recognized secret patterns is not a guarantee that
+  browser/origin and, if the operator turns on shared history, on the server for everyone
+  with a key. Captured traces are redacted on import. Redaction of recognized secret patterns is not a guarantee that
   all sensitive data is removed. Inspect reports, exports, screenshots, and CI
   artifacts before sharing; avoid secrets and personal data in scenarios or replies.
 - **Treat results as evidence, not guarantees.** Simulated connector results do not

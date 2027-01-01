@@ -41,6 +41,7 @@ builder.Services.AddHttpClient(AgentInvoker.HttpClientName,
 builder.Services.AddHttpClient(LlmEvaluator.HttpClientName)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddLab(builder.Configuration);
+builder.Services.AddLabTelemetry(builder.Configuration);
 builder.Services.AddEnterprise(builder.Configuration);
 
 builder.Services.AddSingleton<ChaosEngine>();
@@ -73,13 +74,15 @@ app.MapGet("/api/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/api/health/ready", (
     IOptions<LlmOptions> llm,
     IOptions<LabGatewayOptions> gateway,
-    IOptions<EnterpriseOptions> enterprise) => Results.Ok(new
+    IOptions<EnterpriseOptions> enterprise,
+    LabHistory history) => Results.Ok(new
 {
     status = "ready",
     evaluator = llm.Value.IsConfigured ? "configured" : "heuristic-only",
     gatewayEnabled = gateway.Value.Enabled,
     apiKeyRequired = enterprise.Value.RequiresApiKey,
-    rateLimited = enterprise.Value.RateLimitEnabled
+    rateLimited = enterprise.Value.RateLimitEnabled,
+    sharedHistory = history.Enabled
 }));
 
 app.MapGet("/api/chaos-modes", () => Results.Ok(ChaosModeCatalog.All));

@@ -28,6 +28,21 @@ on:
         type: string
         required: false
         default: 'true'
+      trials:
+        description: 'Run every test this many times and gate on pass rates instead of a single sample.'
+        type: string
+        required: false
+        default: '1'
+      min-pass-rate:
+        description: 'With trials: lowest pass rate (0..1) allowed for a critical assertion.'
+        type: string
+        required: false
+        default: ''
+      max-rate-drop:
+        description: 'With trials: largest pass-rate drop (0..1) allowed below a baseline that was also created with trials.'
+        type: string
+        required: false
+        default: ''
       comment-on-pr:
         description: 'When "true", post/update a sticky PR comment.'
         type: string
@@ -48,6 +63,10 @@ on:
         type: string
         required: false
         default: 'true'
+    secrets:
+      CHAOS_API_KEY:
+        description: 'Access key (editor role) for an API that requires one.'
+        required: false
     outputs:
       outcome:
         description: 'Overall suite outcome.'
@@ -104,11 +123,16 @@ jobs:
       - name: Run Chaos Monkey suite
         id: chaos
         uses: charles2ke/agent-chaos-monkey@v1
+        env:
+          CHAOS_API_KEY: ${{ secrets.CHAOS_API_KEY }}
         with:
           suite: ${{ inputs.suite }}
           baseline: ${{ inputs.baseline }}
           api-url: ${{ inputs.api-url }}
           allow-inconclusive: ${{ inputs.allow-inconclusive }}
+          trials: ${{ inputs.trials }}
+          min-pass-rate: ${{ inputs.min-pass-rate }}
+          max-rate-drop: ${{ inputs.max-rate-drop }}
           fail-on-gate: ${{ inputs.fail-on-gate }}
           comment-on-pr: ${{ inputs.comment-on-pr }}
           node-version: ${{ inputs.node-version }}

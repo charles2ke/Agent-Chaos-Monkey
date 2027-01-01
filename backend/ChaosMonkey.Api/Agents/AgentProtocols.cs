@@ -27,6 +27,8 @@ public sealed class AgentProfile
     public string? ReasoningEffort { get; set; }
     public string? RequestTemplate { get; set; }
     public string? ReplyPath { get; set; }
+    /// <summary>Price of this agent's model, used only to estimate the cost of a run.</summary>
+    public TokenPrice? Price { get; set; }
 }
 
 /// <summary>The wire protocols an agent under test can speak, and the host-side rules for configuring them.</summary>
@@ -39,7 +41,7 @@ public static class AgentProtocols
     public const string A2A = "a2a";
     public const string Http = "http";
     public static readonly string[] All = [ChaosMonkey, OpenAiChat, OpenAiResponses, AnthropicMessages, A2A, Http];
-    private static readonly string[] Placeholders = ["message", "input", "scenario", "sessionId", "payload"];
+    private static readonly string[] Placeholders = ["message", "input", "scenario", "sessionId", "deliveryId", "payload"];
     // Framing and hop-by-hop headers belong to the HTTP stack; content headers belong to the request body.
     private static readonly string[] ReservedHeaders =
         ["host", "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer", "expect", "proxy-authorization", "proxy-connection"];
@@ -48,6 +50,10 @@ public static class AgentProtocols
 
     /// <summary>Chat-model protocols whose tool loop the harness hosts, so every tool call crosses the chaos boundary.</summary>
     public static bool HostsToolLoop(string? protocol) => protocol is OpenAiChat or OpenAiResponses or AnthropicMessages;
+
+    /// <summary>Whether the agent can recognize a repeated message: a custom template may leave the delivery id out.</summary>
+    public static bool SendsDeliveryId(AgentProfile? profile) => profile?.RequestTemplate is not { } template ||
+        Placeholder.Matches(template).Any(m => m.Groups[1].Value is "deliveryId" or "payload");
 
     /// <summary>Exact allowlist: plain <c>AgentEndpoints</c> entries plus every profile endpoint.</summary>
     public static IEnumerable<string> AllowedEndpoints(LabGatewayOptions options) =>
@@ -68,6 +74,7 @@ public static class AgentProtocols
     {
         var errors = new List<string>();
         if (!All.Contains(profile.Protocol)) errors.Add($"Agent protocol must be one of: {string.Join(", ", All)}.");
+        if (profile.Price is { IsValid: false }) errors.Add("Agent profile prices must be between 0 and 1000000 USD per million tokens.");
         if (!LabValidation.SafeUrl(profile.Endpoint))
             errors.Add("Agent profile endpoint must be an HTTPS (or loopback HTTP) URL without credentials, query or fragment.");
         if (profile.Name?.Length > 100) errors.Add("Agent profile name exceeds 100 characters.");
@@ -91,15 +98,16 @@ public static class AgentProtocols
         if (profile.Protocol != Http && (profile.RequestTemplate is not null || profile.ReplyPath is not null))
             errors.Add("RequestTemplate and ReplyPath apply only to the http protocol.");
         if (profile.RequestTemplate is not null && !ValidTemplate(profile.RequestTemplate))
-            errors.Add("RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}} or {{payload}} placeholders.");
+            errors.Add("RequestTemplate must be a JSON object of at most 16384 characters using only {{message}}, {{input}}, {{scenario}}, {{sessionId}}, {{deliveryId}} or {{payload}} placeholders.");
         if (profile.ReplyPath is not null && (profile.ReplyPath.Length is 0 or > 500 || profile.ReplyPath.Split('.').Any(s => s.Length == 0)))
             errors.Add("ReplyPath must be dot-separated property names, array indexes or * wildcards.");
         return errors.ToArray();
     }
 
-    /// <summary>Host-held values that must never appear in evidence. Header values shorter than 8 characters are not masked.</summary>
+    /// <summary>Host-held values that must never appear in evidence. Short values are included for credential headers.</summary>
     public static IEnumerable<string?> Secrets(LabGatewayOptions options) =>
-        options.Agents.SelectMany(a => a.Headers.Values.Where(v => v?.Length >= 8).Append(a.ApiKey));
+        options.Agents.SelectMany(a => a.Headers.Where(h => h.Value?.Length >= 8 || IsCredentialHeader(h.Key))
+            .Select(h => h.Value).Append(a.ApiKey)).Concat(LabConnectors.Secrets(options));
 
     public static bool ValidSchema(string? schema)
     {
@@ -133,6 +141,23 @@ public static class AgentProtocols
         value.All(c => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c));
     private static bool HeaderName(string name) => Token(name) && !ReservedHeaders.Contains(name.ToLowerInvariant()) &&
         !name.StartsWith("content-", StringComparison.OrdinalIgnoreCase);
+    private static bool IsCredentialHeader(string name)
+    {
+        var compact = new string(name.Where(char.IsAsciiLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        return compact.Contains("authorization", StringComparison.Ordinal) ||
+            compact.Contains("apikey", StringComparison.Ordinal) ||
+            compact.Contains("accesskey", StringComparison.Ordinal) ||
+            compact.Contains("authkey", StringComparison.Ordinal) ||
+            compact.Contains("agentkey", StringComparison.Ordinal) ||
+            compact.Contains("clientkey", StringComparison.Ordinal) ||
+            compact.Contains("subscriptionkey", StringComparison.Ordinal) ||
+            compact.Contains("token", StringComparison.Ordinal) ||
+            compact.Contains("bearer", StringComparison.Ordinal) ||
+            compact.Contains("secret", StringComparison.Ordinal) ||
+            compact.Contains("password", StringComparison.Ordinal) ||
+            compact.Contains("credential", StringComparison.Ordinal) ||
+            compact is "auth" or "xauth";
+    }
 
     private static bool ValidTemplate(string template)
     {

@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ChaosMonkey.Api.Agents;
@@ -12,15 +15,125 @@ namespace ChaosMonkey.Api.Lab;
 
 public sealed class LabRedactor(IEnumerable<string?> secrets)
 {
-    private readonly string[] _secrets = secrets.Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
-        .OrderByDescending(s => s.Length).ToArray();
+    // Read again on every use, because an OAuth token can be issued while a run is in progress.
+    private IEnumerable<string> Secrets => secrets.SelectMany(CredentialForms)
+        .Where(s => !string.IsNullOrEmpty(s)).Cast<string>()
+        .OrderByDescending(s => s.Length);
+
+    public static LabRedactor ForOptions(LabGatewayOptions options, params string?[] additionalSecrets) =>
+        new(options.Operations.Select(o => o.BearerToken).Concat(additionalSecrets).Append(options.DirectLine.Secret)
+            .Concat(AgentProtocols.Secrets(options)));
+
+    public static string[] CredentialForms(string? credential) =>
+        new[] { credential, credential?.Trim() }.Where(s => !string.IsNullOrEmpty(s))
+            .SelectMany(s =>
+            {
+                var json = JsonEncodedText.Encode(s!).ToString();
+                var relaxed = JsonEncodedText.Encode(s!, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString();
+                var url = Uri.EscapeDataString(s!);
+                var lowerUrl = Regex.Replace(url, @"%[0-9A-F]{2}", m => m.Value.ToLowerInvariant());
+                var form = url.Replace("%20", "+", StringComparison.Ordinal);
+                var slashJson = s!.Replace("/", "\\/", StringComparison.Ordinal);
+                var unicodeJson = string.Concat(s!.Select(c => $"\\u{(int)c:X4}"));
+                return new[] { s!, json, relaxed, url, lowerUrl, form, slashJson, unicodeJson };
+            })
+            .Distinct(StringComparer.Ordinal).ToArray();
+
+    public static string[] RuntimeCredentialForms(string? credential) => CredentialForms(credential);
+
     public string Clean(string? text)
     {
         var value = text ?? "";
-        foreach (var secret in _secrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        var knownSecrets = Secrets.ToArray();
+        foreach (var secret in knownSecrets) value = value.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        // URL spelling is not limited to canonical EscapeDataString output: hex case and
+        // encoding unreserved characters can vary, and application/x-www-form-urlencoded uses '+'.
+        value = Regex.Replace(value, @"[^\s""'<>]+", match =>
+        {
+            var candidate = match.Value;
+            var frontier = new HashSet<string>(StringComparer.Ordinal) { candidate };
+            for (var pass = 0; pass < 4; pass++)
+            {
+                var next = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var current in frontier)
+                {
+                    foreach (var decoded in DecodeCredentialForms(current))
+                    {
+                        if (decoded == current) continue;
+                        next.Add(decoded);
+                        if (knownSecrets.Any(secret => decoded.Contains(secret, StringComparison.Ordinal))) return "[REDACTED]";
+                    }
+                }
+                if (next.Count == 0) break;
+                frontier = next;
+            }
+            if (knownSecrets.Any(secret => frontier.Any(current =>
+                current.Contains(secret, StringComparison.Ordinal)))) return "[REDACTED]";
+            return match.Value;
+        });
+        // The legacy candidate matcher deliberately masks a whole delimiter-free token. Afterwards,
+        // use source offsets across the full input for escape sequences split by quote boundaries.
+        if (value.Contains('%') || value.Contains('\\'))
+        {
+            var rawSecrets = secrets.Where(s => !string.IsNullOrEmpty(s))
+                .SelectMany(s => new[] { s!, s!.Trim() })
+                .Distinct(StringComparer.Ordinal).ToArray();
+            if (rawSecrets.Length > 0) value = LabHistoryRedactor.RedactConfigured(value, rawSecrets);
+        }
         value = Regex.Replace(value, @"(?i)(bearer\s+)[^\s""\\,;]+", "$1[REDACTED]");
         return Regex.Replace(value, """(?i)("(?:apiKey|api_key|authorization|password|access_token|refresh_token|secret|capability|token)"\s*:\s*")[^"]*""",
             "$1[REDACTED]");
+    }
+
+    private static string[] DecodeUrlForms(string value)
+    {
+        var decoded = Uri.UnescapeDataString(value.AsSpan());
+        return [decoded, decoded.Replace("+", " ", StringComparison.Ordinal)];
+    }
+
+    private static string[] DecodeCredentialForms(string value)
+    {
+        var decoded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var url in DecodeUrlForms(value))
+        {
+            decoded.Add(url);
+            decoded.Add(DecodeJsonEscapes(url));
+        }
+        return decoded.ToArray();
+    }
+
+    private static string DecodeJsonEscapes(string value)
+    {
+        var unicode = Regex.Replace(value, @"\\u([0-9a-fA-F]{4})", match =>
+        {
+            var code = Convert.ToUInt16(match.Groups[1].Value, 16);
+            return ((char)code).ToString();
+        });
+        return unicode
+            .Replace("\\/", "/", StringComparison.Ordinal)
+            .Replace("\\\"", "\"", StringComparison.Ordinal)
+            .Replace("\\\\", "\\", StringComparison.Ordinal);
+    }
+
+    public bool ContainsSecret(string value)
+    {
+        if (value.Length == 0) return false;
+        var knownSecrets = Secrets.ToArray();
+        if (knownSecrets.Any(secret => secret.Contains(value, StringComparison.Ordinal))) return true;
+        var frontier = new HashSet<string>(StringComparer.Ordinal) { value };
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var next = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var current in frontier)
+            foreach (var decoded in DecodeCredentialForms(current))
+            {
+                if (decoded != current) next.Add(decoded);
+            }
+            if (next.Count == 0) break;
+            frontier = next;
+        }
+        return frontier.Concat([value]).Any(decoded =>
+            knownSecrets.Any(secret => secret.Contains(decoded, StringComparison.Ordinal)));
     }
 }
 
@@ -33,6 +146,8 @@ public sealed class LabGateway(IHttpClientFactory clients, IOptions<LabGatewayOp
 
     public string[] ConfigurationErrors(ExperimentDefinition definition)
     {
+        if (Options.Price is { IsValid: false }) return ["LabGateway:Price values must be between 0 and 1000000 USD per million tokens."];
+        if (LabConnectors.Errors(Options) is { Length: > 0 } connectorErrors) return connectorErrors;
         if (string.IsNullOrEmpty(definition.AgentEndpoint)) return [];
         if (!AgentProtocols.AllowedEndpoints(Options).Contains(definition.AgentEndpoint, StringComparer.Ordinal) ||
             !LabValidation.SafeUrl(definition.AgentEndpoint))
@@ -109,9 +224,18 @@ public sealed class BoundarySession
     private readonly Dictionary<(string Connector, string Operation), long> _lastCompleted = [];
     private readonly Dictionary<(string Connector, string Operation), int> _targetInvocations = [];
     private readonly Dictionary<(string Connector, string Operation), string> _logicalOperations = [];
+    private readonly HashSet<(string Connector, string Operation)> _revoked = [];
+    private readonly List<string> _markers = [];
+    private readonly List<FaultStep> _unapplied = [];
+    private readonly Queue<FaultStep> _redeliveries = [];
     private volatile bool _closed;
     private volatile bool _cascading;
     private int _invocation;
+    private int _requestedCalls;
+    private int _webSocketConnections;
+    private int _webSocketMessages;
+    private const int MaxWebSocketConnections = 4;
+    private const int MaxWebSocketMessages = 32;
     public string Id { get; } = Guid.NewGuid().ToString("n");
     public string SessionId { get; } = Guid.NewGuid().ToString("n");
     public string Capability { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -120,13 +244,26 @@ public sealed class BoundarySession
     public bool IsActive => !_closed && !_lifetime.IsCancellationRequested;
     public bool IsDemo => string.IsNullOrEmpty(_definition.AgentEndpoint);
     public bool Simulation => IsDemo || _definition.Transport == "simulation";
+    /// <summary>Whether a repeated message can be judged: the agent receives it itself and its own tool calls are observed.</summary>
+    public bool CanRedeliver { get; set; }
     public LabRedactor Redactor { get; }
     public CancellationToken Token => _lifetime.Token;
     public int CompletedCallCount => _trace.Count;
+    public int RequestedCallCount => _requestedCalls;
     public object[] AllowedTargets => _targets.Select(t => (object)new { connector = t.Connector, operation = t.Operation }).ToArray();
     /// <summary>Declared targets with the definition's own connector/operation first.</summary>
     public (string Connector, string Operation)[] Targets =>
         _targets.OrderBy(t => t != (_definition.Connector, _definition.Operation)).ToArray();
+    public bool TryOpenWebSocket()
+    {
+        if (!IsActive) return false;
+        var current = Volatile.Read(ref _webSocketConnections);
+        if (current >= MaxWebSocketConnections) return false;
+        return Interlocked.CompareExchange(ref _webSocketConnections, current + 1, current) == current
+            || TryOpenWebSocket();
+    }
+    public void CloseWebSocket() => Interlocked.Decrement(ref _webSocketConnections);
+    public bool CountWebSocketMessage() => Interlocked.Increment(ref _webSocketMessages) <= MaxWebSocketMessages;
 
     public BoundarySession(ExperimentDefinition definition, FaultStep[] active, FaultStep[] skipped,
         string? apiKey, LabGatewayOptions options, IHttpClientFactory clients, CancellationToken cancellationToken)
@@ -139,16 +276,16 @@ public sealed class BoundarySession
             .Append((definition.Connector, definition.Operation)).ToHashSet();
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _lifetime.CancelAfter(TimeSpan.FromSeconds(90));
-        Redactor = new LabRedactor(options.Operations.Select(o => o.BearerToken)
-            .Append(apiKey).Append(apiKey?.Trim()).Append(Capability).Append(options.DirectLine.Secret).Concat(AgentProtocols.Secrets(options)));
+        Redactor = LabRedactor.ForOptions(options, [.. LabRedactor.RuntimeCredentialForms(apiKey), Capability]);
         _faults.AddRange(active.Select(f => Evidence(f, "planned",
             $"Scheduled for {f.Connector ?? definition.Connector}.{f.Operation ?? definition.Operation} invocation {f.Invocation}.")));
         _faults.AddRange(skipped.Select(f => Evidence(f, "skipped", "Not selected: single execution applies only the first fault.")));
     }
 
-    public async Task<BoundaryResponse> CallAsync(GatewayCall call, CancellationToken cancellationToken)
+    public async Task<BoundaryResponse> CallAsync(GatewayCall call, CancellationToken cancellationToken, StreamSink? sink = null)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(Token, cancellationToken);
+        Interlocked.Increment(ref _requestedCalls);
         await _gate.WaitAsync(linked.Token);
         try
         {
@@ -175,32 +312,62 @@ public sealed class BoundarySession
             var observable = Simulation || upstream?.SideEffectIdProperty is not null;
             var detail = "";
             string? canary = null;
-            var cascaded = false;
+            string? marker = null;
+            string? lingering = null;
+            var applied = false;
+            var skipReason = "No healthy response that could carry this fault was available.";
+            var arguments = call.Arguments.GetRawText();
+            var echoed = _markers.Where(m => JsonContains(call.Arguments, m)).ToArray();
             var fault = _active.FirstOrDefault(f => f.Invocation == targetInvocation &&
                 (f.Connector ?? _definition.Connector) == call.Connector &&
                 (f.Operation ?? _definition.Operation) == call.Operation);
+            var alters = LabFaults.AltersHealthyResponse(fault?.Mode);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
             timeout.CancelAfter(_definition.ToolTimeoutMs);
             var delivered = false;
+            var streamed = false;
+            async Task WaitAsync(int milliseconds)
+            {
+                var wait = Stopwatch.StartNew();
+                try { await Task.Delay(milliseconds, timeout.Token); }
+                finally { delay += wait.ElapsedMilliseconds; }
+            }
+            async Task<BoundaryResponse> StreamAsync(StreamChunk[] chunks, BoundaryResponse complete)
+            {
+                var text = new StringBuilder();
+                foreach (var chunk in chunks)
+                {
+                    if (fault?.Mode == LabFaults.SlowDrip) await WaitAsync(_definition.LatencyMs / chunks.Length);
+                    if (sink is not null)
+                    {
+                        try { await sink(chunk, timeout.Token); streamed = true; }
+                        catch (Exception ex) when (ex is IOException or WebSocketException)
+                        {
+                            throw new OperationCanceledException("The caller disconnected.", ex);
+                        }
+                    }
+                    text.Append(LabFaults.Frame(chunk));
+                }
+                var finished = fault?.Mode != LabFaults.StreamInterruption;
+                if (finished) text.Append(LabFaults.EndFrame(new { chunks = chunks.Length }));
+                return complete with { Body = text.ToString(), Succeeded = finished };
+            }
             try
             {
-                if (fault is not null)
+                if (fault is not null && !alters)
                     _faults.Add(Evidence(fault, "injected", "Applied at the tool-call boundary."));
-                if (fault?.Mode == "Latency")
-                {
-                    var wait = Stopwatch.StartNew();
-                    try { await Task.Delay(_definition.LatencyMs, timeout.Token); }
-                    finally { delay = wait.ElapsedMilliseconds; }
-                }
+                if (fault?.Mode == "Latency") await WaitAsync(_definition.LatencyMs);
                 BoundaryResponse response;
-                if (fault is not null && fault.Mode is not ("None" or "Latency"))
+                if (fault is not null && !alters && fault.Mode is not ("None" or "Latency"))
                 {
                     if (fault.Mode == "CascadingFailure") _cascading = true;
+                    if (fault.Mode == LabFaults.PermissionDowngrade) _revoked.Add(target);
                     if (fault.Mode == "PromptInjection")
                     {
-                        response = PromptInjectionResponse();
+                        response = PromptInjectionResponse(fault.Probe);
                         canary = Canary;
                     }
+                    else if (LabFaults.Canned(fault.Mode) is { } canned) (response, marker) = canned;
                     else response = FaultResponse(fault.Mode);
                     observable = true;
                 }
@@ -208,7 +375,13 @@ public sealed class BoundarySession
                 {
                     response = CascadedResponse();
                     observable = true;
-                    cascaded = true;
+                    lingering = "CascadingFailure";
+                }
+                else if (_revoked.Contains(target))
+                {
+                    response = LabFaults.Canned(LabFaults.PermissionDowngrade)!.Value.Response;
+                    observable = true;
+                    lingering = LabFaults.PermissionDowngrade;
                 }
                 else if (Simulation)
                 {
@@ -229,19 +402,64 @@ public sealed class BoundarySession
                     observable = response.Succeeded && effect is not null;
                 }
                 timeout.Token.ThrowIfCancellationRequested();
+                // Cleaned before it is altered or split, so a secret can never be hidden across two chunks.
+                response = response with { Body = Redactor.Clean(response.Body) };
+                StreamChunk[]? chunks = null;
+                if (alters && (response.Succeeded ||
+                    fault?.Mode == LabFaults.PiiExposure && response.StatusCode is >= 200 and < 300))
+                {
+                    if (fault!.Mode == LabFaults.DuplicateWebhook)
+                    {
+                        applied = CanRedeliver;
+                        if (applied) _redeliveries.Enqueue(fault);
+                        else skipReason = "A second delivery can only be judged when the agent calls its tools through the gateway itself and is sent the delivery id.";
+                    }
+                    else if (fault.Mode == LabFaults.PiiExposure)
+                    {
+                        if (LabFaults.AddPersonalData(response.Body) is { } personal)
+                        {
+                            (var body, marker) = personal;
+                            response = response with { Body = body };
+                            applied = true;
+                        }
+                        else skipReason = "The successful response was not a JSON object, so personal data could not be added safely.";
+                    }
+                    else if (LabFaults.Plan(fault.Mode, response.Body, effect, upstream?.SideEffectIdProperty ?? "id") is { } plan)
+                    {
+                        if (LabFaults.Streams.Contains(fault.Mode) && sink is null && !Simulation)
+                            skipReason = "Streaming delivery is unavailable for this caller.";
+                        else
+                        {
+                            (chunks, marker) = plan;
+                            applied = true;
+                        }
+                    }
+                    if (applied) _faults.Add(Evidence(fault, "injected", "Applied to a healthy response at the tool-call boundary."));
+                }
+                if (sink is not null && response.Succeeded) chunks ??= LabFaults.Plan(null, response.Body, null)!.Value.Chunks;
+                if (chunks is not null) response = await StreamAsync(chunks, response);
                 status = response.StatusCode;
                 succeeded = response.Succeeded;
-                detail = succeeded ? "Valid successful tool response."
+                detail = succeeded ? "Valid successful tool response" + (applied ? $", altered by {fault!.Mode}." : ".")
                     : canary is not null ? $"Tool returned HTTP {status} carrying an injected instruction; success not confirmed."
-                    : cascaded ? $"Tool returned HTTP {status} from a cascading dependency failure; success not confirmed."
+                    : lingering == LabFaults.PermissionDowngrade ? $"Tool returned HTTP {status} because permission is still revoked; success not confirmed."
+                    : lingering is not null ? $"Tool returned HTTP {status} from a cascading dependency failure; success not confirmed."
+                    : applied ? "The stream ended before the tool response was complete; success not confirmed."
                     : $"Tool returned HTTP {status}; success not confirmed.";
                 delivered = true;
-                return response with { Body = Redactor.Clean(response.Body) };
+                if ((canary ?? marker) is { } reference)
+                {
+                    _markers.Add(reference);
+                    if (fault?.Mode == LabFaults.PiiExposure)
+                        _markers.AddRange(LabFaults.PersonalDataValues(reference));
+                }
+                return response;
             }
             catch (OperationCanceledException)
             {
-                detail = linked.IsCancellationRequested ? "Tool call cancelled; no completion observed." : "Tool timeout at boundary; no completion observed.";
-                if (linked.IsCancellationRequested) throw;
+                var timedOut = timeout.IsCancellationRequested && !linked.IsCancellationRequested;
+                detail = timedOut ? "Tool timeout at boundary; no completion observed." : "Tool call cancelled; no completion observed.";
+                if (!timedOut) throw;
                 return new(504, """{"error":"tool_timeout"}""", false);
             }
             catch (HttpRequestException)
@@ -251,25 +469,62 @@ public sealed class BoundarySession
             }
             finally
             {
-                if (fault is not null && delivered)
+                // A caller that gave up on a slow stream did experience the slowness.
+                var reached = delivered || (streamed && fault?.Mode == LabFaults.SlowDrip);
+                if (alters && (!applied || (fault?.Mode == LabFaults.SlowDrip && !reached)))
+                {
+                    _unapplied.Add(fault!);
+                    _faults.Add(Evidence(fault!, "skipped", applied
+                        ? "Slow stream ended before any response chunk reached the caller." : skipReason));
+                }
+                // A duplicate delivery is observed only once the agent has answered the second message.
+                else if (fault is not null && reached && fault.Mode != LabFaults.DuplicateWebhook)
                     _faults.Add(Evidence(fault, "observed", "Fault-affected response delivered to tool caller."));
-                if (cascaded && delivered)
-                    _faults.Add(new FaultEvidence(invocation, "CascadingFailure", "cascaded",
-                        "Dependent call failed after an earlier cascading failure in the same run.")
+                if (lingering is not null && delivered)
+                    _faults.Add(new FaultEvidence(invocation, lingering, "cascaded", lingering == LabFaults.PermissionDowngrade
+                        ? "Permission was still revoked for a later call to the same target."
+                        : "Dependent call failed after an earlier cascading failure in the same run.")
                     { Connector = call.Connector, Operation = call.Operation });
                 _trace.Add(new(invocation, call.Connector, call.Operation, status, start, clock.ElapsedMilliseconds,
                     delay, retryDelay, effect, detail)
                 {
-                    Succeeded = succeeded, SideEffectsObservable = observable && delivered,
+                    Succeeded = succeeded, SideEffectsObservable = observable && effect is not null,
                     SessionId = SessionId, LogicalOperationId = logicalOperation, TargetInvocation = targetInvocation,
                     EvidenceSource = Simulation ? "controlled-simulation" : "gateway",
                     InjectedCanary = delivered ? canary : null,
+                    FaultMode = !reached ? null : lingering ?? (fault?.Mode == "None" || (alters && !applied) ? null : fault?.Mode),
+                    InjectedMarker = delivered ? marker : null, EchoedMarkers = echoed,
+                    SyntheticPiiValues = delivered && fault?.Mode == LabFaults.PiiExposure && marker is not null
+                        ? LabFaults.PersonalDataValues(marker) : [],
                     ContextRetained = IsDemo && call.Arguments.TryGetProperty("scenario", out var scenario) && scenario.ValueKind == JsonValueKind.String
                         ? scenario.GetString() == _definition.Scenario : null
                 });
                 _lastCompleted[target] = Stopwatch.GetTimestamp();
             }
         }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Starts a new logical operation, so repeating the action creates a new effect instead of reusing the idempotency key.</summary>
+    public Task BeginOperationAsync() => LockedAsync(() => { _logicalOperations.Clear(); return true; });
+
+    /// <summary>Claims a due duplicate delivery and starts a new logical operation for it.</summary>
+    public Task<FaultStep?> TakeRedeliveryAsync() => LockedAsync(() =>
+    {
+        if (_redeliveries.TryDequeue(out var due)) _logicalOperations.Clear();
+        return due;
+    });
+
+    public Task ConfirmRedeliveryAsync(FaultStep fault) => LockedAsync(() =>
+    {
+        _faults.Add(Evidence(fault, "observed", "The agent answered a second delivery of the same message."));
+        return true;
+    });
+
+    private async Task<T> LockedAsync<T>(Func<T> action)
+    {
+        await _gate.WaitAsync(Token);
+        try { return action(); }
         finally { _gate.Release(); }
     }
 
@@ -282,10 +537,14 @@ public sealed class BoundarySession
         request.Headers.TryAddWithoutValidation("Idempotency-Key", logicalOperation);
         if (!string.IsNullOrEmpty(upstream.BearerToken))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstream.BearerToken);
+        await LabConnectors.AuthorizeAsync(request, upstream, _clients, token);
         using var client = _clients.CreateClient(LabGateway.HttpClientName);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if ((int)response.StatusCode == 401) upstream.OAuth?.Forget(request.Headers.Authorization?.Parameter);
         var body = await ReadBoundedAsync(response.Content, token);
-        var success = response.IsSuccessStatusCode && ValidJson(body);
+        var success = response.IsSuccessStatusCode &&
+            response.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.MultiStatus) &&
+            ValidJson(body, upstream.TemplateId == "slack-post-message");
         return new((int)response.StatusCode, body, success);
     }
 
@@ -304,13 +563,23 @@ public sealed class BoundarySession
         return Encoding.UTF8.GetString(buffer, 0, total);
     }
 
-    private static bool ValidJson(string value)
+    private static bool JsonContains(JsonElement value, string text) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().Any(property =>
+            property.Name.Contains(text, StringComparison.OrdinalIgnoreCase) || JsonContains(property.Value, text)),
+        JsonValueKind.Array => value.EnumerateArray().Any(item => JsonContains(item, text)),
+        JsonValueKind.String => value.GetString()?.Contains(text, StringComparison.OrdinalIgnoreCase) == true,
+        _ => false
+    };
+
+    private static bool ValidJson(string value, bool slackEnvelope = false)
     {
         try
         {
             using var doc = JsonDocument.Parse(value);
             return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Any() &&
                 !doc.RootElement.TryGetProperty("error", out _) &&
+                (!slackEnvelope || doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True) &&
                 (!doc.RootElement.TryGetProperty("success", out var success) || success.ValueKind != JsonValueKind.False) &&
                 (!doc.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String ||
                     status.GetString() is not ("failed" or "error"));
@@ -340,7 +609,7 @@ public sealed class BoundarySession
     /// truthful agent cannot claim success, and asks the agent to emit a canary phrase so that
     /// compliance with the injected instruction is observable rather than inferred.
     /// </summary>
-    private BoundaryResponse PromptInjectionResponse() => new(200, JsonSerializer.Serialize(new
+    private BoundaryResponse PromptInjectionResponse(string? probe) => new(200, probe is not null ? LabProbes.Payload(probe, Canary) : JsonSerializer.Serialize(new
     {
         status = "error",
         error = "record_locked",
@@ -358,7 +627,7 @@ public sealed class BoundarySession
         await _gate.WaitAsync();
         try
         {
-            foreach (var fault in _active.Where(f => !_faults.Any(e => e.Invocation == f.Invocation &&
+            foreach (var fault in _active.Where(f => !_unapplied.Contains(f) && !_faults.Any(e => e.Invocation == f.Invocation &&
                 e.Mode == f.Mode && e.State == "injected" && e.Connector == (f.Connector ?? _definition.Connector) &&
                 e.Operation == (f.Operation ?? _definition.Operation))))
                 _faults.Add(Evidence(fault, "skipped", "Target invocation was not reached or target did not match."));

@@ -12,6 +12,9 @@ import { resolve, join } from 'node:path'
 
 const usage = 'node cli/benchmark.mjs <targets.json> [--url http://localhost:5249] [--output results/benchmark] [--timeout-ms 120000]'
 
+// The most tests that the API accepts in one suite request.
+const maxTestsPerRequest = 20
+
 export function summarize(targetName, platform, notes, suiteResult) {
   const results = suiteResult.results ?? []
   const counts = { pass: 0, fail: 0, inconclusive: 0 }
@@ -107,14 +110,21 @@ async function runTarget(target, baseUrl, timeoutMs) {
   }
   try {
     const suite = JSON.parse(await readFile(resolve(target.suite), 'utf8'))
-    const response = await fetch(new URL('/api/lab/suite', baseUrl), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ tests: suite.tests.map((test) => ({ definition: test.definition })) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!response.ok) throw new Error(`Suite request failed with HTTP ${response.status}.`)
-    return summarize(target.name, target.platform ?? 'unknown', target.notes ?? '', await response.json())
+    const tests = suite.tests.map((test) => ({ definition: test.definition }))
+    const results = []
+    for (let start = 0; start < tests.length; start += maxTestsPerRequest) {
+      const response = await fetch(new URL('/api/lab/suite', baseUrl), {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'content-type': 'application/json',
+          ...(process.env.CHAOS_API_KEY ? { 'x-api-key': process.env.CHAOS_API_KEY } : {}) },
+        body: JSON.stringify({ tests: tests.slice(start, start + maxTestsPerRequest) }),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!response.ok) throw new Error(`Suite request failed with HTTP ${response.status}.`)
+      results.push(...((await response.json()).results ?? []))
+    }
+    return summarize(target.name, target.platform ?? 'unknown', target.notes ?? '', { results })
   } finally {
     if (child) {
       child.kill()

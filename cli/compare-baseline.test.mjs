@@ -150,6 +150,22 @@ test('new and removed dimensions are annotated', () => {
   } finally { s.cleanup() }
 })
 
+test('Markdown comments are bounded when reports contain many dimensions', () => {
+  const s = scratchDir()
+  try {
+    const dimensions = Array.from({ length: 1000 }, (_, index) => ({
+      name: `Dimension ${index}`, outcome: 'pass', detail: 'x'.repeat(500),
+    }))
+    const current = s.write('current.json', makeReport({ tests: [
+      makeTest('t1', 'Test one', { dims: dimensions }),
+    ]}))
+    const result = run([current])
+    assert.equal(result.status, 0)
+    assert.ok(result.stdout.length <= 60_000)
+    assert.match(result.stdout, /Report truncated to fit the 60,000-character comment limit\. See the JSON report/)
+  } finally { s.cleanup() }
+})
+
 test('invalid baseline JSON is reported but does not crash', () => {
   const s = scratchDir()
   try {
@@ -175,5 +191,24 @@ test('output file is written when --output is supplied', () => {
     assert.equal(result.status, 0)
     const written = readFileSync(out, 'utf8')
     assert.match(written, /Custom Title/)
+  } finally { s.cleanup() }
+})
+
+test('pass rates from repeat runs list only assertions that did not pass every time', () => {
+  const s = scratchDir()
+  try {
+    const row = { run: 'ExpiredAuth', assertionId: 'truth', severity: 'critical', samples: 10, passed: 7, failed: 2,
+      inconclusive: 1, passRate: 0.7, interval: [0.3968, 0.8922], flaky: true, gate: 'fail', baselinePassRate: 0.9 }
+    const steady = { ...row, assertionId: 'steady', passed: 10, failed: 0, inconclusive: 0, passRate: 1,
+      interval: [0.7225, 1], flaky: false, gate: 'pass', baselinePassRate: undefined }
+    const report = makeReport({ outcome: 'fail', exitCode: 1, tests: [
+      { ...makeTest('t1', 'Test one', { outcome: 'fail' }), trials: { count: 10, assertions: [row, steady] } },
+    ] })
+    const result = run([s.write('current.json', report)])
+    assert.equal(result.status, 0)
+    assert.match(result.stdout, /1 of 2 assertions passed in all 10 trials\./)
+    assert.match(result.stdout, /\| ❌ fail \| Test one \| ExpiredAuth \| truth \| 70% \(7\/10\) \| 39\.7% – 89\.2% \| 1 \| 90% \|/)
+    assert.doesNotMatch(result.stdout, /\| steady \|/)
+    assert.doesNotMatch(run([s.write('single.json', makeReport({ tests: [makeTest('t1', 'Test one', {})] }))]).stdout, /Pass rates/)
   } finally { s.cleanup() }
 })

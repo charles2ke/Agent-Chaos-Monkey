@@ -7,6 +7,8 @@ on:
       - 'cli/compare-baseline.mjs'
       - 'cli/compare-baseline.test.mjs'
       - 'cli/run-suite.mjs'
+      - 'cli/run-suite.test.mjs'
+      - 'cli/trials.mjs'
       - '.github/workflows/action-smoke.yml'
       - '.github/workflows/chaos-gate.yml'
       - 'examples/baseline/**'
@@ -35,8 +37,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run compare-baseline unit tests
-        run: node --test cli/compare-baseline.test.mjs
+      - name: Run suite runner and compare-baseline tests
+        run: node --test cli/run-suite.test.mjs cli/compare-baseline.test.mjs
 
       - name: Start Chaos Monkey API
         shell: bash
