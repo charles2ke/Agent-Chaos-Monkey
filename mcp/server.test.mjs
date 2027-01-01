@@ -123,6 +123,15 @@ test('redact removes URL-encoded credentials from values and property names', ()
   assert.equal(redact('prefix-%EF%BF%BD', '\ud800'), 'prefix-[REDACTED]')
 })
 
+test('redact decodes form-normalized text through every escape layer', () => {
+  const secret = 'team access+key'
+  for (const input of ['team+access%5C%5Cu002bkey', String.raw`team+access\\u002bkey`, 'team+access%5Cu002bkey']) {
+    assert.equal(redact(`before ${input} after`, secret), 'before [REDACTED] after', input)
+    assert.deepEqual(redact({ [input]: 'unsafe', note: input }, secret), { note: '[REDACTED]' }, input)
+  }
+  assert.equal(redact('team+access%5C%5Cu002dkey', secret), 'team+access%5C%5Cu002dkey')
+})
+
 test('redact never creates collision suffixes containing short secrets', () => {
   const output = redact({ 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }, '2')
   assert.deepEqual(output, { 'field-[REDACTED]': 'safe' })

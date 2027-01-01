@@ -8,9 +8,12 @@ function secretRanges(text, secrets) {
   const ranges = []
   const valid = secrets.filter((secret) => typeof secret === 'string' && secret.length > 0)
   if (valid.length === 0) return ranges
+  // Form encoding writes spaces as '+'. The replacement keeps every offset, and
+  // a '+' that only appears after decoding stays literal.
+  const sources = [...new Set([text, text.replaceAll('+', ' ')])]
   const marks = new Int32Array(text.length + 1)
   const mark = (start, end) => { marks[start]++; marks[end]-- }
-  for (const secret of valid) {
+  for (const [secret, source] of valid.flatMap((secret) => sources.map((source) => [secret, source]))) {
     for (const spelling of [secret, JSON.stringify(secret).slice(1, -1)]) {
       for (let at = text.indexOf(spelling); at !== -1; at = text.indexOf(spelling, at + 1)) {
         mark(at, at + spelling.length)
@@ -18,7 +21,7 @@ function secretRanges(text, secrets) {
     }
     // Decode JSON escapes one or more layers while mapping every UTF-16 unit
     // back to offsets in the original string.
-    let decodedText = text
+    let decodedText = source
     let spans = Array.from({ length: text.length }, (_, i) => [i, i + 1])
     for (let layer = 0; layer < 3; layer++) {
       const decoded = []
