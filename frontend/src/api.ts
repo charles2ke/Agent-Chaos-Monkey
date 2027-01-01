@@ -194,6 +194,44 @@ export class ApiError extends Error {
 /** Lets a caller that can ask for less tell an oversized answer from other failures. */
 export class ResponseTooLargeError extends Error {}
 
+/** Returns null when the decoded text exceeds the limit, without buffering the rest. */
+async function readLimitedText(response: Response, maxLength: number): Promise<string | null> {
+  if (!response.body) return 0 > maxLength ? null : ''
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const parts: string[] = []
+  let pending = ''
+  let length = 0
+  const append = (text: string) => {
+    length += text.length
+    if (length > maxLength) return false
+    pending += text
+    if (pending.length >= 8192) {
+      parts.push(pending)
+      pending = ''
+    }
+    return true
+  }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        if (!append(decoder.decode())) return null
+        return parts.join('') + pending
+      }
+      // A stream is allowed to deliver a single very large chunk.
+      for (let offset = 0; offset < value.length; offset += 8192) {
+        if (!append(decoder.decode(value.subarray(offset, offset + 8192), { stream: true }))) {
+          void reader.cancel().catch(() => {})
+          return null
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 /** Calls a Laboratory endpoint and returns its unvalidated JSON, or undefined for an empty answer. */
 export async function labRequest(
   path: string,
@@ -212,9 +250,9 @@ export async function labRequest(
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
-    const text = await response.text()
+    const text = await readLimitedText(response, maxLength)
     if (!response.ok) {
-      const detail = describeError(text)
+      const detail = text === null ? '' : describeError(text)
       const status = `(HTTP ${response.status})`
       throw new ApiError(
         response.status,
@@ -227,7 +265,7 @@ export async function labRequest(
               : `Request failed ${status}. Check endpoint configuration and backend logs.`,
       )
     }
-    if (text.length > maxLength) throw new ResponseTooLargeError('The response exceeds the safe display limit')
+    if (text === null) throw new ResponseTooLargeError('The response exceeds the safe display limit')
     return text ? JSON.parse(text) : undefined
   } catch (caught) {
     if (timeout.aborted && !signal?.aborted)

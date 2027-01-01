@@ -98,19 +98,14 @@ function secretRanges(text) {
     function* sourceBytes() {
       for (let sourceAt = 0; sourceAt < text.length;) {
         const start = sourceAt
-        if (text[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(text.slice(sourceAt + 1, sourceAt + 3))) {
-          sourceAt += 3
-          yield { byte: parseInt(text.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false }
-        } else {
-          const point = text.codePointAt(sourceAt)
-          const char = String.fromCodePoint(point)
-          sourceAt += char.length
-          if (point < 128) yield { byte: point, start, end: sourceAt, rawPlus: point === 43 }
-          else for (const byte of Buffer.from(char)) yield { byte, start, end: sourceAt, rawPlus: false }
-        }
+        const point = text.codePointAt(sourceAt)
+        const char = String.fromCodePoint(point)
+        sourceAt += char.length
+        if (point < 128) yield { byte: point, start, end: sourceAt, rawPlus: point === 43 }
+        else for (const byte of Buffer.from(char)) yield { byte, start, end: sourceAt, rawPlus: false }
       }
     }
-    function* decode(source, form) {
+    function* decode(source, form, state, percent) {
       const pending = []
       let done = false
       const peek = (offset) => {
@@ -134,7 +129,14 @@ function secretRanges(text) {
       while (peek(0)) {
         const first = peek(0)
         const second = peek(1)
-        if (first.byte === 92 && second?.byte === 117) {
+        const third = peek(2)
+        if (percent && first.byte === 37 && second && third &&
+            /^[0-9a-f]{2}$/i.test(String.fromCharCode(second.byte, third.byte))) {
+          consume(3)
+          state.changed = true
+          yield { byte: parseInt(String.fromCharCode(second.byte, third.byte), 16), start: first.start, end: third.end, rawPlus: false }
+          continue
+        } else if (!percent && first.byte === 92 && second?.byte === 117) {
           const high = hexUnit(2)
           if (high !== null) {
             let point = high, count = 6, last = peek(5)
@@ -147,14 +149,16 @@ function secretRanges(text) {
               }
             }
             consume(count)
+            state.changed = true
             for (const byte of Buffer.from(String.fromCodePoint(point)))
               yield { byte, start: first.start, end: last.end, rawPlus: false }
             continue
           }
-        } else if (first.byte === 92 && second) {
+        } else if (!percent && first.byte === 92 && second) {
           const escaped = jsonEscapeChars[String.fromCharCode(second.byte)]
           if (escaped !== undefined) {
             consume(2)
+            state.changed = true
             yield { byte: escaped, start: first.start, end: second.end, rawPlus: false }
             continue
           }
@@ -164,15 +168,33 @@ function secretRanges(text) {
       }
     }
     for (const form of [false, true]) {
-      const firstMatch = matcher(), secondMatch = matcher()
-      // Tap the first stage while the second pulls it; each decoder buffers at most 12 bytes.
-      function* firstStage() {
-        for (const item of decode(sourceBytes(), form)) {
-          firstMatch(item)
+      const sourceMatch = matcher()
+      let source = (function* () {
+        for (const item of sourceBytes()) {
+          sourceMatch(item)
           yield item
         }
+      })()
+      let lastState
+      // Bound the pipeline; if the final stage still decodes, fail closed.
+      for (let layer = 0; layer < 8; layer++) {
+        const state = { changed: false }
+        lastState = state
+        for (const percent of [true, false]) {
+          const input = source, match = matcher()
+          source = (function* () {
+            for (const item of decode(input, form && layer === 0 && percent, state, percent)) {
+              match(item)
+              yield item
+            }
+          })()
+        }
       }
-      for (const item of decode(firstStage(), false)) secondMatch(item)
+      for (const item of source) {
+        // Consume every stage, including its matcher.
+        void item
+      }
+      if (lastState.changed) mark(0, text.length)
     }
   }
   let depth = 0, start = 0
@@ -252,6 +274,7 @@ const results = []
 let infrastructureError = false
 let criticalFailure = false
 let inconclusive = false
+let criticalRowsWithoutTwoPasses = false
 try {
   const text = await readFile(resolve(suitePath), 'utf8')
   if (Buffer.byteLength(text) > 2_000_000) throw new Error('Suite exceeds 2 MB.')
@@ -293,6 +316,8 @@ try {
           { minPassRate, maxRateDrop, baseline: baseline.get(test.id) })
         const failed = rows.some(row => row.severity === 'critical' && row.gate === 'fail')
         const uncertain = rows.some(row => row.severity === 'critical' && row.gate === 'inconclusive')
+        criticalRowsWithoutTwoPasses ||= rows.some(row =>
+          row.severity === 'critical' && row.gate === 'inconclusive' && row.passed < 2)
         const outcome = failed ? 'fail' : uncertain ? 'inconclusive' : 'pass'
         criticalFailure ||= failed
         inconclusive ||= uncertain
@@ -332,7 +357,8 @@ try {
     error: error instanceof SyntaxError ? 'Invalid suite JSON.' : 'Unable to load suite. Check path, size, schema, unique IDs, assertions and absence of credentials.' })
 }
 
-const exitCode = infrastructureError ? 2 : criticalFailure ? 1 : inconclusive && !allowInconclusive ? 3 : 0
+const exitCode = infrastructureError ? 2 : criticalFailure ? 1
+  : inconclusive && (!allowInconclusive || criticalRowsWithoutTwoPasses) ? 3 : 0
 const report = redact({
   schemaVersion: 1,
   completedAt: new Date().toISOString(),

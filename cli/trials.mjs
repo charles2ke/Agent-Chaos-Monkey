@@ -20,6 +20,10 @@ function definitionIdentity(definition) {
     ...(definition.faults ?? []).map(fault =>
       `${fault.connector ?? definition.connector ?? ''}\u0000${fault.operation ?? definition.operation ?? ''}`),
   ])].sort()
+  const resolvedFaults = (definition.faults ?? []).map(fault => [
+    fault.invocation, fault.mode, fault.probe ?? null,
+    fault.connector ?? definition.connector ?? null, fault.operation ?? definition.operation ?? null,
+  ])
   const identity = [
     mode,
     definition.schemaVersion ?? null,
@@ -36,11 +40,7 @@ function definitionIdentity(definition) {
     definition.agentVersion ?? null,
     evaluator,
     effectiveTargets,
-    mode === 'single' ? (definition.faults ?? []).slice(0, 1).map(fault => [
-      fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
-    ]) : mode === 'sequence' ? (definition.faults ?? []).map(fault => [
-      fault.invocation, fault.mode, fault.probe ?? null, fault.connector ?? null, fault.operation ?? null,
-    ]) : null,
+    mode === 'single' ? resolvedFaults.slice(0, 1) : mode === 'sequence' ? resolvedFaults : null,
   ]
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
@@ -108,6 +108,7 @@ function beyondAssertions(run, definition) {
         run.assertions.some(result => result.id === assertion.id && result.severity === 'critical' && result.outcome === 'fail'))
     if (!coveredInjection) return 'fail'
   }
+  if ((run.findings ?? []).some(finding => finding.title === 'Incomplete run')) return 'inconclusive'
   if ((run.faults ?? []).some(fault => fault.state === 'skipped' &&
       fault.detail !== 'Not selected: single execution applies only the first fault.')) return 'inconclusive'
   if (run.outcome === 'fail' && !run.assertions.some(assertion => assertion.outcome === 'fail')) return 'fail'

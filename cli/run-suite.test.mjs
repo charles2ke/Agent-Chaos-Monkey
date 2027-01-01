@@ -237,6 +237,31 @@ test('reports redact nested Unicode escapes mixed with form encoding', async () 
   assert.ok(!result.xml.includes(encoded))
 })
 
+test('reports redact nested percent and mixed escapes with bounded decoding', async () => {
+  const echoed = report('fail')
+  const encoded = 'team+access%252B%25F0%259F%2594%2591%252Fend'
+  const mixed = String.raw`team+access\u00252B%25F0%259F%2594%2591%252Fend`
+  const malformed = 'team+access%25G1'
+  const reviewEncoded = 'team%252Faccess-key-000001'
+  echoed.runs[0].assertions[0].detail = `😀${encoded} ${mixed}🧪 ${malformed} ${reviewEncoded}`
+  echoed.runs[0].extra = { [encoded]: 'hidden', [mixed]: 'hidden', [reviewEncoded]: 'hidden', safe: 'retained' }
+  const result = await run([echoed], [], { env: { CHAOS_API_KEY: 'team/access-key-000001', CHAOS_AGENT_API_KEY: 'team access+🔑/end' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.report.results[0].result.runs[0].assertions[0].detail,
+    `😀[REDACTED] [REDACTED]🧪 ${malformed} [REDACTED]`)
+  assert.deepEqual(result.report.results[0].result.runs[0].extra, { safe: 'retained' })
+  assert.ok(!result.xml.includes(encoded) && !result.xml.includes(mixed) && !result.xml.includes(reviewEncoded))
+
+  const overlap = report('fail')
+  overlap.runs[0].assertions[0].detail = '%2561ba%2562a'
+  const matched = await run([overlap], [], { env: { CHAOS_API_KEY: 'aba' } })
+  assert.equal(matched.report.results[0].result.runs[0].assertions[0].detail, '[REDACTED]')
+  const saturated = report('fail')
+  saturated.runs[0].assertions[0].detail = `before %${'25'.repeat(8)}2B after`
+  const bounded = await run([saturated], [], { env: { CHAOS_API_KEY: '+' } })
+  assert.equal(bounded.report.results[0].result.runs[0].assertions[0].detail, '[REDACTED]')
+})
+
 test('JSON and JUnit reports redact percent-encoded credentials in values and property names', async () => {
   const secret = 'café+/key'
   const encoded = encodeURIComponent(secret)
@@ -382,7 +407,7 @@ test('one lucky sample cannot pass at any threshold', async () => {
   assert.equal(inconclusive.code, 3)
   assert.equal(inconclusive.report.outcome, 'inconclusive')
   const allowed = await run([...passes(1), ...unknowns(1)], ['--trials', '2', '--min-pass-rate', '0', '--allow-inconclusive'])
-  assert.equal(allowed.code, 0)
+  assert.equal(allowed.code, 3)
   assert.equal(allowed.report.outcome, 'inconclusive')
   for (const args of [['--trials', '1', '--min-pass-rate', '0'], ['--min-pass-rate', '0.5'], ['--trials', '0'],
     ['--trials', '101'], ['--trials', '2.5'], ['--trials', ''], ['--trials', '3', '--min-pass-rate', '1.1'],
@@ -391,6 +416,19 @@ test('one lucky sample cannot pass at any threshold', async () => {
     assert.equal(refused.code, 2, args.join(' '))
     assert.equal(refused.requests, 0)
   }
+})
+
+test('an incomplete-run finding cannot count as a passing whole-run sample', async () => {
+  const incomplete = report('pass')
+  incomplete.runs[0].findings.push({
+    severity: 'warning', title: 'Incomplete run', detail: 'Agent did not finish.', evidence: [],
+  })
+  const result = await run([incomplete, incomplete], ['--trials', '2'])
+
+  assert.equal(result.code, 3)
+  assert.equal(result.report.outcome, 'inconclusive')
+  const wholeRun = result.report.results[0].trials.assertions.find(row => row.assertionId === WHOLE_RUN)
+  assert.deepEqual([wholeRun.passed, wholeRun.inconclusive, wholeRun.gate], [0, 2, 'inconclusive'])
 })
 
 test('the gate fails when a pass rate drops further than allowed below the baseline', async () => {
@@ -553,6 +591,11 @@ test('sequence baselines require the same scenario and ordered fault definition'
     .filter(row => row.assertionId === 'truth')
 
   assert.equal(same.baselinePassRate, 1)
+  const explicitFaultTarget = summarizeTrials({
+    ...sequence, faults: [{ ...sequence.faults[0], connector: sequence.connector, operation: sequence.operation }],
+  }, [report('pass'), report('pass')])
+  assert.equal(explicitFaultTarget[0].definitionKey, current[0].definitionKey)
+  assert.equal(gateTrials(explicitFaultTarget, { maxRateDrop: 0, baseline: current })[0].baselinePassRate, 1)
   assert.equal(differentFault.baselinePassRate, undefined)
   assert.equal(differentScenario.baselinePassRate, undefined)
 })
@@ -577,6 +620,14 @@ test('single-mode baselines require the same effective definition', () => {
     { ...single, executionMode: 'sequence' },
   ]) {
     for (const row of gate(candidate)) assert.deepEqual([row.baselinePassRate, row.gate], [undefined, 'fail'])
+  }
+  const omittedFaultTarget = {
+    ...single,
+    faults: [{ invocation: 1, mode: 'ExpiredAuth' }],
+  }
+  assert.equal(summarizeTrials(omittedFaultTarget, samples)[0].definitionKey, baseline[0].definitionKey)
+  for (const row of gateTrials(summarizeTrials(omittedFaultTarget, samples), { maxRateDrop: 0, baseline })) {
+    assert.deepEqual([row.baselinePassRate, row.gate], [0.2, 'pass'])
   }
   const { executionMode, ...defaultMode } = single
   for (const row of gate(defaultMode)) assert.deepEqual([row.baselinePassRate, row.gate], [0.2, 'pass'])

@@ -264,93 +264,105 @@ function secretRanges(value: string, secrets: string[]): [number, number][] {
       for (let at = value.indexOf(spelling); at >= 0; at = value.indexOf(spelling, at + 1))
         mark(at, at + spelling.length)
     }
-    // The JSON spelling is also searched so that twice-escaped copies match after one decoding.
-    const needles = spellings.map(spelling => encoder.encode(spelling))
-    let previous: { byte: number; start: number; end: number; rawPlus: boolean }[] = []
-    // Retain both stages: the second handles a JSON-escaped backslash introducing \u.
-    for (const [form, pass] of [[false, 0], [false, 1], [true, 0], [true, 1]] as const) {
-      const bytes: number[] = []
-      const starts: number[] = []
-      const ends: number[] = []
-      const next: typeof previous = []
-      const emit = (byte: number, start: number, end: number) => {
-        bytes.push(byte)
-        starts.push(start)
-        ends.push(end)
-        if (pass === 0) next.push({ byte, start, end, rawPlus: false })
+    type Unit = { byte: number; start: number; end: number }
+    for (const spelling of spellings) {
+      const needle = encoder.encode(spelling)
+      const prefix = new Uint32Array(needle.length)
+      for (let i = 1, j = 0; i < needle.length; i++) {
+        while (j && needle[i] !== needle[j]) j = prefix[j - 1]
+        if (needle[i] === needle[j]) j++
+        prefix[i] = j
       }
-      let sourceAt = 0
-      const pending: { byte: number; start: number; end: number; rawPlus: boolean }[] = []
-      const readSourceByte = () => {
-        if (pass === 1) {
-          if (sourceAt < previous.length) pending.push(previous[sourceAt++])
-          return
-        }
-        if (sourceAt >= value.length) return
-        const start = sourceAt
-        if (value[sourceAt] === '%' && /^[0-9a-f]{2}$/i.test(value.slice(sourceAt + 1, sourceAt + 3))) {
-          sourceAt += 3
-          pending.push({ byte: parseInt(value.slice(start + 1, sourceAt), 16), start, end: sourceAt, rawPlus: false })
-        } else {
-          const point = value.codePointAt(sourceAt)!
-          const char = String.fromCodePoint(point)
-          sourceAt += char.length
-          if (point < 128) pending.push({ byte: point, start, end: sourceAt, rawPlus: point === 43 })
-          else for (const byte of encoder.encode(char)) pending.push({ byte, start, end: sourceAt, rawPlus: false })
+      const matcher = () => {
+        const starts = new Uint32Array(needle.length)
+        let position = 0, matched = 0
+        return ({ byte, start, end }: Unit) => {
+          starts[position % needle.length] = start
+          while (matched && byte !== needle[matched]) matched = prefix[matched - 1]
+          if (byte === needle[matched]) matched++
+          if (matched === needle.length) {
+            mark(starts[(position + 1 - needle.length) % needle.length], end)
+            matched = prefix[matched - 1]
+          }
+          position++
         }
       }
-      const peek = (offset: number) => {
-        while (pending.length <= offset && sourceAt < (pass === 0 ? value.length : previous.length)) readSourceByte()
-        return pending[offset]
-      }
-      const consume = (count: number) => pending.splice(0, count)
-      const hexUnit = (offset: number) => {
-        let digits = ''
-        for (let i = 0; i < 4; i++) {
-          const item = peek(offset + i)
-          if (!item || item.byte > 127) return null
-          digits += String.fromCharCode(item.byte)
+      function* sourceBytes(form: boolean): Generator<Unit> {
+        for (let i = 0; i < value.length;) {
+          const start = i, point = value.codePointAt(i)!, char = String.fromCodePoint(point)
+          i += char.length
+          if (point < 128) yield { byte: form && point === 43 ? 32 : point, start, end: i }
+          else for (const byte of encoder.encode(char)) yield { byte, start, end: i }
         }
-        return /^[0-9a-f]{4}$/i.test(digits) ? parseInt(digits, 16) : null
       }
-      while (peek(0)) {
-        const first = peek(0)!
-        const second = peek(1)
-        if (first.byte === 92 && second?.byte === 117) {
-          const high = hexUnit(2)
-          if (high !== null) {
-            let point = high, count = 6, last = peek(5)!
+      function* decode(source: Generator<Unit>, state: { changed: boolean }, percent: boolean): Generator<Unit> {
+        const pending: Unit[] = []
+        let done = false
+        const peek = (offset: number) => {
+          while (pending.length <= offset && !done) {
+            const item = source.next()
+            done = !!item.done
+            if (!item.done) pending.push(item.value)
+          }
+          return pending[offset]
+        }
+        const hex = (offset: number, count: number) => {
+          let digits = ''
+          for (let i = 0; i < count; i++) {
+            const item = peek(offset + i)
+            if (!item || item.byte > 127) return null
+            digits += String.fromCharCode(item.byte)
+          }
+          return /^[0-9a-f]+$/i.test(digits) ? parseInt(digits, 16) : null
+        }
+        while (peek(0)) {
+          const first = peek(0)!, second = peek(1)
+          if (percent && first.byte === 37 && hex(1, 2) !== null) {
+            const byte = hex(1, 2)!, end = peek(2)!.end
+            pending.splice(0, 3)
+            state.changed = true
+            yield { byte, start: first.start, end }
+          } else if (!percent && first.byte === 92 && second?.byte === 117 && hex(2, 4) !== null) {
+            const high = hex(2, 4)!
+            let point = high, count = 6
             if (high >= 0xd800 && high <= 0xdbff && peek(6)?.byte === 92 && peek(7)?.byte === 117) {
-              const low = hexUnit(8)
+              const low = hex(8, 4)
               if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
                 point = 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
                 count = 12
-                last = peek(11)!
               }
             }
-            consume(count)
-            for (const byte of encoder.encode(String.fromCodePoint(point))) emit(byte, first.start, last.end)
-            continue
-          }
-        } else if (first.byte === 92 && second) {
-          const escaped = jsonEscapeChars[String.fromCharCode(second.byte)]
-          if (escaped !== undefined) {
-            consume(2)
-            emit(escaped, first.start, second.end)
-            continue
+            const end = peek(count - 1)!.end
+            pending.splice(0, count)
+            state.changed = true
+            for (const byte of encoder.encode(String.fromCodePoint(point))) yield { byte, start: first.start, end }
+          } else if (!percent && first.byte === 92 && second && jsonEscapeChars[String.fromCharCode(second.byte)] !== undefined) {
+            pending.splice(0, 2)
+            state.changed = true
+            yield { byte: jsonEscapeChars[String.fromCharCode(second.byte)], start: first.start, end: second.end }
+          } else {
+            yield pending.shift()!
           }
         }
-        const item = consume(1)[0]
-        emit(form && item.rawPlus ? 32 : item.byte, item.start, item.end)
       }
-      for (const needle of needles) {
-        for (let at = 0; at + needle.length <= bytes.length; at++) {
-          let matched = true
-          for (let j = 0; j < needle.length; j++) if (bytes[at + j] !== needle[j]) { matched = false; break }
-          if (matched) mark(starts[at], ends[at + needle.length - 1])
+      for (const form of [false, true]) {
+        let source = sourceBytes(form), lastState = { changed: false }
+        for (let layer = 0; layer < 8; layer++) {
+          const state = { changed: false }
+          lastState = state
+          for (const percent of [true, false]) {
+            const input = source, match = matcher()
+            source = (function* () {
+              for (const item of decode(input, state, percent)) {
+                match(item)
+                yield item
+              }
+            })()
+          }
         }
+        for (const item of source) void item
+        if (lastState.changed) mark(0, value.length)
       }
-      previous = next
     }
   }
   const ranges: [number, number][] = []

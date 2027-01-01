@@ -119,6 +119,9 @@ judges how often each assertion passed instead of one sample:
   settings match their effective defaults. Older trial baselines without `definitionKey` are
   uncovered and cannot provide rate-drop comparisons; regenerate them with this runner. An
   uncovered row must pass every trial unless `min-pass-rate` is set.
+- Single and sequence identities resolve each fault's omitted connector and operation from the
+  experiment target. Baselines created before this resolution change may need regeneration when
+  those fault targets were omitted; endpoint and agent-version metadata remain part of identity.
 - Matrix cells are matched by connector, operation, fault mode, invocation and probe, not by
   their position in the result. The matrix fault schedule is compared per cell rather than as
   an ordered definition-level list. Distinct probes stay distinct; if the result cannot identify

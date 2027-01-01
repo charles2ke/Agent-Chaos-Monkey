@@ -55,6 +55,22 @@ test('browser redaction handles mixed JSON and percent escapes with UTF-16 offse
   expect(safeIdentifier(String.raw`L%5Cu2603\ud83d\ude80R`, ['☃🚀'])).toMatch(/^redacted-id-/)
 })
 
+test('browser redacts nested percent and mixed escapes with bounded decoding', () => {
+  const reviewSecret = 'team/access-key-000001'
+  const reviewEncoded = 'team%252Faccess-key-000001'
+  expect(redact(reviewEncoded, [reviewSecret])).toBe('[REDACTED]')
+  expect(safeIdentifier(reviewEncoded, [reviewSecret])).toMatch(/^redacted-id-/)
+  const secret = 'team access+🔑/end'
+  const encoded = 'team+access%252B%25F0%259F%2594%2591%252Fend'
+  const mixed = String.raw`team+access\u00252B%25F0%259F%2594%2591%252Fend`
+  const malformed = 'team+access%25G1'
+  expect(redact(`😀${encoded} ${mixed}🧪 ${malformed}`, [secret]))
+    .toBe(`😀[REDACTED] [REDACTED]🧪 ${malformed}`)
+  expect(safeIdentifier(encoded, [secret])).toMatch(/^redacted-id-/)
+  expect(redact('%2561ba%2562a', ['aba'])).toBe('[REDACTED]')
+  expect(redact(`before %${'25'.repeat(8)}2B after`, ['+'])).toBe('[REDACTED]')
+})
+
 test('agent keys stay redacted in browser storage after append and clearing', async ({ page }) => {
   const first = 'keyalpha'
   const appended = 'keyalphax'

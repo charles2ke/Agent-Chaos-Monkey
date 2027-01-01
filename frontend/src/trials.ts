@@ -36,6 +36,7 @@ function beyondAssertions(run: LabRun, definition: ExperimentDefinition): Outcom
     if (!coveredInjection) return 'fail'
   }
   if (run.infrastructureError) return 'inconclusive'
+  if (run.findings.some(finding => finding.title === 'Incomplete run')) return 'inconclusive'
   if ((run.faults ?? []).some(fault => fault.state === 'skipped' &&
       fault.detail !== 'Not selected: single execution applies only the first fault.')) return 'inconclusive'
   if (run.outcome === 'fail' && !run.assertions.some(a => a.outcome === 'fail')) return 'fail'

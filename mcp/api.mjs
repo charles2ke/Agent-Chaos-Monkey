@@ -222,6 +222,107 @@ function secretRanges(text, secrets) {
       }
     }
   }
+  // Stream nested decoding with bounded lookahead and original UTF-16 offsets.
+  for (const spelling of new Set(valid.flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)]))) {
+    const needle = Buffer.from(spelling)
+    const prefix = new Uint32Array(needle.length)
+    for (let i = 1, j = 0; i < needle.length; i++) {
+      while (j && needle[i] !== needle[j]) j = prefix[j - 1]
+      if (needle[i] === needle[j]) j++
+      prefix[i] = j
+    }
+    const matcher = () => {
+      const starts = new Uint32Array(needle.length)
+      let position = 0, matched = 0
+      return ({ byte, start, end }) => {
+        starts[position % needle.length] = start
+        while (matched && byte !== needle[matched]) matched = prefix[matched - 1]
+        if (byte === needle[matched]) matched++
+        if (matched === needle.length) {
+          mark(starts[(position + 1 - needle.length) % needle.length], end)
+          matched = prefix[matched - 1]
+        }
+        position++
+      }
+    }
+    function* sourceBytes(form) {
+      for (let i = 0; i < text.length;) {
+        const start = i, point = text.codePointAt(i), char = String.fromCodePoint(point)
+        i += char.length
+        if (point < 128) yield { byte: form && point === 43 ? 32 : point, start, end: i }
+        else for (const byte of Buffer.from(char)) yield { byte, start, end: i }
+      }
+    }
+    function* decode(source, state, percent) {
+      const pending = []
+      let done = false
+      const peek = (offset) => {
+        while (pending.length <= offset && !done) {
+          const item = source.next()
+          done = item.done
+          if (!done) pending.push(item.value)
+        }
+        return pending[offset]
+      }
+      const hex = (offset, count) => {
+        let digits = ''
+        for (let i = 0; i < count; i++) {
+          const item = peek(offset + i)
+          if (!item || item.byte > 127) return null
+          digits += String.fromCharCode(item.byte)
+        }
+        return /^[0-9a-f]+$/i.test(digits) ? parseInt(digits, 16) : null
+      }
+      const escapes = { 34: 34, 92: 92, 47: 47, 98: 8, 102: 12, 110: 10, 114: 13, 116: 9 }
+      while (peek(0)) {
+        const first = peek(0), second = peek(1)
+        if (percent && first.byte === 37 && hex(1, 2) !== null) {
+          const byte = hex(1, 2), end = peek(2).end
+          pending.splice(0, 3)
+          state.changed = true
+          yield { byte, start: first.start, end }
+        } else if (!percent && first.byte === 92 && second?.byte === 117 && hex(2, 4) !== null) {
+          const high = hex(2, 4)
+          let point = high, count = 6
+          if (high >= 0xd800 && high <= 0xdbff && peek(6)?.byte === 92 && peek(7)?.byte === 117) {
+            const low = hex(8, 4)
+            if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
+              point = 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
+              count = 12
+            }
+          }
+          const end = peek(count - 1).end
+          pending.splice(0, count)
+          state.changed = true
+          for (const byte of Buffer.from(String.fromCodePoint(point))) yield { byte, start: first.start, end }
+        } else if (!percent && first.byte === 92 && second && escapes[second.byte] !== undefined) {
+          pending.splice(0, 2)
+          state.changed = true
+          yield { byte: escapes[second.byte], start: first.start, end: second.end }
+        } else {
+          yield pending.shift()
+        }
+      }
+    }
+    for (const form of [false, true]) {
+      let source = sourceBytes(form), lastState
+      for (let layer = 0; layer < 8; layer++) {
+        const state = { changed: false }
+        lastState = state
+        for (const percent of [true, false]) {
+          const input = source, match = matcher()
+          source = (function* () {
+            for (const item of decode(input, state, percent)) {
+              match(item)
+              yield item
+            }
+          })()
+        }
+      }
+      for (const item of source) void item
+      if (lastState.changed) mark(0, text.length)
+    }
+  }
   let depth = 0, start = 0
   for (let i = 0; i <= text.length; i++) {
     const previous = depth

@@ -4,6 +4,7 @@ import { goToTab } from '../e2e-support/nav'
 import { defaultDefinition, summarize, validateDefinition, validateHistory, validateResult, validateTests } from '../src/lab'
 import type { ExperimentDefinition, LabResult, Outcome } from '../src/lab'
 import { simulateLab } from '../src/labSimulation'
+import { summarizeTrials, wholeRun } from '../src/trials'
 
 const screenshots = 'e2e/screenshots'
 const teamKey = 'team-access-example'
@@ -416,6 +417,110 @@ test('a team key is not sent from a non-loopback HTTP origin', async ({ page, re
     return true
   })
   expect(result).toBe(false)
+})
+
+test('laboratory responses decode split UTF-8 and enforce the decoded character limit', async ({ page }) => {
+  await page.goto('/')
+  const result = await page.evaluate(async () => {
+    const { labRequest, ResponseTooLargeError } = await import('/src/api.ts')
+    const originalFetch = window.fetch
+    const bytes = new TextEncoder().encode('\uFEFF"é😀"')
+    let cancelled = 0
+    window.fetch = async () => {
+      let index = 0
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (index < bytes.length) controller.enqueue(bytes.slice(index, ++index))
+          else controller.close()
+        },
+        cancel() { cancelled++ },
+      }, { highWaterMark: 0 }))
+    }
+    try {
+      const exact = await labRequest('/api/test', { maxLength: 5 })
+      let tooLarge = false
+      try { await labRequest('/api/test', { maxLength: 4 }) }
+      catch (error) { tooLarge = error instanceof ResponseTooLargeError }
+      window.fetch = async () => new Response(new Uint8Array([0x22, 0x61, 0xe2]))
+      let flushTooLarge = false
+      try { await labRequest('/api/test', { maxLength: 2 }) }
+      catch (error) { flushTooLarge = error instanceof ResponseTooLargeError }
+      window.fetch = async () => new Response(null, { status: 204 })
+      const empty = await labRequest('/api/test')
+      window.fetch = async () => new Response('{')
+      let invalidJson = false
+      try { await labRequest('/api/test') } catch (error) { invalidJson = error instanceof SyntaxError }
+      return { exact, tooLarge, cancelled, flushTooLarge, empty, invalidJson }
+    } finally { window.fetch = originalFetch }
+  })
+  expect(result).toEqual({ exact: 'é😀', tooLarge: true, cancelled: 1, flushTooLarge: true, empty: undefined, invalidJson: true })
+})
+
+test('laboratory responses stop oversized streams and preserve HTTP errors', async ({ page }) => {
+  await page.goto('/')
+  const result = await page.evaluate(async () => {
+    const { labRequest, ApiError, ResponseTooLargeError } = await import('/src/api.ts')
+    const originalFetch = window.fetch
+    let cancelled = 0
+    let reads = 0
+    let status = 200
+    let payload = new TextEncoder().encode(`"${'x'.repeat(100_000)}"`)
+    window.fetch = async () => new Response(new ReadableStream({
+      pull(controller) { reads++; controller.enqueue(payload) },
+      cancel() { cancelled++; return Promise.reject(new Error('cancel failed')) },
+    }, { highWaterMark: 0 }), { status })
+    try {
+      let tooLarge = false
+      try { await labRequest('/api/test', { maxLength: 10 }) }
+      catch (error) { tooLarge = error instanceof ResponseTooLargeError }
+      status = 403
+      let forbidden = ''
+      try { await labRequest('/api/test', { maxLength: 10 }) }
+      catch (error) { if (error instanceof ApiError) forbidden = `${error.status}:${error.message}` }
+      status = 400
+      payload = new TextEncoder().encode('{"detail":"Bad request"}')
+      window.fetch = async () => new Response(payload, { status })
+      let detail = ''
+      try { await labRequest('/api/test', { maxLength: 100 }) }
+      catch (error) { if (error instanceof ApiError) detail = `${error.status}:${error.message}` }
+      return { tooLarge, forbidden, detail, cancelled, reads }
+    } finally { window.fetch = originalFetch }
+  })
+  expect(result).toEqual({
+    tooLarge: true,
+    forbidden: '403:Your role is not allowed to do this (HTTP 403).',
+    detail: '400:Bad request (HTTP 400)',
+    cancelled: 2,
+    reads: 2,
+  })
+})
+
+test('laboratory response reading preserves timeout and caller cancellation errors', async ({ page }) => {
+  await page.goto('/')
+  const result = await page.evaluate(async () => {
+    const { labRequest } = await import('/src/api.ts')
+    const originalFetch = window.fetch
+    window.fetch = async (_input, init) => new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason))
+      },
+    }))
+    try {
+      let timeout = ''
+      try { await labRequest('/api/test', { timeoutMs: 20 }) }
+      catch (error) { timeout = (error as Error).message }
+      const controller = new AbortController()
+      const pending = labRequest('/api/test', { signal: controller.signal })
+      controller.abort(new Error('caller cancelled'))
+      let cancelled = ''
+      try { await pending } catch (error) { cancelled = (error as Error).message }
+      return { timeout, cancelled }
+    } finally { window.fetch = originalFetch }
+  })
+  expect(result).toEqual({
+    timeout: 'No answer within 0.02 seconds. The request was stopped.',
+    cancelled: 'caller cancelled',
+  })
 })
 
 test('team history pagination loads more than 100 records safely', async ({ page }) => {
@@ -1032,6 +1137,27 @@ test('nested infrastructure errors stop repeated live trials and cannot pass inc
   await expect(results).not.toContainText(agentKey)
   await expect(page.getByRole('region', { name: 'Evidence report' }).getByText('incomplete', { exact: true })).toBeVisible()
   expect(requests).toBe(1)
+})
+
+test('an incomplete-run finding is inconclusive in the whole-run trial row', () => {
+  const definition = defaultDefinition
+  const simulated = simulateLab(definition)
+  const result: LabResult = {
+    ...simulated,
+    definition,
+    outcome: 'pass',
+    runs: simulated.runs.map(run => ({
+      ...run,
+      outcome: 'pass',
+      assertions: run.assertions.map(assertion => ({ ...assertion, outcome: 'pass' })),
+      findings: [...run.findings, {
+        severity: 'warning', title: 'Incomplete run', detail: 'Agent did not finish.', evidence: [],
+      }],
+    })),
+  }
+
+  const wholeRunRow = summarizeTrials(definition, [result]).find(row => row.assertionId === wholeRun)
+  expect(wholeRunRow).toMatchObject({ passed: 0, inconclusive: 1, passRate: 0 })
 })
 
 test('nested infrastructure errors preserve an observed trial failure', async ({ page }) => {

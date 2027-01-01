@@ -132,6 +132,20 @@ test('redact decodes form-normalized text through every escape layer', () => {
   assert.equal(redact('team+access%5C%5Cu002dkey', secret), 'team+access%5C%5Cu002dkey')
 })
 
+test('redact handles nested percent and mixed escapes with bounded decoding', () => {
+  const reviewSecret = 'team/access-key-000001'
+  const reviewEncoded = 'team%252Faccess-key-000001'
+  assert.deepEqual(redact({ [reviewEncoded]: 'unsafe', note: reviewEncoded }, reviewSecret), { note: '[REDACTED]' })
+  const secret = 'team access+🔑/end'
+  const encoded = 'team+access%252B%25F0%259F%2594%2591%252Fend'
+  const mixed = String.raw`team+access\u00252B%25F0%259F%2594%2591%252Fend`
+  const malformed = 'team+access%25G1'
+  assert.deepEqual(redact({ [encoded]: 'unsafe', note: `😀${encoded} ${mixed}🧪 ${malformed}` }, secret),
+    { note: `😀[REDACTED] [REDACTED]🧪 ${malformed}` })
+  assert.equal(redact('%2561ba%2562a', 'aba'), '[REDACTED]')
+  assert.equal(redact(`before %${'25'.repeat(8)}2B after`, '+'), '[REDACTED]')
+})
+
 test('redact never creates collision suffixes containing short secrets', () => {
   const output = redact({ 'field-2': 'unsafe', 'field-[REDACTED]': 'safe' }, '2')
   assert.deepEqual(output, { 'field-[REDACTED]': 'safe' })
